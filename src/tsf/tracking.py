@@ -72,6 +72,18 @@ def _flatten(params: dict[str, Any], prefix: str = "") -> dict[str, str]:
     return flat
 
 
+def forecast_frame(cv: pl.DataFrame, model: str) -> pl.DataFrame:
+    """Standard artifact shape for one model: ``unique_id, ds, cutoff, y, y_hat`` plus intervals.
+
+    Renames ``{model}`` to ``y_hat`` and ``{model}-lo-80`` to ``y_hat-lo-80`` (and so on), so the
+    comparison chapter can overlay forecasts from any model without knowing its column name.
+    """
+    keep = ["unique_id", "ds", "cutoff", "y", model] + [
+        c for c in cv.columns if c.startswith(f"{model}-lo-") or c.startswith(f"{model}-hi-")
+    ]
+    return cv.select(keep).rename({c: c.replace(model, "y_hat", 1) for c in keep if c.startswith(model)})
+
+
 def log_forecast_run(
     *,
     protocol: str,

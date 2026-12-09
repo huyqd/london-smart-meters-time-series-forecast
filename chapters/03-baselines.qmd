@@ -1,0 +1,294 @@
+---
+title: "Baselines and evaluation metrics"
+---
+
+## Why this chapter
+
+- A model is only useful if it beats something simple. Baselines set that bar.
+- This chapter defines the **four simple forecasters** and the **four metrics** used in every later chapter.
+- It also shows how results are logged to MLflow, so later chapters can compare against these runs.
+
+```{python}
+#| label: setup
+import time
+
+import pandas as pd
+import plotly.graph_objects as go
+import polars as pl
+from statsforecast import StatsForecast
+from statsforecast.models import HistoricAverage, Naive, RandomWalkWithDrift, SeasonalNaive
+from statsmodels.stats.diagnostic import acorr_ljungbox
+from statsmodels.tsa.stattools import acf
+
+from tsf import config, tracking
+from tsf.data import load_series
+from tsf.evaluation import metrics_dict, score
+from tsf.plotting import plot_residuals_diagnostic, setup_plotly
+
+setup_plotly()
+CHAPTER = "03-baselines"
+N = {}  # numbers quoted in the text
+series = load_series()
+```
+
+## Intuition
+
+- A baseline answers: "what would we predict if we did no modelling at all?"
+- For half-hourly electricity use the obvious candidates are: repeat the last value, repeat the average, repeat yesterday, repeat the same time last week.
+- None needs fitting in the usual sense, so they are fast, transparent and hard to get wrong. If a complex model cannot beat them, the complexity is not justified.
+
+## The models in depth
+
+### Naive
+
+$$\hat{y}_{t+h} = y_t$$
+
+- $\hat{y}_{t+h}$ is the forecast for $h$ steps ahead and $y_t$ the last observed value.
+- It is the optimal forecast if the series is a **random walk**, $y_t = y_{t-1} + \varepsilon_t$, with $\varepsilon_t$ zero-mean noise.
+- **Fails when** there is seasonality or a stable level to revert to. Electricity use has both.
+
+### Historic average
+
+$$\hat{y}_{t+h} = \bar{y} = \frac{1}{t}\sum_{i=1}^{t} y_i$$
+
+- It is optimal for $y_t = \mu + \varepsilon_t$: a constant mean plus white noise.
+- **Fails when** the mean changes with time of day or day of week, which hides exactly the structure we want.
+
+### Seasonal naive
+
+$$\hat{y}_{t+h} = y_{t+h-s\,\lceil h/s \rceil}$$
+
+- Repeat the value from the same point in the previous cycle of length $s$. The $\lceil h/s \rceil$ term keeps the lookup inside observed data when the horizon exceeds one cycle.
+- For half-hourly data two periods matter: **daily** $s = 48$ and **weekly** $s = 48 \times 7 = 336$.
+- It is optimal when $y_t = S_t + \varepsilon_t$ with a fixed seasonal pattern $S_t$ and no trend.
+- **Fails on** unusual days (holidays, a week away) and when the pattern drifts. Its error also contains the noise of the single value it copies, which is why it is a poor but honest benchmark.
+
+### Random walk with drift
+
+$$\hat{y}_{t+h} = y_t + h\,\hat{d}, \qquad \hat{d} = \frac{y_t - y_1}{t-1}$$
+
+- Extends the naive forecast along the straight line between the first and last observation. $\hat{d}$ is the average change per step.
+- It assumes $y_k = y_{k-1} + d + \varepsilon_k$. Summing from $y_1$ gives $E[y_t] = y_1 + (t-1)d$, which is where $\hat{d}$ comes from.
+- **Fails when** the series has no sustained trend, as here: `{python} f"{series['y'][-1] - series['y'][0]:.3f}"` kWh of change over `{python} f"{series.height:,}"` steps makes $\hat{d}$ close to zero, so it behaves like Naive.
+
+## Metrics
+
+All metrics compare actuals $y_t$ and forecasts $\hat{y}_t$ over the $n$ points of the test window. They are computed by `utilsforecast`, averaged over series and cross-validation windows.
+
+| Metric | Formula | Unit | Reads as |
+|---|---|---|---|
+| MAE | $\frac{1}{n}\sum \lvert y_t-\hat{y}_t\rvert$ | kWh | average miss |
+| RMSE | $\sqrt{\frac{1}{n}\sum (y_t-\hat{y}_t)^2}$ | kWh | like MAE but punishes large misses |
+| sMAPE | $\frac{1}{n}\sum \frac{\lvert y_t-\hat{y}_t\rvert}{\lvert y_t\rvert+\lvert\hat{y}_t\rvert}$ | 0 to 1 | relative error, scale-free |
+| MASE | $\frac{\text{MAE}}{\frac{1}{T-s}\sum_{t=s+1}^{T}\lvert y_t-y_{t-s}\rvert}$ | ratio | error relative to in-sample seasonal naive |
+
+- **MAE** is the headline metric: easy to read and not dominated by spikes.
+- **RMSE** is larger than MAE whenever errors vary in size. A big gap between them means a few large misses.
+- **sMAPE** as implemented in `utilsforecast` has no factor of 2 and no percent sign, so it lies between 0 and 1. Other libraries use a 0 to 200% version, so do not compare numbers across tools.
+- **MASE** divides by the in-sample MAE of "repeat the value from $s=48$ steps earlier", computed on the training data before each cutoff. It makes errors comparable across series of different size.
+- **Reading MASE:** MASE = 1 means "as accurate on the test day as seasonal naive was in-sample", not "equal to the seasonal naive forecast". Test errors are usually larger than in-sample errors, so the daily seasonal naive itself scores above 1 here. Always compare a model with the baseline's MASE on the *same* test window.
+
+## Implementation
+
+- `StatsForecast` fits each model on the training part of every window and forecasts $h = $ `{python} config.H` steps.
+- `cross_validation(h, n_windows, step_size)` slides the forecast origin back one day at a time, so `n_windows=10` gives ten one-day-ahead forecasts.
+- `level=[80, 95]` asks for prediction intervals. For these models they come from the standard deviation of the in-sample one-step residuals, assuming normal errors.
+- We fit each model on its own so we can time it and log it as a separate MLflow run.
+
+```{python}
+#| label: fit-baselines
+# (display name in the results, model column, estimator, MLflow model, family, iteration, params)
+BASELINES = [
+    ("Naive", "Naive", Naive(), "Naive", "v1-default", {}),
+    ("HistoricAverage", "HistoricAverage", HistoricAverage(), "HistoricAverage", "v1-default", {}),
+    ("DailySeasonalNaive", "DailySeasonalNaive", SeasonalNaive(season_length=48, alias="DailySeasonalNaive"),
+     "SeasonalNaive", "v1-daily-s48", {"season_length": 48}),
+    ("WeeklySeasonalNaive", "WeeklySeasonalNaive", SeasonalNaive(season_length=336, alias="WeeklySeasonalNaive"),
+     "SeasonalNaive", "v2-weekly-s336", {"season_length": 336}),
+    ("RandomWalkWithDrift", "RandomWalkWithDrift", RandomWalkWithDrift(alias="RandomWalkWithDrift"),
+     "RandomWalkWithDrift", "v1-default", {}),
+]
+COLUMNS = [b[1] for b in BASELINES]
+
+
+def run_protocol(protocol):
+    """Cross-validate every baseline under one protocol, score and log it. Returns the joined CV frame."""
+    cfg = config.PROTOCOLS[protocol]
+    frames, seconds = {}, {}
+    for label, column, estimator, *_ in BASELINES:
+        start = time.perf_counter()
+        frames[column] = StatsForecast(models=[estimator], freq=config.FREQ).cross_validation(
+            df=series, h=cfg["h"], n_windows=cfg["n_windows"], step_size=cfg["step_size"], level=config.LEVELS
+        )
+        seconds[column] = time.perf_counter() - start
+    keys = ["unique_id", "ds", "cutoff"]
+    cv = frames[COLUMNS[0]]
+    for column in COLUMNS[1:]:
+        cv = cv.join(frames[column].drop("y"), on=keys)
+    scores = score(cv, COLUMNS, series, levels=config.LEVELS)
+    for label, column, _, model, iteration, params in BASELINES:
+        tracking.log_forecast_run(
+            protocol=protocol, chapter=CHAPTER, model=model, family="baseline", iteration=iteration,
+            metrics=metrics_dict(scores, column), params=params, fit_seconds=seconds[column],
+            forecasts=tracking.forecast_frame(cv, column),
+        )
+    return cv
+
+
+cv_single = run_protocol("single-h48")
+cv_cv10 = run_protocol("single-h48-cv10")
+```
+
+## Fit on London data
+
+Forecast for the last day, together with the days before it. The test day is a `{python} f"{series['ds'].max():%A}"`.
+
+```{python}
+#| label: fig-forecasts
+#| fig-cap: "Actual use and four baseline forecasts for the test day (2014-02-27), with the three days before it. The weekly seasonal naive follows the shape of the day; Naive is a flat line; the average ignores the daily rhythm."
+history = series.filter(pl.col("ds") >= series["ds"].max() - pl.duration(days=3))
+fig = go.Figure()
+fig.add_scatter(x=history["ds"], y=history["y"], name="Actual", line=dict(color="black", width=1.5))
+for column in ["Naive", "HistoricAverage", "DailySeasonalNaive", "WeeklySeasonalNaive"]:
+    fig.add_scatter(x=cv_single["ds"], y=cv_single[column], name=column, line=dict(width=1.5))
+fig.update_layout(height=420, xaxis_title="Time", yaxis_title="Energy (kWh per half hour)", margin=dict(l=40, r=10, t=10, b=40))
+fig
+```
+
+## Results
+
+Read back from MLflow, not from local variables, so the table is exactly what later chapters will compare against.
+
+```{python}
+#| label: tbl-results-single
+#| tbl-cap: "Baselines on the single-day test window (protocol single-h48), sorted by MAE."
+def results_table(protocol):
+    runs = tracking.latest_runs(protocol, chapter=CHAPTER)
+    cols = ["model", "iteration", "mae", "rmse", "mase", "smape", "coverage_80", "winkler_80"]
+    return runs.select(cols).sort("mae").to_pandas()
+
+
+single = results_table("single-h48")
+print(single.to_markdown(index=False, floatfmt=".3f"))
+```
+
+```{python}
+#| label: tbl-results-cv10
+#| tbl-cap: "The same baselines averaged over 10 daily windows (protocol single-h48-cv10), sorted by MAE."
+cv10 = results_table("single-h48-cv10")
+print(cv10.to_markdown(index=False, floatfmt=".3f"))
+```
+
+```{python}
+#| label: numbers
+def pick(df, iteration, model, col):
+    return float(df.loc[(df["iteration"] == iteration) & (df["model"] == model), col].iloc[0])
+
+
+for tag, df in [("s", single), ("c", cv10)]:
+    N[f"{tag}_daily"] = pick(df, "v1-daily-s48", "SeasonalNaive", "mae")
+    N[f"{tag}_weekly"] = pick(df, "v2-weekly-s336", "SeasonalNaive", "mae")
+    N[f"{tag}_naive"] = pick(df, "v1-default", "Naive", "mae")
+    N[f"{tag}_mean"] = pick(df, "v1-default", "HistoricAverage", "mae")
+    N[f"{tag}_drift"] = pick(df, "v1-default", "RandomWalkWithDrift", "mae")
+    N[f"{tag}_gain"] = 100 * (1 - N[f"{tag}_weekly"] / N[f"{tag}_daily"])
+    N[f"{tag}_cov_naive"] = pick(df, "v1-default", "Naive", "coverage_80")
+    N[f"{tag}_cov_weekly"] = pick(df, "v2-weekly-s336", "SeasonalNaive", "coverage_80")
+N["mase_daily_c"] = pick(cv10, "v1-daily-s48", "SeasonalNaive", "mase")
+N["mase_weekly_c"] = pick(cv10, "v2-weekly-s336", "SeasonalNaive", "mase")
+N["drift_gap"] = abs(N["c_drift"] - N["c_naive"])
+```
+
+- **Weekly seasonal naive is the best baseline** on both protocols. Single day: MAE `{python} f"{N['s_weekly']:.3f}"` vs `{python} f"{N['s_daily']:.3f}"` for daily, `{python} f"{N['s_gain']:.0f}"`% lower. Over 10 windows: `{python} f"{N['c_weekly']:.3f}"` vs `{python} f"{N['c_daily']:.3f}"`, `{python} f"{N['c_gain']:.0f}"`% lower.
+- **The single-day gap is much larger than the 10-window gap.** One test day is a noisy estimate, so rankings from `single-h48` can exaggerate. This is why later chapters also report `single-h48-cv10`.
+- **Naive and Drift are almost the same** (MAE `{python} f"{N['c_naive']:.3f}"` vs `{python} f"{N['c_drift']:.3f}"` over 10 windows, a gap of `{python} f"{N['drift_gap']:.4f}"`), because the estimated drift is tiny.
+- **Averages and "last value" are poor.** Over 10 windows the historic average has MAE `{python} f"{N['c_mean']:.3f}"` and Naive `{python} f"{N['c_naive']:.3f}"`, against `{python} f"{N['c_weekly']:.3f}"` for the weekly seasonal naive.
+- **MASE above 1 is normal for a baseline.** Over 10 windows the daily and weekly seasonal naive score `{python} f"{N['mase_daily_c']:.2f}"` and `{python} f"{N['mase_weekly_c']:.2f}"`: test errors exceed the in-sample scale.
+- **Interval calibration:** nominal 80% intervals covered `{python} f"{100 * N['s_cov_naive']:.0f}"`% of the single-day points for Naive (too wide) and `{python} f"{100 * N['s_cov_weekly']:.0f}"`% for the weekly seasonal naive. Calibration is revisited in the probabilistic chapters.
+
+::: {.callout-note}
+## The bar for later chapters
+Use **WeeklySeasonalNaive** as the bar to beat, and keep **DailySeasonalNaive** as the reference for MASE. A model that does not beat the weekly version on `single-h48-cv10` is not a result.
+:::
+
+## Diagnostics: what the best baseline misses
+
+Residuals are $e_t = y_t - \hat{y}_t$. A model has extracted all the information in the data when its residuals have:
+
+1. **zero mean** (no bias), and
+2. **no autocorrelation**: $\operatorname{Cov}(e_t, e_{t-k}) \approx 0$ for all $k>0$.
+
+Constant variance and normality are desirable (they make intervals trustworthy) but not essential for point forecasts.
+
+The **Ljung-Box test** checks the second property:
+
+$$Q = n(n+2)\sum_{k=1}^{m}\frac{\hat\rho_k^2}{n-k} \;\sim\; \chi^2_m \text{ under } H_0:\ \text{no autocorrelation}$$
+
+- $n$ is the number of residuals, $m$ the number of lags tested and $\hat\rho_k$ the sample autocorrelation at lag $k$.
+- A p-value below 0.05 rejects $H_0$: the residuals still contain structure a better model could use.
+
+```{python}
+#| label: residuals
+sf = StatsForecast(models=[SeasonalNaive(season_length=336, alias="WeeklySeasonalNaive")], freq=config.FREQ)
+sf.forecast(df=series, h=config.H, fitted=True)
+insample = sf.forecast_fitted_values().drop_nulls("WeeklySeasonalNaive").filter(pl.col("WeeklySeasonalNaive").is_not_nan())
+resid = (insample["y"] - insample["WeeklySeasonalNaive"]).to_numpy()
+N["resid_mean"] = f"{resid.mean():.4f}"
+N["resid_std"] = f"{resid.std():.3f}"
+N["resid_n"] = f"{len(resid):,}"
+acf_vals = acf(resid, nlags=336)
+N["acf1"] = f"{acf_vals[1]:.2f}"
+N["acf48"] = f"{acf_vals[48]:.2f}"
+N["acf336"] = f"{acf_vals[336]:.2f}"
+```
+
+- Over `{python} N['resid_n']` in-sample residuals the mean is `{python} N['resid_mean']` kWh and the standard deviation `{python} N['resid_std']` kWh, so bias is negligible next to the spread.
+- Autocorrelation of the residuals is `{python} N['acf1']` at lag 1 (previous half hour), `{python} N['acf48']` at lag 48 (same time yesterday) and `{python} N['acf336']` at lag 336 (same time last week).
+
+```{python}
+#| label: fig-residuals
+#| fig-cap: "Residual diagnostics of the weekly seasonal naive over the last 8 weeks. Look at the autocorrelation panel: bars outside the shaded band mean structure is left in the errors. The tests below use all in-sample residuals."
+recent = insample.tail(8 * 336)
+plot_residuals_diagnostic(
+    residuals=(recent["y"] - recent["WeeklySeasonalNaive"]).to_numpy(),
+    time=recent["ds"].to_numpy(),
+    nlags=340,
+    width=1000,
+    height=600,
+)
+```
+
+```{python}
+#| label: tbl-ljungbox
+#| tbl-cap: "Ljung-Box test on the weekly seasonal naive residuals (all in-sample residuals)."
+lb = acorr_ljungbox(resid, lags=[1, 48, 336])
+lb.index.name = "lags"
+print(lb.reset_index().to_markdown(index=False, floatfmt=".4g"))
+p_max = lb["lb_pvalue"].max()
+N["lb_p_text"] = "numerically zero" if p_max < 1e-12 else f"at most {p_max:.1e}"
+```
+
+- The Ljung-Box p-values at lags 1, 48 and 336 are `{python} N['lb_p_text']`, far below 0.05: residuals are strongly autocorrelated.
+- **The negative value at lag 336 is built in, not a missed pattern.** The forecast copies one noisy value from a week ago, so the error is roughly $\varepsilon_t - \varepsilon_{t-336}$, which forces a correlation near $-0.5$ at that lag. Smoothing over several past weeks (as exponential smoothing and ARIMA do) removes it.
+- The positive value at lag 1 is the real signal: an error in one half hour predicts the next.
+- **Implication:** there is exploitable structure left. Short-lag autocorrelation points to models that use recent values (ARIMA, exponential smoothing, lag features). Unexplained spikes point to external drivers such as weather or occupancy.
+
+## Takeaways
+
+- Four metrics, one convention: report MAE first, then RMSE, MASE and sMAPE, always on the same test window.
+- Weekly seasonal naive is the baseline to beat. It is `{python} f"{N['c_gain']:.0f}"`% better than the daily version over 10 windows, and much more on the single day.
+- Never trust a ranking from one test day. Use `single-h48-cv10` for decisions.
+- Autocorrelated residuals mean the next chapters have something to find.
+- In practice, run a seasonal naive first on any new series: it takes seconds and tells you how much room there is.
+
+## Exercises
+
+1. Add a `WindowAverage` baseline (`statsforecast.models.WindowAverage`) with a one-week window. Where does it land?
+2. Change the test window to a Sunday (shift the cutoff). Does the weekly seasonal naive still win by as much?
+3. Compute MASE with $s=336$ instead of 48. How do the model scores change?
+
+## Further reading
+
+- Hyndman & Athanasopoulos, [*Forecasting: Principles and Practice* (3rd ed.), "Some simple forecasting methods"](https://otexts.com/fpp3/simple-methods.html)
+- Hyndman & Koehler (2006), *Another look at measures of forecast accuracy*, for MASE.
+- [StatsForecast models](https://nixtlaverse.nixtla.io/statsforecast/src/core/models.html)
