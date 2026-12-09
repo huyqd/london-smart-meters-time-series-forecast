@@ -12,6 +12,7 @@ book:
       chapters:
         - chapters/00-data.qmd
         - chapters/01-eda.qmd
+        - chapters/02-decomposition.qmd
     - part: "Statistical models"
       chapters:
         - chapters/03-baselines.qmd

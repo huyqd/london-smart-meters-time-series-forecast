@@ -1,0 +1,343 @@
+---
+title: "Time series decomposition"
+---
+
+## Why this chapter
+
+- Decomposition splits a series into **trend**, **seasonality** and **remainder**. It answers "which part of this series is predictable structure and which part is left over?" before any forecasting model is chosen.
+- It tells us how many seasonal periods to model (daily, weekly, or both), how strong each one is, and whether the seasonal shape is stable over time.
+- It also produces the building blocks used later: MSTL is a forecasting component in the statistical models chapter, and Fourier terms are regression features.
+
+```{python}
+#| label: setup
+import numpy as np
+import pandas as pd
+import plotly.graph_objects as go
+import polars as pl
+from plotly.subplots import make_subplots
+from sklearn.linear_model import LinearRegression, RidgeCV
+from sklearn.preprocessing import StandardScaler
+from statsmodels.nonparametric.smoothers_lowess import lowess
+from statsmodels.tsa.seasonal import MSTL, STL, seasonal_decompose
+from statsmodels.tsa.stattools import acf
+from tsfeatures import stl_features, tsfeatures
+
+from tsf import config
+from tsf.data import load_series
+from tsf.plotting import plot_decomposition, setup_plotly
+
+setup_plotly()
+N = {}  # numbers quoted in the text
+series = load_series(with_exog=True)
+y = series["y"].to_numpy()
+ds = series["ds"].to_numpy()
+n = len(y)
+M_DAY, M_WEEK = config.SEASON_LENGTH, config.WEEK_LENGTH
+```
+
+## Intuition
+
+- Think of electricity use as three layers added together: a **slow level** (winter uses more than summer), a **repeating pattern** (morning and evening peaks, quiet nights) and **everything else** (someone runs the oven at an unusual time).
+- Decomposition estimates the first two so that the third, the remainder, is what is left. If the remainder looks like pure noise, the first two layers explain the structure. If it still has structure, a model has more to find.
+- The methods differ in how rigid they are. Classical decomposition assumes the repeating pattern is **identical every cycle**. STL lets it **drift slowly**. MSTL does this for **several cycles at once**.
+
+## The methods in depth
+
+All methods use the additive form, with $m$ the seasonal period:
+
+$$y_t = T_t + S_t + R_t$$
+
+- $T_t$ is the trend, $S_t$ the seasonal component and $R_t$ the remainder.
+- A multiplicative form $y_t = T_t \times S_t \times R_t$ is common when seasonal swings grow with the level. It needs strictly positive data, and our series has exact zeros, so we stay additive.
+
+### Classical decomposition
+
+1. **Trend:** a centred moving average over one full cycle. For odd $m$, $T_t = \frac{1}{m}\sum_{j=-(m-1)/2}^{(m-1)/2} y_{t+j}$. For even $m$ (ours is 48) the window is a $2 \times m$ average so it stays centred.
+2. **Seasonal:** detrend ($y_t - T_t$), then average the detrended values at each position in the cycle. Subtract the mean of those $m$ averages so the seasonal component sums to zero.
+3. **Remainder:** $R_t = y_t - T_t - S_t$.
+
+- The seasonal shape is **one fixed vector of length $m$, repeated forever**.
+- The moving average cannot be computed at the ends, so the library extrapolates there.
+
+### STL: Seasonal-Trend decomposition using LOESS
+
+STL replaces both averaging steps with **LOESS**, a local regression that fits a weighted line around each point, using nearby points with larger weights. It loops two ways:
+
+- **Inner loop**, repeated until it settles: (1) detrend, (2) smooth each *position of the cycle* across cycles with LOESS (for example, all 10:30 readings over time) to get a seasonal shape that can change, (3) remove the seasonal part and smooth the rest with LOESS to update the trend.
+- **Outer loop** (optional, `robust=True`): compute robustness weights from the remainder, $\rho_t = B\!\left(\frac{|R_t|}{6\,\mathrm{median}|R|}\right)$ with $B$ the bisquare function, so spikes get less influence on the next pass.
+
+The key parameter is the **seasonal window**, the number of cycles used when smoothing each position. A small window lets the shape change quickly; a very large one makes it a fixed shape like classical decomposition. `statsmodels` defaults to 7 cycles.
+
+### MSTL: multiple seasonal periods
+
+Series with two cycles, daily ($m_1 = 48$) and weekly ($m_2 = 336$), follow
+
+$$y_t = T_t + S^{(1)}_t + S^{(2)}_t + R_t$$
+
+MSTL applies STL to one period at a time on the series with the *other* seasonal components removed, and repeats this a small number of passes (`iterate`, default 2) so the components settle. A final smoothing gives the trend.
+
+### Fourier terms
+
+A fixed seasonal shape can also be written as a sum of $K$ sine and cosine pairs ("harmonics"):
+
+$$S_t = \sum_{k=1}^{K}\left[a_k \sin\!\left(\frac{2\pi k t}{m}\right) + b_k \cos\!\left(\frac{2\pi k t}{m}\right)\right]$$
+
+- The coefficients $a_k, b_k$ come from a linear regression of the detrended series on these terms.
+- $K$ controls detail: $K=1$ is a single smooth hump per cycle, and $K = m/2$ can represent any shape.
+- Fourier terms are the standard way to give a regression model a seasonal pattern, and they work for long periods where $m$ dummy variables would be too many.
+
+### How strong is each component?
+
+Following Wang, Smith & Hyndman (2006) and the *fpp3* textbook, strength is the share of variation that a component explains beyond the remainder:
+
+$$F_T = \max\!\left(0,\, 1 - \frac{\mathrm{Var}(R_t)}{\mathrm{Var}(T_t + R_t)}\right), \qquad F_S = \max\!\left(0,\, 1 - \frac{\mathrm{Var}(R_t)}{\mathrm{Var}(S_t + R_t)}\right)$$
+
+- A value near 0 means the component adds little; near 1 means it dominates.
+- This is an **in-sample** measure. A more flexible method can score higher simply by absorbing more of the data into its components, so a higher strength does not prove a better forecast.
+
+## Assumptions and failure modes
+
+| Method | Assumes | Fails when |
+|---|---|---|
+| Classical | one fixed seasonal shape, smooth trend | the shape changes over time (here it does), spikes distort the averages |
+| STL | one seasonal period, shape changes slowly | there are two periods (the weekly cycle leaks into the remainder) |
+| MSTL | a few periods, each smoothly changing | periods are not integers, or the seasonal window is too flexible and chases noise |
+| Fourier | a fixed shape, simple enough for $K$ harmonics | the shape changes over time |
+
+## Implementation
+
+- `statsmodels.tsa.seasonal` provides `seasonal_decompose` (classical), `STL` and `MSTL`.
+- `tsfeatures.stl_features` summarises an STL decomposition in a few numbers per series, useful when screening many series.
+- Everything below is fitted on the **full series**. Plots show a 4-week window so the pictures stay readable; the pictures are zooms, the numbers use all data.
+
+```{python}
+#| label: decompose
+def strength(component, resid):
+    return max(0.0, 1 - np.var(resid) / np.var(component + resid))
+
+
+classical = seasonal_decompose(y, period=M_DAY, model="additive", extrapolate_trend="freq")
+stl = STL(y, period=M_DAY).fit()
+mstl = MSTL(y, periods=[M_DAY, M_WEEK]).fit()
+
+rows = [
+    ("Classical (m=48)", classical.trend, classical.seasonal, None, classical.resid),
+    ("STL (m=48)", stl.trend, stl.seasonal, None, stl.resid),
+    ("MSTL (m=48, 336)", mstl.trend, mstl.seasonal[:, 0], mstl.seasonal[:, 1], mstl.resid),
+]
+table = pd.DataFrame(
+    [
+        dict(
+            method=name,
+            trend=strength(t, r),
+            daily=strength(sd, r),
+            weekly=strength(sw, r) if sw is not None else np.nan,
+            remainder_share=np.var(r) / np.var(y),
+        )
+        for name, t, sd, sw, r in rows
+    ]
+)
+N["cl_daily"], N["stl_daily"] = table.loc[0, "daily"], table.loc[1, "daily"]
+N["mstl_daily"], N["mstl_weekly"], N["mstl_trend"] = table.loc[2, "daily"], table.loc[2, "weekly"], table.loc[2, "trend"]
+N["mstl_resid"] = table.loc[2, "remainder_share"]
+N["weekly_ratio"] = N["mstl_weekly"] / N["mstl_daily"]
+```
+
+## Fit on London data
+
+### The decomposition, one winter month
+
+```{python}
+#| label: fig-mstl
+#| fig-cap: "MSTL decomposition of the default household (daily and weekly seasonal periods), December 2013 only; the fit uses the whole series. Look at the size of the daily component against the weekly one, and at how much structure is left in the remainder."
+w = (ds >= np.datetime64("2013-12-02")) & (ds < np.datetime64("2013-12-30"))
+plot_decomposition(
+    time=ds[w],
+    observed=y[w],
+    seasonal={"daily": mstl.seasonal[w, 0], "weekly": mstl.seasonal[w, 1]},
+    trend=mstl.trend[w],
+    resid=mstl.resid[w],
+    height=700,
+)
+```
+
+### How strong is each component?
+
+```{python}
+#| label: tbl-strength
+#| tbl-cap: "Component strength by method (0 to 1) and the share of the series variance left in the remainder. Weekly is only defined for MSTL."
+print(table.to_markdown(index=False, floatfmt=".3f", missingval="-"))
+```
+
+- **Daily seasonality dominates.** The daily component has strength `{python} f"{N['mstl_daily']:.2f}"` in MSTL and `{python} f"{N['stl_daily']:.2f}"` in STL. Weekly seasonality adds `{python} f"{N['mstl_weekly']:.2f}"`: present, but only `{python} f"{100 * N['weekly_ratio']:.0f}"`% of the daily strength.
+- **The method matters a lot.** Classical decomposition reports daily strength `{python} f"{N['cl_daily']:.2f}"`, against `{python} f"{N['stl_daily']:.2f}"` for STL, on the same data. A single fixed daily shape fits poorly; the reasons are below.
+- **A third of the variance is still unexplained.** The MSTL remainder holds `{python} f"{100 * N['mstl_resid']:.0f}"`% of the series variance.
+
+### Is the remainder noise?
+
+```{python}
+#| label: remainder
+a = acf(mstl.resid, nlags=M_WEEK, fft=True)
+N["r1"], N["r48"], N["r336"] = f"{a[1]:.2f}", f"{a[M_DAY]:.2f}", f"{a[M_WEEK]:.2f}"
+```
+
+- **No.** The MSTL remainder has autocorrelation `{python} N['r1']` at lag 1, `{python} N['r48']` at lag 48 and `{python} N['r336']` at lag 336. For white noise all three would be near 0 (the 95% band is about $\pm 0.01$ for `{python} f"{n:,}"` points).
+- The lag 1 value is the same short-term persistence found in the baseline and ETS chapters: what happened a half hour ago predicts the next half hour beyond the daily and weekly patterns. A forecasting model for the remainder can use it. This is what MSTL plus ARIMA or ETS does in a later chapter.
+
+### The trend is not flat
+
+It is tempting to read "household, no growth" as "flat trend". The MSTL trend says otherwise.
+
+```{python}
+#| label: trend-stats
+temp30 = pd.Series(series["temperature"].to_numpy()).rolling(M_DAY * 30, min_periods=M_DAY).mean().to_numpy()
+ok = ~np.isnan(temp30)
+N["corr_temp"] = f"{np.corrcoef(mstl.trend[ok], temp30[ok])[0, 1]:.2f}"
+by_month = pd.Series(mstl.trend).groupby(pd.DatetimeIndex(ds).month).mean()
+N["tr_lo"], N["tr_lo_m"] = f"{by_month.min():.2f}", int(by_month.idxmin())
+N["tr_hi"], N["tr_hi_m"] = f"{by_month.max():.2f}", int(by_month.idxmax())
+MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+N["tr_lo_m"], N["tr_hi_m"] = MONTHS[N["tr_lo_m"] - 1], MONTHS[N["tr_hi_m"] - 1]
+```
+
+```{python}
+#| label: fig-trend
+#| fig-cap: "MSTL trend (left axis, daily averages) and the 30-day moving average of temperature (right axis, inverted). The two move in opposite directions: the 'trend' is a yearly cycle that MSTL cannot call seasonal because we gave it no yearly period."
+daily_trend = pd.Series(mstl.trend, index=pd.DatetimeIndex(ds)).resample("D").mean()
+daily_temp = pd.Series(temp30, index=pd.DatetimeIndex(ds)).resample("D").mean()
+fig = make_subplots(specs=[[{"secondary_y": True}]])
+fig.add_scatter(x=daily_trend.index, y=daily_trend.values, name="MSTL trend (kWh per half hour)", secondary_y=False)
+fig.add_scatter(x=daily_temp.index, y=daily_temp.values, name="30-day mean temperature (°C)", secondary_y=True)
+fig.update_yaxes(title_text="Trend (kWh per half hour)", secondary_y=False)
+fig.update_yaxes(title_text="Temperature (°C, inverted)", autorange="reversed", secondary_y=True)
+fig.update_layout(height=340, margin=dict(l=40, r=40, t=10, b=40), legend=dict(orientation="h", y=1.1))
+fig
+```
+
+- **Finding:** the trend runs from `{python} N['tr_lo']` kWh (monthly mean, lowest in `{python} N['tr_lo_m']`) to `{python} N['tr_hi']` kWh (highest in `{python} N['tr_hi_m']`) per half hour, and has correlation `{python} N['corr_temp']` with the 30-day mean temperature.
+- **Implication:** with only daily and weekly periods in the model, the yearly cycle lands in the "trend". That is a real, temperature-driven effect, so temperature is a candidate exogenous variable (regression chapter) and a yearly seasonal term is only weakly identified from about two years of data (two cycles).
+- **Correction to an earlier version of this analysis:** the previous notebook said the trend was "essentially flat". It is not; it moves by a factor of `{python} f"{by_month.max() / by_month.min():.1f}"` over the year.
+
+### Why one fixed daily shape fits poorly
+
+```{python}
+#| label: shape
+d = pd.DataFrame({"ds": pd.DatetimeIndex(ds), "S": mstl.seasonal[:, 0]})
+d["slot"] = d.ds.dt.hour * 2 + d.ds.dt.minute // 30
+d["year"], d["month"] = d.ds.dt.year, d.ds.dt.month
+amp = d.groupby(["year", "month"]).apply(lambda g: g.groupby("slot").S.mean().max() - g.groupby("slot").S.mean().min(), include_groups=False)
+N["amp_jul"], N["amp_dec"] = f"{amp[(2013, 7)]:.2f}", f"{amp[(2013, 12)]:.2f}"
+N["amp_ratio"] = f"{amp[(2013, 12)] / amp[(2013, 7)]:.1f}"
+```
+
+```{python}
+#| label: fig-shape
+#| fig-cap: "Average daily seasonal component from MSTL in July and December 2013. The same shape would give two identical lines; the lines differ in height, so the daily pattern is much stronger in winter."
+fig = go.Figure()
+for month, name in [(7, "July 2013"), (12, "December 2013")]:
+    prof = d[(d.year == 2013) & (d.month == month)].groupby("slot").S.mean()
+    fig.add_scatter(x=prof.index / 2, y=prof.values, name=name)
+fig.update_layout(height=320, xaxis_title="Hour of day", yaxis_title="Daily seasonal component (kWh)", margin=dict(l=40, r=10, t=10, b=40))
+fig
+```
+
+- **Finding:** the peak-to-trough range of the daily component is `{python} N['amp_jul']` kWh in July 2013 and `{python} N['amp_dec']` kWh in December 2013, a factor of `{python} N['amp_ratio']`.
+- **Implication:** a single fixed daily shape cannot match both seasons. This is why classical decomposition, which averages one shape over all days, scores low. A method that copies the most recent cycle, such as seasonal naive, follows the current shape instead (a hypothesis the baseline results are consistent with, not something this chapter tests). It also suggests letting a model's seasonal pattern depend on the time of year or on temperature.
+
+## Fourier terms: fixed shapes only
+
+```{python}
+#| label: fourier
+def fourier_terms(n, period, K):
+    t = np.arange(n)
+    cols = []
+    for k in range(1, K + 1):
+        cols += [np.sin(2 * np.pi * k * t / period), np.cos(2 * np.pi * k * t / period)]
+    return np.column_stack(cols)
+
+
+trend_loess = lowess(y, np.arange(n), frac=0.1, return_sorted=False, delta=0.01 * n)
+detrended = y - trend_loess
+month = pd.DatetimeIndex(ds).month.to_numpy()
+D10, D24, W5 = fourier_terms(n, M_DAY, 10), fourier_terms(n, M_DAY, 24), fourier_terms(n, M_WEEK, 5)
+by_month_terms = np.hstack([D10 * (month == m)[:, None] for m in range(1, 13)] + [W5])
+
+
+def fit_seasonal(X, ridge=False):
+    if ridge:
+        Z = StandardScaler().fit_transform(X)
+        return RidgeCV(fit_intercept=False).fit(Z, detrended).predict(Z)
+    return LinearRegression(fit_intercept=False).fit(X, detrended).predict(X)
+
+
+fits = {
+    "Ridge, daily K=10 + weekly K=5": fit_seasonal(np.hstack([D10, W5]), ridge=True),
+    "OLS, daily K=10 + weekly K=5": fit_seasonal(np.hstack([D10, W5])),
+    "OLS, daily K=24": fit_seasonal(D24),
+    "OLS, daily K=10 by month + weekly K=5": fit_seasonal(by_month_terms),
+}
+four = pd.DataFrame(
+    [dict(variant=k, seasonal_strength=strength(s, detrended - s), remainder_share=np.var(detrended - s) / np.var(y)) for k, s in fits.items()]
+)
+N["f_ridge"], N["f_ols"], N["f_k24"], N["f_month"] = (four.seasonal_strength.iloc[i] for i in range(4))
+N["f_month_resid"] = four.remainder_share.iloc[3]
+```
+
+```{python}
+#| label: tbl-fourier
+#| tbl-cap: "Seasonal strength of Fourier regressions on the LOESS-detrended series. The trend here is a LOESS smooth with a span of 10% of the data."
+print(four.to_markdown(index=False, floatfmt=".3f"))
+```
+
+- **Regularisation is not the reason for the low score.** Ridge and plain least squares both reach `{python} f"{N['f_ridge']:.2f}"`.
+- **Resolution is not the reason either.** Using 24 harmonics instead of 10 gives `{python} f"{N['f_k24']:.2f}"`.
+- **A shape that changes with the season helps, but only partly.** Letting the daily shape scale by month raises strength to `{python} f"{N['f_month']:.2f}"`, which still trails STL (`{python} f"{N['stl_daily']:.2f}"`).
+- **Reading:** with a fixed shape, about `{python} f"{100 * four.remainder_share.iloc[1]:.0f}"`% of the variance stays in the remainder, against `{python} f"{100 * N['mstl_resid']:.0f}"`% for MSTL. The seasonal pattern changes over time, and the more flexibly a method lets it change, the more variance it assigns to seasonality.
+- **Caution:** part of STL's higher score is flexibility, not insight. A seasonal component that can change every week also absorbs week-specific noise. Whether that helps depends on the forecast, which the next chapters test.
+
+## Automatic features with `tsfeatures`
+
+```{python}
+#| label: tsfeatures
+feats = tsfeatures(
+    pd.DataFrame({"unique_id": config.DEFAULT_ID, "ds": ds, "y": y}),
+    freq=M_DAY,
+    features=[stl_features],
+    threads=1,
+).drop(columns="unique_id")
+fh = lambda slot: f"{int((slot - 1) // 2):02d}:{int(((slot - 1) % 2) * 30):02d}"  # slots are 1-based here
+N["ts_peak"], N["ts_trough"] = fh(int(feats["peak"].iloc[0])), fh(int(feats["trough"].iloc[0]))
+N["ts_strength"] = float(feats["seasonal_strength"].iloc[0])
+N["ts_trend"] = float(feats["trend"].iloc[0])
+```
+
+```{python}
+#| label: tbl-tsfeatures
+#| tbl-cap: "STL features from tsfeatures for the default household (single period of 48)."
+print(feats.T.rename(columns={0: "value"}).to_markdown(floatfmt=".3f"))
+```
+
+- `tsfeatures` reports a seasonal strength of `{python} f"{N['ts_strength']:.2f}"` and a trend strength of `{python} f"{N['ts_trend']:.2f}"`, computed from a single-period STL with its own settings, so they differ a little from our table.
+- It reports the daily **peak at `{python} N['ts_peak']`** and **trough at `{python} N['ts_trough']`**, the same times found by direct averaging in the EDA chapter. Two independent methods agreeing is a useful check.
+- These features are cheap per series, which is why they are used to screen many series (see the forecastability chapter).
+
+## Takeaways
+
+- Daily seasonality is the dominant structure (strength `{python} f"{N['mstl_daily']:.2f}"`), the weekly cycle is weaker (`{python} f"{N['mstl_weekly']:.2f}"`), and about `{python} f"{100 * N['mstl_resid']:.0f}"`% of the variance is left after both.
+- The **remainder is not noise**: lag 1 autocorrelation is `{python} N['r1']`. A model that uses recent values can beat any pure seasonal pattern.
+- The **trend is a temperature-driven yearly cycle**, not a flat line. The seasonal shape also changes size across the year (a factor of `{python} N['amp_ratio']` between July and December).
+- Method choice changes the answer: classical (`{python} f"{N['cl_daily']:.2f}"`), STL (`{python} f"{N['stl_daily']:.2f}"`) and Fourier (`{python} f"{N['f_ols']:.2f}"`) give very different daily strength on the same series. In-sample strength measures flexibility as well as structure.
+- In practice: run MSTL first to see which periods matter and whether the remainder is white. Use the result to decide the model, not to claim accuracy.
+
+## Exercises
+
+1. Run `STL(y, period=48, seasonal=101)`. A larger seasonal window forces a more stable shape. Does the daily strength move toward the classical value?
+2. Decompose three other households from block 7. Do they share the same peak and trough times, as the EDA chapter suggests they might not?
+3. Add `periods=[48, 336, 336 * 52]` to MSTL. What happens, and why is a yearly period only weakly identified with about two years of data?
+
+## Further reading
+
+- Hyndman & Athanasopoulos, [*Forecasting: Principles and Practice* (3rd ed.), Time series decomposition](https://otexts.com/fpp3/decomposition.html)
+- Cleveland, Cleveland, McRae & Terpenning (1990), *STL: A Seasonal-Trend Decomposition Procedure Based on Loess*.
+- Bandara, Hyndman & Bergmeir (2021), *MSTL: A Seasonal-Trend Decomposition Algorithm for Time Series with Multiple Seasonal Patterns*.
+- Wang, Smith & Hyndman (2006), *Characteristic-based clustering for time series data* (strength measures).
