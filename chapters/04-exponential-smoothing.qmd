@@ -1,0 +1,345 @@
+---
+title: "Exponential smoothing (ETS)"
+---
+
+## Why this chapter
+
+- Exponential smoothing is the first family that **learns from the data** instead of copying one past value. Each forecast is a weighted average of the past, with weights that fade for older observations.
+- It builds up in steps (level, then trend, then seasonality), so it is a good place to see **what each component buys** on real data.
+- The chapter ends with a warning: on half-hourly data with two seasonal cycles, the textbook ETS machinery runs into limits. That sets up the models in later chapters.
+
+```{python}
+#| label: setup
+import numpy as np
+import pandas as pd
+import polars as pl
+import plotly.graph_objects as go
+from statsforecast import StatsForecast
+from statsforecast.models import AutoETS
+from statsmodels.stats.diagnostic import acorr_ljungbox
+
+from tsf import config, tracking
+from tsf.data import load_series
+from tsf.plotting import plot_ets_components, plot_residuals_diagnostic, setup_plotly
+from tsf.runner import Variant, run_statsforecast
+
+setup_plotly()
+CHAPTER = "04-exponential-smoothing"
+N = {}  # numbers quoted in the text
+series = load_series()
+```
+
+## Intuition
+
+- Imagine estimating "how much electricity does this house use right now?" You trust the latest reading most, yesterday's a bit less, last month's very little. Exponential smoothing formalises that.
+- A single number $\alpha$ between 0 and 1 sets how fast trust fades. Large $\alpha$: react quickly, noisy. Small $\alpha$: smooth, slow to adapt.
+- Extra components handle structure the level cannot: a **trend** (slope) and **seasonality** (a repeating pattern). Each has its own fading-trust parameter.
+
+## The model in depth
+
+### Simple exponential smoothing: ETS(A,N,N)
+
+The forecast is a weighted average whose weights decay geometrically:
+
+$$\hat{y}_{t+1|t} = \alpha y_t + \alpha(1-\alpha)\,y_{t-1} + \alpha(1-\alpha)^2\,y_{t-2} + \cdots$$
+
+Written as a recursion on a hidden **level** $\ell_t$:
+
+$$\ell_t = \alpha y_t + (1-\alpha)\,\ell_{t-1}, \qquad \hat{y}_{t+h|t} = \ell_t \quad (h = 1, 2, \dots)$$
+
+- $\ell_t$ is the estimated level after seeing $y_t$ and $\alpha \in (0,1)$ the smoothing parameter.
+- The forecast is **flat**: the same value for every horizon. SES cannot represent a trend or a daily cycle.
+
+### The state-space form
+
+ETS stands for **E**rror, **T**rend, **S**easonal. Writing the recursion as a state-space model gives a proper statistical model with a likelihood, so parameters can be estimated by maximum likelihood, models can be compared with information criteria, and prediction intervals follow from the model. For ETS(A,N,N):
+
+$$y_t = \ell_{t-1} + \varepsilon_t, \qquad \ell_t = \ell_{t-1} + \alpha\,\varepsilon_t, \qquad \varepsilon_t \sim N(0,\sigma^2)$$
+
+- The first equation is the **measurement**: the observation is the previous level plus noise.
+- The second is the **state update**: the level moves by a fraction $\alpha$ of the latest error.
+
+### Adding a trend: Holt, ETS(A,A,N)
+
+$$\ell_t = \alpha y_t + (1-\alpha)(\ell_{t-1} + b_{t-1}), \qquad b_t = \beta(\ell_t - \ell_{t-1}) + (1-\beta)\,b_{t-1}$$
+
+$$\hat{y}_{t+h|t} = \ell_t + h\,b_t$$
+
+- $b_t$ is the slope. The forecast is a straight line that grows without limit.
+- **Damped trend**, ETS(A,Ad,N), multiplies the slope by $\phi \in (0,1)$ at each step, so the line flattens: $\hat{y}_{t+h|t} = \ell_t + (\phi + \phi^2 + \dots + \phi^h)\,b_t$.
+
+### Adding seasonality: Holt-Winters, ETS(A,A,A)
+
+With seasonal period $m$ (here 48 for a day or 336 for a week):
+
+$$y_t = \ell_{t-1} + b_{t-1} + s_{t-m} + \varepsilon_t$$
+
+$$\ell_t = \alpha(y_t - s_{t-m}) + (1-\alpha)(\ell_{t-1} + b_{t-1})$$
+
+$$b_t = \beta(\ell_t - \ell_{t-1}) + (1-\beta)\,b_{t-1}$$
+
+$$s_t = \gamma\,(y_t - \ell_{t-1} - b_{t-1}) + (1-\gamma)\,s_{t-m}$$
+
+$$\hat{y}_{t+h|t} = \ell_t + h\,b_t + s_{t+h-m\left(\lfloor (h-1)/m \rfloor + 1\right)}$$
+
+- $s_t$ is the seasonal effect for this position in the cycle, so the model stores **$m$ seasonal states**: 48 for daily, 336 for weekly.
+- The level is updated from the *deseasonalised* observation $y_t - s_{t-m}$. Without this, the level would bounce up and down with the daily cycle.
+- $\gamma$ controls how fast the seasonal shape adapts. Small $\gamma$ means the shape is almost fixed.
+- The last term in the forecast picks the seasonal state for the target position, cycling through the $m$ stored values.
+
+### The ETS taxonomy
+
+Each model is a triple (Error, Trend, Seasonal):
+
+| Letter | Options | Meaning |
+|---|---|---|
+| Error | A, M | additive (constant noise) or multiplicative (noise grows with the level) |
+| Trend | N, A, Ad | none, additive, additive damped |
+| Seasonal | N, A, M | none, additive, multiplicative (swings scale with the level) |
+
+- Multiplicative components need **strictly positive** data, because they divide by the level or the seasonal state.
+- Parameters $(\alpha, \beta, \gamma, \phi)$ and the initial states are estimated by maximum likelihood.
+- **AICc** (small-sample corrected AIC) balances fit against the number of parameters. Every seasonal state counts as a parameter, so long seasonal periods are penalised heavily.
+
+## Assumptions and failure modes
+
+- **One seasonal period only.** Half-hourly electricity has a daily *and* a weekly cycle. ETS can hold one: daily ($m=48$) or weekly ($m=336$), not both.
+- **Long periods are expensive and hard to estimate.** $m=336$ means 336 seasonal states to learn from 789 days of data (about 113 weeks, so each weekly slot is seen 113 times).
+- **Multiplicative forms need positive data.** This series has exact zeros (see below), so they fail.
+- **Intervals assume normal, uncorrelated errors**, which we check in the diagnostics.
+- **No external drivers.** Weather and holidays cannot enter an ETS model.
+
+## Implementation
+
+- `statsforecast.models.AutoETS(model="ANN", season_length=1)` fits one fixed form. The three letters in `model` are Error, Trend, Seasonal. `"Z"` means "choose automatically".
+- `damped` controls the damped trend: `False` forbids it, `True` forces it, and the default `None` lets the fit **choose**.
+
+::: {.callout-warning}
+## A silent default
+`AutoETS(model="AAA")` with the default `damped=None` can return a *damped* model. In our data it did: the fit reported `ETS(A,Ad,A)`. Always set `damped=False` when you mean the undamped Holt-Winters model.
+:::
+
+```{python}
+#| label: zeros
+N["zeros"] = int((series["y"] == 0).sum())
+N["n"] = f"{series.height:,}"
+```
+
+- The series has `{python} N['zeros']` exact zeros out of `{python} N['n']` readings, so multiplicative error or seasonality cannot be fitted. The next chunk shows the failure.
+
+```{python}
+#| label: multiplicative-fails
+try:
+    StatsForecast(models=[AutoETS(model="MNM", season_length=48)], freq=config.FREQ).fit(df=series)
+except Exception as exc:
+    print(f"{type(exc).__name__}: {exc}")
+```
+
+## Fit on London data
+
+Eight variants, from the simplest to the automatic search. Each is one **iteration** in MLflow, in the order tried.
+
+```{python}
+#| label: variants
+def ets(column, iteration, **kw):
+    params = {"model": kw["model"], "damped": kw.get("damped"), "season_length": kw.get("season_length", 1)}
+    return Variant(column, AutoETS(alias=column, **kw), "ETS", iteration, params)
+
+
+VARIANTS = [
+    ets("SES", "v1-ses", model="ANN", season_length=1),
+    ets("Holt", "v2-holt", model="AAN", damped=False, season_length=1),
+    ets("DampedHolt", "v3-damped-holt", model="AAN", damped=True, season_length=1),
+    ets("SeasonalDaily", "v4-ana-s48", model="ANA", season_length=48),
+    ets("HoltWintersDaily", "v5-holt-winters-s48", model="AAA", damped=False, season_length=48),
+    ets("DampedHoltWintersDaily", "v6-damped-hw-s48", model="AAA", damped=True, season_length=48),
+    ets("SeasonalWeekly", "v7-ana-s336", model="ANA", season_length=336),
+    ets("AutoETS", "v8-auto-s48", model="ZZZ", season_length=48),
+]
+COLUMNS = [v.column for v in VARIANTS]
+run_single = run_statsforecast(series, VARIANTS, protocol="single-h48", chapter=CHAPTER, family="ets")
+run_cv10 = run_statsforecast(series, VARIANTS, protocol="single-h48-cv10", chapter=CHAPTER, family="ets")
+N["fit_cv10"] = f"{sum(run_cv10.seconds.values()):.0f}"
+```
+
+- Fitting all eight variants on ten windows took about `{python} N['fit_cv10']` seconds in total.
+
+### What the fit learned
+
+```{python}
+#| label: fitted-params
+#| tbl-cap: "Fitted smoothing parameters of selected variants on the full series (alpha: level, beta: trend, gamma: seasonal, phi: damping)."
+def fit_full(estimator):
+    sf = StatsForecast(models=[estimator], freq=config.FREQ).fit(df=series)
+    return sf.fitted_[0, 0].model_
+
+
+fitted = {
+    "SES": fit_full(AutoETS(model="ANN", season_length=1)),
+    "HoltWintersDaily": fit_full(AutoETS(model="AAA", damped=False, season_length=48)),
+    "AutoETS": fit_full(AutoETS(model="ZZZ", season_length=48)),
+}
+rows = []
+for name, m in fitted.items():
+    alpha, beta, gamma, phi = (None if np.isnan(x) else float(x) for x in m["par"][:4])
+    rows.append(dict(variant=name, selected=m["method"], alpha=alpha, beta=beta, gamma=gamma, phi=phi,
+                     states=m["nstate"], aicc=m["aicc"], sigma=float(np.sqrt(m["sigma2"]))))
+print(pd.DataFrame(rows).to_markdown(index=False, floatfmt=".4g"))
+N["alpha_ses"] = f"{rows[0]['alpha']:.2f}"
+N["auto_method"] = rows[2]["selected"]
+N["aicc_auto"] = f"{rows[2]['aicc']:,.0f}"
+N["aicc_hw"] = f"{rows[1]['aicc']:,.0f}"
+N["gamma_hw"] = f"{rows[1]['gamma']:.3f}"
+```
+
+- SES chooses $\alpha =$ `{python} N['alpha_ses']`: heavy weight on the most recent reading, because half-hourly use is highly persistent from one step to the next.
+- Holt-Winters learns a small seasonal parameter, $\gamma =$ `{python} N['gamma_hw']`: the daily shape adapts slowly.
+- **`AutoETS` selected `{python} N['auto_method']`**, the non-seasonal model. Its AICc is `{python} N['aicc_auto']` against `{python} N['aicc_hw']` for Holt-Winters. AICc rewards the one-step-ahead fit, where a non-seasonal model does well because the previous half hour is such a good predictor. It does not reward multi-step accuracy, which is what our one-day horizon needs.
+
+### Components of the daily Holt-Winters fit
+
+```{python}
+#| label: fig-components
+#| fig-cap: "ETS(A,A,A) with a daily season, last 3 weeks. The level moves slowly, the slope stays near zero, and the seasonal component repeats the same daily shape; the residual is what is left."
+m = fitted["HoltWintersDaily"]
+states = m["states"][1:]  # drop the initial state
+tail = slice(-3 * 7 * 48, None)
+plot_ets_components(
+    time=series["ds"].to_numpy()[tail],
+    observed=series["y"].to_numpy()[tail],
+    level=states[tail, 0],
+    slope=states[tail, 1],
+    season=states[tail, 2],
+    resid=m["residuals"][tail],
+)
+```
+
+## Results
+
+Read back from MLflow, next to the two seasonal naive baselines from chapter 3.
+
+```{python}
+#| label: results
+def results(protocol):
+    runs = tracking.latest_runs(protocol)
+    runs = runs.filter(
+        (pl.col("chapter") == CHAPTER)
+        | ((pl.col("chapter") == "03-baselines") & (pl.col("model") == "SeasonalNaive"))
+    )
+    cols = ["chapter", "model", "iteration", "mae", "rmse", "mase", "smape", "coverage_80", "fit_seconds"]
+    return runs.select(cols).sort("mae").to_pandas()
+
+
+res_single, res_cv10 = results("single-h48"), results("single-h48-cv10")
+```
+
+```{python}
+#| label: tbl-results-single
+#| tbl-cap: "ETS variants and seasonal naive baselines on the single test day (single-h48), sorted by MAE."
+print(res_single.drop(columns="chapter").to_markdown(index=False, floatfmt=".3f"))
+```
+
+```{python}
+#| label: tbl-results-cv10
+#| tbl-cap: "The same models averaged over 10 daily windows (single-h48-cv10), sorted by MAE."
+print(res_cv10.drop(columns="chapter").to_markdown(index=False, floatfmt=".3f"))
+```
+
+```{python}
+#| label: numbers
+def get(df, iteration, col, model="ETS"):
+    return float(df.loc[(df["iteration"] == iteration) & (df["model"] == model), col].iloc[0])
+
+
+WEEKLY = "v2-weekly-s336"
+for tag, df in [("s", res_single), ("c", res_cv10)]:
+    N[f"{tag}_sn_mae"] = get(df, WEEKLY, "mae", "SeasonalNaive")
+    N[f"{tag}_sn_rmse"] = get(df, WEEKLY, "rmse", "SeasonalNaive")
+    for it in ["v1-ses", "v2-holt", "v3-damped-holt", "v4-ana-s48", "v5-holt-winters-s48",
+               "v6-damped-hw-s48", "v7-ana-s336", "v8-auto-s48"]:
+        N[f"{tag}_{it[:2]}_mae"] = get(df, it, "mae")
+        N[f"{tag}_{it[:2]}_rmse"] = get(df, it, "rmse")
+        N[f"{tag}_{it[:2]}_cov"] = get(df, it, "coverage_80")
+        N[f"{tag}_{it[:2]}_sec"] = get(df, it, "fit_seconds")
+ha = tracking.latest_runs("single-h48-cv10", chapter="03-baselines").filter(pl.col("model") == "HistoricAverage")
+N["c_ha_mae"] = float(ha["mae"][0])
+pct = lambda better, worse: 100 * (1 - better / worse)
+N["gain_mae"] = pct(N["c_v4_mae"], N["c_sn_mae"])
+N["gain_rmse"] = pct(N["c_v4_rmse"], N["c_sn_rmse"])
+N["single_loss"] = 100 * (N["s_v6_mae"] / N["s_sn_mae"] - 1)
+N["flat_spread"] = max(N[f"c_v{i}_mae"] for i in (1, 2, 3, 8)) - min(N[f"c_v{i}_mae"] for i in (1, 2, 3, 8))
+N["auto_slow"] = N["c_v8_sec"] / N["c_v1_sec"]
+```
+
+- **The ranking flips between protocols.** On the single test day the best ETS (MAE `{python} f"{N['s_v6_mae']:.3f}"`) is `{python} f"{N['single_loss']:.0f}"`% *worse* than the weekly seasonal naive (`{python} f"{N['s_sn_mae']:.3f}"`). Over 10 windows the best ETS, the trendless daily-seasonal model (`v4`), is better: MAE `{python} f"{N['c_v4_mae']:.3f}"` vs `{python} f"{N['c_sn_mae']:.3f}"` (`{python} f"{N['gain_mae']:.0f}"`% lower) and RMSE `{python} f"{N['c_v4_rmse']:.3f}"` vs `{python} f"{N['c_sn_rmse']:.3f}"` (`{python} f"{N['gain_rmse']:.0f}"`% lower). Trust the 10-window result.
+- **Seasonality is the component that matters.** The non-seasonal models (SES, Holt, damped Holt) all give MAE about `{python} f"{N['c_v1_mae']:.2f}"` over 10 windows, within `{python} f"{N['flat_spread']:.4f}"` kWh of each other. They forecast a flat line, so a trend term has nothing to add.
+- **Trend does not help, even with seasonality.** Adding a trend to the daily seasonal model raises MAE from `{python} f"{N['c_v4_mae']:.3f}"` (`v4`) to `{python} f"{N['c_v5_mae']:.3f}"` (`v5`). Damping it recovers most of the loss (`{python} f"{N['c_v6_mae']:.3f}"`, `v6`), which is consistent with damping shrinking a trend the data does not have (a hypothesis; the fitted slope is close to zero in both cases).
+- **Daily beats weekly seasonality in ETS.** The weekly model (`v7`) has MAE `{python} f"{N['c_v7_mae']:.3f}"` against `{python} f"{N['c_v4_mae']:.3f}"` for daily, and is about `{python} f"{N['c_v7_sec'] / N['c_v4_sec']:.0f}"` times slower. Its 336 seasonal states are learned from few repeats, so the weekly shape is noisier than the daily one.
+- **Automatic selection chose the worst family.** `AutoETS` (`v8`) returned the non-seasonal model, matching SES exactly, and took `{python} f"{N['auto_slow']:.0f}"` times longer to fit. AICc scores one-step fit; our task is a 48-step forecast. When the horizon is far longer than one step, check what the selection criterion optimises.
+- **Intervals:** the seasonal models cover about `{python} f"{100 * N['c_v4_cov']:.0f}"`% of points with nominal 80% intervals. The flat models cover `{python} f"{100 * N['c_v1_cov']:.0f}"`%: their intervals are too wide because the level model treats the daily cycle as noise.
+
+## Diagnostics
+
+Residuals of the best variant (daily seasonal, no trend), fitted on the full series. These are in-sample one-step-ahead errors.
+
+```{python}
+#| label: diagnostics
+from statsmodels.tsa.stattools import acf
+
+best = fit_full(AutoETS(model="ANA", season_length=48))
+resid_best = np.asarray(best["residuals"])
+sn = StatsForecast(models=[__import__("statsforecast").models.SeasonalNaive(season_length=336, alias="sn")], freq=config.FREQ)
+sn.forecast(df=series, h=config.H, fitted=True)
+fv = sn.forecast_fitted_values().filter(pl.col("sn").is_not_nan())
+resid_sn = (fv["y"] - fv["sn"]).to_numpy()
+
+N["acf1_ets"] = f"{acf(resid_best, nlags=1)[1]:.2f}"
+N["acf1_sn"] = f"{acf(resid_sn, nlags=1)[1]:.2f}"
+N["std_ets"] = f"{resid_best.std():.3f}"
+N["std_sn"] = f"{resid_sn.std():.3f}"
+```
+
+```{python}
+#| label: fig-residuals
+#| fig-cap: "Residual diagnostics of ETS(A,N,A) with a daily season, last 8 weeks. Look at the autocorrelation panel: bars outside the shaded band mean structure is left in the errors, as for the seasonal naive in chapter 3."
+recent = slice(-8 * 336, None)
+plot_residuals_diagnostic(
+    residuals=resid_best[recent], time=series["ds"].to_numpy()[recent], nlags=100, width=1000, height=600
+)
+```
+
+```{python}
+#| label: tbl-ljungbox
+#| tbl-cap: "Ljung-Box test on ETS(A,N,A) residuals (all in-sample residuals)."
+lb = acorr_ljungbox(resid_best, lags=[1, 48, 336])
+lb.index.name = "lags"
+print(lb.reset_index().to_markdown(index=False, floatfmt=".4g"))
+p_max = lb["lb_pvalue"].max()
+N["lb"] = "numerically zero" if p_max < 1e-12 else f"at most {p_max:.1e}"
+```
+
+- Residual standard deviation is `{python} N['std_ets']` kWh for ETS against `{python} N['std_sn']` kWh for the weekly seasonal naive. ETS averages over many past days instead of copying one value, so its errors are smaller. (The two are not strictly like for like: ETS residuals are one step ahead, the seasonal naive's are one week ahead.)
+- **Lag 1 autocorrelation is not reduced:** `{python} N['acf1_ets']` for ETS against `{python} N['acf1_sn']` for the seasonal naive. An error in one half hour still predicts the next. Smoothing the level does not capture that; a model with autoregressive terms can.
+- The Ljung-Box p-values are `{python} N['lb']`: errors are still autocorrelated. ETS has one smoothing level and one seasonal shape; it cannot use the temperature, the previous few hours as separate inputs, or a weekly pattern on top of a daily one.
+- **Implication:** next, ARIMA models of the short-term dependence (the next chapter), then regression with temperature and calendar effects, then models that carry two seasonal cycles.
+
+## Takeaways
+
+- ETS is a family of recursions with a likelihood behind them: level, optional trend, optional seasonality.
+- On this data **only seasonality matters**. Level-only and trend models forecast a flat line and score MAE about `{python} f"{N['c_v1_mae']:.2f}"`, worse than the historic average from chapter 3 (`{python} f"{N['c_ha_mae']:.2f}"`).
+- The best variant was the *simplest seasonal one* (`ETS(A,N,A)`, daily). More components (trend, weekly season) made it worse.
+- Do not trust automatic selection blindly. `AutoETS` picked the non-seasonal model here because AICc measures one-step fit.
+- Check the data before choosing: exact zeros ruled out the multiplicative forms.
+- In practice: use ETS for series with one clear seasonal cycle of moderate length and no external drivers. For half-hourly load, treat it as a strong baseline above the seasonal naive, not as the final answer.
+
+## Exercises
+
+1. Fit `ETS(A,N,A)` with `season_length=96` (two days). What does the seasonal component look like, and does accuracy change?
+2. Compare `ETS(A,N,A)` on a weekday-only and a weekend-only test window. Does one daily shape serve both?
+3. Replace the 10 windows with 30. Does the ranking of `v4`, `v5` and `v6` change?
+
+## Further reading
+
+- Hyndman & Athanasopoulos, [*Forecasting: Principles and Practice* (3rd ed.), Exponential smoothing](https://otexts.com/fpp3/expsmooth.html)
+- Hyndman, Koehler, Ord & Snyder (2008), *Forecasting with Exponential Smoothing: The State Space Approach*.
+- [StatsForecast `AutoETS`](https://nixtlaverse.nixtla.io/statsforecast/src/core/models.html#autoets)
