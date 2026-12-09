@@ -1,0 +1,40 @@
+# Preface {.unnumbered}
+
+This book is a hands-on manual for **applied time series forecasting**. It starts from simple baselines and builds up to statistical, machine learning and probabilistic models. Every model is explained (intuition, math, assumptions) and then fitted on the same real dataset: half-hourly electricity use of households in London.
+
+## How to read this book
+
+- Read in order. Each chapter assumes the earlier ones.
+- Every model chapter follows the same outline: why, intuition, the model in depth, assumptions, implementation, fit, diagnostics, results, takeaways.
+- Every model is compared against the same baselines on the same test window, so numbers are comparable across chapters.
+
+## Shared evaluation setup
+
+```{python}
+#| label: setup-protocol
+#| echo: false
+from tsf import config
+
+N = {
+    "id": config.DEFAULT_ID,
+    "h": config.H,
+    "season": config.SEASON_LENGTH,
+    "levels": ", ".join(f"{l}%" for l in config.LEVELS),
+}
+```
+
+- **Series:** household `{python} N['id']`, half-hourly.
+- **Horizon:** `{python} N['h']` steps, one day ahead.
+- **Seasonal period:** `{python} N['season']` steps, one day.
+- **Prediction intervals:** `{python} N['levels']`.
+- **Metrics:** MAE, RMSE, MASE and sMAPE, defined in the baselines chapter.
+
+## Reproduce
+
+```bash
+uv sync
+uv run python scripts/download_data.py   # raw Kaggle data, needs ~/.kaggle/kaggle.json
+uv run python scripts/prepare_data.py    # processed parquet
+uv run quarto render
+uv run mlflow ui --backend-store-uri sqlite:///mlflow.db
+```

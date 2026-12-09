@@ -1,0 +1,36 @@
+project:
+  type: book
+  output-dir: _book
+
+book:
+  title: "Applied Time Series Forecasting"
+  subtitle: "A hands-on manual with London smart meter data"
+  author: "Huy Dang"
+  chapters:
+    - index.qmd
+    - part: "Foundations"
+      chapters:
+        - chapters/00-data.qmd
+    # Parts below are added as chapters are migrated (see plans/quarto-migration-plan.md).
+
+format:
+  html:
+    theme: cosmo
+    css: custom.css
+    toc: true
+    toc-depth: 3
+    code-fold: true
+    code-tools: true
+    number-sections: true
+    highlight-style: github
+    code-overflow: scroll
+    html-math-method: katex
+
+execute:
+  freeze: auto
+  cache: false
+  warning: false
+  message: false
+  error: false
+
+jupyter: london-tsf

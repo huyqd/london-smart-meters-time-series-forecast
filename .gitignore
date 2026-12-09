@@ -177,3 +177,13 @@ cython_debug/
 data
 .DS_Store
 __pycache__
+# Quarto / MLflow
+mlruns/
+mlflow.db
+_book/
+.quarto/
+.jupyter_cache/
+/.quarto
+
+/.quarto/
+**/*.quarto_ipynb

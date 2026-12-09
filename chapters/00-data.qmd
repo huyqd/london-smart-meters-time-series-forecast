@@ -1,0 +1,166 @@
+---
+title: "The data and the evaluation setup"
+---
+
+## Why this chapter
+
+- Every later chapter uses the same data and the same test window, so models can be compared fairly.
+- This chapter explains where the data comes from, what was cleaned, and what the shared evaluation setup is.
+- Read it once; later chapters only import the helpers (`tsf.data`, `tsf.config`).
+
+```{python}
+#| label: setup
+import pandas as pd
+import polars as pl
+import plotly.express as px
+
+from tsf import config
+from tsf.data import load_long, load_series
+from tsf.plotting import setup_plotly
+
+setup_plotly()
+N = {}  # numbers quoted in the text
+```
+
+## The dataset
+
+- **Source:** the *Smart meters in London* dataset on Kaggle (`{python} config.KAGGLE_DATASET`), published by UK Power Networks as part of the Low Carbon London project. License: ODbL-1.0.
+- **What it measures:** electricity use in kWh per half hour for households with a smart meter, plus household attributes (ACORN socio-economic group), UK bank holidays and hourly weather from Dark Sky.
+- **Subset used here:** the first eight of the 112 half-hourly files (`block_0` to `block_7`). Block 7 is the one most chapters use.
+
+```{python}
+#| label: dataset-summary
+#| tbl-cap: "Size of the processed dataset used in this book."
+all_data = load_long(blocks=None)
+N["rows"] = f"{all_data.height:,}"
+N["households"] = f"{all_data['unique_id'].n_unique()}"
+N["start"] = f"{all_data['ds'].min():%Y-%m-%d}"
+N["end"] = f"{all_data['ds'].max():%Y-%m-%d}"
+N["block7"] = f"{all_data.filter(pl.col('file') == config.DEFAULT_BLOCK)['unique_id'].n_unique()}"
+
+per_block = (
+    all_data.group_by("file")
+    .agg(households=pl.col("unique_id").n_unique(), rows=pl.len())
+    .sort("file")
+)
+print(per_block.to_pandas().to_markdown(index=False, floatfmt=",.0f"))
+```
+
+- The processed data holds `{python} N['rows']` half-hourly rows for `{python} N['households']` households, from `{python} N['start']` to `{python} N['end']`.
+- Block 7 has `{python} N['block7']` households.
+
+## From raw files to a tidy table
+
+The raw download is 9.6 GB of CSV files. `scripts/prepare_data.py` turns blocks 0 to 7 into one parquet file in long format: one row per household and half hour, with the columns Nixtla libraries expect (`unique_id`, `ds`, `y`).
+
+```bash
+uv run python scripts/download_data.py   # Kaggle download, skipped if already present
+uv run python scripts/prepare_data.py    # builds data/london_smart_meters/processed/blocks_0-7_long.parquet
+```
+
+What the preparation does, and why:
+
+- **Parse values.** The reading column is text padded with spaces, and missing readings are the word `Null`. They become numbers and real nulls.
+- **Drop off-grid rows.** A few rows per block have timestamps off the half-hour grid (for example 15:13:31). All of them have a null reading, so they carry no information and are dropped. The script stops with an error if one ever carries a value.
+- **Clip the window.** Keep 2012-01-01 to 2014-02-27, the range the original notebooks used. Earlier months have few households reporting.
+- **Complete the grid.** Every household is reindexed to a full 30-minute grid. A missing reading stays null. Forecasting libraries need regular timestamps, and gaps must be visible to be handled (see the missing data chapter).
+- **Join context.** Household group (ACORN), bank holiday name, and hourly weather (shared by both half hours of an hour).
+
+::: {.callout-warning}
+## Upstream data quirk
+The Kaggle bank holiday file lists the 2012 New Year substitute day as `2012-02-01`. It should be `2012-01-02` (day and month swapped). It is kept as published so results stay comparable with the original analysis. Holidays are not used as a feature in the chapters that follow.
+:::
+
+## The series used in most chapters
+
+```{python}
+#| label: default-series
+#| tbl-cap: "The default series: one household, half-hourly."
+series_raw = load_series(fill=None)
+series = load_series()
+N["id"] = config.DEFAULT_ID
+N["n"] = f"{series.height:,}"
+N["days"] = f"{series.height / config.SEASON_LENGTH:,.0f}"
+N["nulls"] = f"{series_raw['y'].null_count()}"
+N["mean"] = f"{series['y'].mean():.3f}"
+N["max"] = f"{series['y'].max():.2f}"
+
+desc = series.select(
+    pl.col("y").min().alias("min"),
+    pl.col("y").quantile(0.25).alias("p25"),
+    pl.col("y").median().alias("median"),
+    pl.col("y").mean().alias("mean"),
+    pl.col("y").quantile(0.75).alias("p75"),
+    pl.col("y").max().alias("max"),
+)
+print(desc.to_pandas().to_markdown(index=False, floatfmt=".3f"))
+```
+
+- Household `{python} N['id']` has `{python} N['n']` observations (`{python} N['days']` days) and `{python} N['nulls']` missing reading, which is forward-filled by `load_series()`.
+- Mean use is `{python} N['mean']` kWh per half hour, with a peak of `{python} N['max']` kWh.
+
+```{python}
+#| label: fig-two-weeks
+#| fig-cap: "Two weeks of half-hourly use for the default household. Look for the daily rhythm and the difference between weekdays and the weekend."
+last = series.filter(pl.col("ds") >= pl.col("ds").max() - pl.duration(days=14))
+fig = px.line(last.to_pandas(), x="ds", y="y", labels={"ds": "Time", "y": "Energy (kWh per half hour)"})
+fig.update_layout(height=320, margin=dict(l=40, r=10, t=10, b=40))
+fig
+```
+
+## The shared evaluation setup
+
+All values live in `tsf.config`; chapters never hard-code them.
+
+```{python}
+#| label: protocol-table
+#| tbl-cap: "Constants every chapter imports from tsf.config."
+train_end = series["ds"].sort()[-config.H - 1]
+test_start = series["ds"].sort()[-config.H]
+N["train_end"] = f"{train_end:%Y-%m-%d %H:%M}"
+N["test_start"] = f"{test_start:%Y-%m-%d %H:%M}"
+N["test_end"] = f"{series['ds'].max():%Y-%m-%d %H:%M}"
+
+rows = [
+    ("Series", config.DEFAULT_ID),
+    ("Frequency", "30 minutes"),
+    ("Horizon `H`", f"{config.H} steps (one day)"),
+    ("Seasonal period", f"{config.SEASON_LENGTH} steps (one day); {config.WEEK_LENGTH} steps = one week"),
+    ("Windows", f"{config.N_WINDOWS} (step size {config.STEP_SIZE})"),
+    ("Interval levels", ", ".join(f"{l}%" for l in config.LEVELS)),
+    ("Random seed", config.SEED),
+]
+print(pd.DataFrame(rows, columns=["Setting", "Value"]).to_markdown(index=False))
+```
+
+- **Training data** ends at `{python} N['train_end']`. **Test window:** `{python} N['test_start']` to `{python} N['test_end']`, the last 48 half hours.
+- The test window is the **last day only**. It is a noisy estimate: one unusual day can change the ranking. Chapters that need a steadier comparison use the `single-h48-cv10` protocol (10 windows).
+- **Protocols** are the unit of comparison. Runs are only ranked against runs with the same protocol (see @sec-tracking).
+
+| Protocol | Series | Horizon | Windows | Used for |
+|---|---|---|---|---|
+| `single-h48` | one household | 48 | 1 | most chapters |
+| `single-h48-cv10` | one household | 48 | 10 | steadier comparison |
+| `block7-h48` | 50 households of block 7 | 48 | 1 | local vs global chapters |
+
+## How results are tracked {#sec-tracking}
+
+- Every model that appears in a results table is logged to **MLflow** (`tsf.tracking`).
+- One MLflow *experiment* per protocol. Each *run* is tagged with the chapter, model family, model name and an **iteration** slug such as `v1-default` or `v2-fourier-k10`.
+- The iteration slug is how we compare refinements of the same model. The final chapter plots what each iteration bought.
+- Re-rendering a chapter logs new runs; the comparison keeps only the newest run for each (protocol, chapter, model, iteration).
+
+```bash
+uv run mlflow ui --backend-store-uri sqlite:///mlflow.db
+```
+
+## Takeaways
+
+- One household, half-hourly, forecast one day ahead, tested on the last day: simple, shared and reproducible.
+- The data has known gaps and quirks; they are cleaned in one place (`scripts/prepare_data.py`) rather than in every chapter.
+- Compare models only within a protocol, and use the iteration slug to track refinements.
+
+## Further reading
+
+- [Smart meters in London (Kaggle)](https://www.kaggle.com/datasets/jeanmidev/smart-meters-in-london)
+- [Hyndman & Athanasopoulos, *Forecasting: Principles and Practice* (3rd ed.)](https://otexts.com/fpp3/)
