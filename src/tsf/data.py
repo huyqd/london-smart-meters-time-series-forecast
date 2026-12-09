@@ -1,0 +1,139 @@
+"""Build and load the London smart meters dataset in long format.
+
+Long format means one row per household and half hour, with the columns Nixtla
+expects (``unique_id``, ``ds``, ``y``) plus household, calendar and weather
+attributes.
+"""
+
+from __future__ import annotations
+
+import logging
+from typing import Iterable
+
+import polars as pl
+
+from tsf import config
+
+logger = logging.getLogger(__name__)
+
+WEATHER_COLUMNS = [
+    "visibility",
+    "windBearing",
+    "temperature",
+    "dewPoint",
+    "pressure",
+    "apparentTemperature",
+    "windSpeed",
+    "precipType",
+    "icon",
+    "humidity",
+    "summary",
+]
+
+
+def _read_block(block: str) -> pl.LazyFrame:
+    path = config.RAW_DIR / "halfhourly_dataset" / "halfhourly_dataset" / f"{block}.csv"
+    return (
+        pl.scan_csv(path, infer_schema_length=0)  # read everything as text, parse below
+        .select(
+            pl.col("LCLid").alias("unique_id"),
+            pl.col("tstp").str.slice(0, 19).str.to_datetime("%Y-%m-%d %H:%M:%S").alias("ds"),
+            # values are padded with spaces and missing readings are the text "Null"
+            pl.col("energy(kWh/hh)").str.strip_chars().cast(pl.Float64, strict=False).alias("y"),
+            pl.lit(block).alias("file"),
+        )
+    )
+
+
+def build_long_dataset(blocks: Iterable[str] = config.BLOCKS) -> pl.DataFrame:
+    """Rebuild the processed dataset from the raw Kaggle files.
+
+    Steps:
+      1. read the half-hourly blocks and parse timestamps and values
+      2. drop off-grid rows (extra meter events, all with a null reading)
+      3. clip to the study window and deduplicate
+      4. reindex every household to a complete 30-minute grid (missing = null)
+      5. join household info, bank holidays and hourly weather
+    """
+    raw = pl.concat([_read_block(b) for b in blocks]).collect()
+
+    on_grid = (pl.col("ds").dt.minute().is_in([0, 30])) & (pl.col("ds").dt.second() == 0)
+    off_grid = raw.filter(~on_grid)
+    non_null = off_grid.filter(pl.col("y").is_not_null()).height
+    logger.info("Dropping %d off-grid rows (%d with a reading)", off_grid.height, non_null)
+    if non_null:
+        raise ValueError(f"{non_null} off-grid rows carry a reading; decide how to align them.")
+
+    df = (
+        raw.filter(on_grid)
+        .filter((pl.col("ds") >= config.START) & (pl.col("ds") < config.END_EXCLUSIVE))
+        .unique(["unique_id", "ds"], keep="first", maintain_order=True)
+    )
+
+    # Complete 30-minute grid per household, from its first to its last observation.
+    grid = (
+        df.group_by("unique_id")
+        .agg(start=pl.col("ds").min(), end=pl.col("ds").max(), file=pl.col("file").first())
+        .with_columns(ds=pl.datetime_ranges("start", "end", interval="30m"))
+        .explode("ds")
+        .select("unique_id", "ds", "file")
+    )
+    df = grid.join(df.select("unique_id", "ds", "y"), on=["unique_id", "ds"], how="left")
+
+    info = pl.read_csv(config.RAW_DIR / "informations_households.csv").select(
+        pl.col("LCLid").alias("unique_id"), "Acorn", "Acorn_grouped"
+    )
+    holidays = pl.read_csv(config.RAW_DIR / "uk_bank_holidays.csv").select(
+        pl.col("Bank holidays").str.to_date("%Y-%m-%d").alias("date"),
+        pl.col("Type").alias("holidays"),
+    )
+    weather = (
+        pl.read_csv(config.RAW_DIR / "weather_hourly_darksky.csv")
+        .with_columns(pl.col("time").str.to_datetime("%Y-%m-%d %H:%M:%S").alias("hour"))
+        .drop("time")
+    )
+
+    df = (
+        df.join(info, on="unique_id", how="left")
+        .with_columns(pl.col("ds").dt.date().alias("date"), pl.col("ds").dt.truncate("1h").alias("hour"))
+        .join(holidays, on="date", how="left")
+        .join(weather, on="hour", how="left")  # hourly value shared by both half hours
+        .drop("date", "hour")
+        .select("unique_id", "ds", "y", "file", "Acorn", "Acorn_grouped", "holidays", *WEATHER_COLUMNS)
+        .sort("unique_id", "ds")
+    )
+    return df
+
+
+def load_long(blocks: Iterable[str] | None = (config.DEFAULT_BLOCK,), columns: list[str] | None = None) -> pl.DataFrame:
+    """Load the processed dataset, optionally restricted to some blocks and columns.
+
+    Missing readings are left as null. Use ``load_series`` for the cleaned series.
+    """
+    lf = pl.scan_parquet(config.PROCESSED_FILE)
+    if blocks is not None:
+        lf = lf.filter(pl.col("file").is_in(list(blocks)))
+    if columns is not None:
+        lf = lf.select(columns)
+    return lf.collect()
+
+
+def load_series(
+    unique_id: str = config.DEFAULT_ID,
+    with_exog: bool = False,
+    fill: str | None = "forward",
+) -> pl.DataFrame:
+    """One household as ``unique_id, ds, y`` (plus weather columns if ``with_exog``).
+
+    ``fill="forward"`` forward-fills the few missing readings, as the original
+    notebooks did. ``fill=None`` keeps the nulls (used by the missing data chapter).
+    """
+    cols = ["unique_id", "ds", "y"] + (["temperature"] if with_exog is True else list(with_exog) if with_exog else [])
+    df = pl.scan_parquet(config.PROCESSED_FILE).filter(pl.col("unique_id") == unique_id).select(cols).collect()
+    if df.is_empty():
+        raise KeyError(f"Unknown unique_id: {unique_id}")
+    if fill == "forward":
+        df = df.with_columns(pl.col("y").forward_fill())
+    elif fill is not None:
+        raise ValueError(f"Unsupported fill: {fill!r}")
+    return df

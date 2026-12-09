@@ -1,5 +1,5 @@
 """
-plotting_utils.py
+tsf.plotting
 -----------------
 Utility functions for time series plotting and diagnostics using Plotly.
 
@@ -724,3 +724,15 @@ def plot_missing_percentage(
         margin=dict(l=50, r=50, t=80, b=50),
     )  # Adjust margins
     fig.show()
+
+
+def setup_plotly(template: str = "plotly_white") -> None:
+    """Configure plotly for Quarto books.
+
+    ``notebook_connected`` loads plotly.js once from a CDN instead of embedding
+    the whole library in every figure, which keeps chapter HTML small.
+    """
+    import plotly.io as pio
+
+    pio.renderers.default = "notebook_connected"
+    pio.templates.default = template
