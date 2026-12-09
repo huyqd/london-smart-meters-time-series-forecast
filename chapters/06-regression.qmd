@@ -1,0 +1,459 @@
+---
+title: "Regression and dynamic regression"
+---
+
+## Why this chapter
+
+- Until now the models only used the series' own past. Regression lets the forecast depend on **other variables**: temperature, and calendar patterns written as smooth curves (Fourier terms).
+- It is also the first place where we see why ordinary regression is not enough for time series: the errors are **autocorrelated**, which breaks the usual inference.
+- The fix, **dynamic regression** (regression plus an ARIMA model for the errors), is the bridge between regression and the ARIMA chapter.
+
+```{python}
+#| label: setup
+from functools import partial
+
+import numpy as np
+import pandas as pd
+import plotly.express as px
+import plotly.graph_objects as go
+import polars as pl
+import statsmodels.api as sm
+from mlforecast import MLForecast
+from sklearn.linear_model import LinearRegression
+from statsforecast import StatsForecast
+from statsforecast.models import AutoARIMA
+from statsmodels.stats.diagnostic import acorr_ljungbox
+from statsmodels.tsa.stattools import acf
+from utilsforecast.feature_engineering import fourier, pipeline
+
+from tsf import config, tracking
+from tsf.cvrun import CVVariant, run_variants
+from tsf.data import load_series
+from tsf.plotting import plot_residuals_diagnostic, setup_plotly
+
+setup_plotly()
+CHAPTER = "06-regression"
+N = {}  # numbers quoted in the text
+raw = load_series(with_exog=["temperature"])
+N["temp_nulls"] = int(raw["temperature"].null_count())
+series = raw.with_columns(pl.col("temperature").forward_fill().backward_fill())
+```
+
+## Intuition
+
+- Think of electricity use as a recipe: a **base pattern** (people sleep at night, cook in the evening) plus an **adjustment** for conditions (colder weather means more heating).
+- Regression fits that recipe: $y_t$ = a weighted sum of features. The weights are learned by least squares.
+- A daily or weekly pattern is not a number we can plug in, so we describe it with **Fourier terms**: sine and cosine waves of different frequencies. A handful of waves can draw a smooth daily shape.
+
+## The model in depth
+
+### Linear regression with time series data
+
+$$y_t = \beta_0 + \beta_1 x_{1,t} + \dots + \beta_p x_{p,t} + \varepsilon_t$$
+
+- $y_t$ is the energy use, $x_{j,t}$ are features known at time $t$ and $\beta_j$ are weights chosen to minimise $\sum_t \varepsilon_t^2$ (ordinary least squares, OLS).
+- OLS assumes the errors $\varepsilon_t$ have zero mean, constant variance and are **uncorrelated with each other**. The last assumption is the one time series data routinely breaks.
+
+### Fourier terms for seasonality
+
+For a seasonal period $m$ (48 for a day, 336 for a week, 17,520 for a year of half hours) and $K$ pairs of waves:
+
+$$s_t = \sum_{k=1}^{K}\left[\alpha_k \sin\!\left(\frac{2\pi k t}{m}\right) + \gamma_k \cos\!\left(\frac{2\pi k t}{m}\right)\right]$$
+
+- $K$ controls flexibility: $K=1$ is a single smooth hump per cycle, large $K$ can follow sharp changes. $K \le m/2$.
+- Each pair adds **two regressors**, so daily $K=10$ adds 20 columns.
+- Unlike ETS (which stores $m$ states) the cost does not grow with $m$, so long and multiple periods are cheap. Several periods can be added together.
+- The terms are deterministic functions of time, so their future values are known exactly.
+
+### Why regression residuals are a problem
+
+If $\varepsilon_t$ is autocorrelated:
+
+- the OLS **point estimates** are still unbiased, so forecasts are not ruined;
+- the **standard errors are wrong** (usually too small), so t-statistics and p-values look better than they are;
+- the **prediction intervals are wrong**, and the forecast ignores information the previous errors carry.
+
+### Dynamic regression
+
+Keep the regression but let the error follow an ARIMA process (written $\eta_t$):
+
+$$y_t = \beta_0 + \sum_j \beta_j x_{j,t} + \eta_t, \qquad \eta_t \sim \text{ARIMA}(p,d,q)$$
+
+- The regression explains what the features can. The ARIMA part explains what is left, using the recent errors.
+- Forecast = regression part + the ARIMA forecast of the error. Near the start of the horizon the error forecast helps; far ahead it fades to zero and the regression takes over.
+- Estimation is by maximum likelihood, not OLS, so the regression weights are corrected for the autocorrelation.
+
+## Assumptions and failure modes
+
+- **Known future features.** A regressor must be available over the whole forecast horizon. Fourier terms are. **Temperature is not**: in practice we would use a weather forecast. Here we use the *observed* temperature, which is the best case. Treat the temperature results as an upper bound on what a real system would achieve.
+- **Linearity.** Heating and cooling make the use-temperature relation curved, which a single slope cannot capture.
+- **Autocorrelated errors** (above): inference and intervals are unreliable for plain regression.
+- **Overfitting with many terms.** More Fourier pairs fit the training period better but can add noise.
+- **Extrapolation.** The annual Fourier terms are estimated from about two cycles of data.
+
+## Implementation
+
+- `MLForecast(models=LinearRegression(), freq=...)` with **no lag features** is plain regression: every non-id, non-date, non-target column in the data frame is a regressor. `static_features=[]` tells it the columns change over time.
+- `utilsforecast.feature_engineering.fourier` adds the sine and cosine columns. `pipeline` chains several periods.
+- `AutoARIMA` in StatsForecast treats extra columns in the data frame as regressors and searches ARIMA orders for the errors. We restrict it to `seasonal=False` and `max_d=0`, because the Fourier terms already carry the seasonality and the series needs no differencing.
+- `cross_validation` for both uses the regressor values in the data frame over the forecast window, which is why future temperature is assumed known.
+
+## Data: temperature and use
+
+```{python}
+#| label: temp-numbers
+N["temp_min"] = f"{series['temperature'].min():.1f}"
+N["temp_max"] = f"{series['temperature'].max():.1f}"
+N["temp_mean"] = f"{series['temperature'].mean():.1f}"
+N["corr_raw"] = f"{series.select(pl.corr('y', 'temperature')).item():.2f}"
+daily = (
+    series.group_by_dynamic("ds", every="1d")
+    .agg(pl.col("y").sum().alias("kwh_day"), pl.col("temperature").mean().alias("temp_day"))
+    .drop_nulls()
+)
+N["corr_daily"] = f"{daily.select(pl.corr('kwh_day', 'temp_day')).item():.2f}"
+N["n_days"] = f"{daily.height}"
+```
+
+- Temperature ranges from `{python} N['temp_min']` to `{python} N['temp_max']` °C (mean `{python} N['temp_mean']`). `{python} N['temp_nulls']` missing values are filled from neighbours.
+- The correlation between half-hourly use and temperature is `{python} N['corr_raw']`. Aggregated to daily totals (`{python} N['n_days']` days) it is `{python} N['corr_daily']`. Averaging removes the daily rhythm, which dominates the half-hourly signal.
+
+```{python}
+#| label: fig-temp-scatter
+#| fig-cap: "Daily energy use against daily mean temperature (one point per day, aggregated from half-hourly data). The line is an ordinary least squares fit. Look at whether colder days use more."
+fig = px.scatter(
+    daily.to_pandas(), x="temp_day", y="kwh_day", trendline="ols",
+    labels={"temp_day": "Daily mean temperature (°C)", "kwh_day": "Energy per day (kWh)"},
+)
+fig.update_layout(height=380, margin=dict(l=40, r=10, t=10, b=40))
+fig
+```
+
+### What plain OLS says, and why not to trust its p-values
+
+```{python}
+#| label: ols
+#| tbl-cap: "OLS of half-hourly energy on temperature: the same slope with naive and autocorrelation-robust (Newey-West, 48 lags) standard errors."
+X = sm.add_constant(series["temperature"].to_numpy())
+y = series["y"].to_numpy()
+naive = sm.OLS(y, X).fit()
+robust = sm.OLS(y, X).fit(cov_type="HAC", cov_kwds={"maxlags": 48})
+ols_rows = pd.DataFrame(
+    {
+        "": ["slope (kWh per °C)", "std. error", "t-statistic"],
+        "naive OLS": [naive.params[1], naive.bse[1], naive.tvalues[1]],
+        "robust (HAC)": [robust.params[1], robust.bse[1], robust.tvalues[1]],
+    }
+)
+print(ols_rows.to_markdown(index=False, floatfmt=".4g"))
+N["r2"] = f"{naive.rsquared:.3f}"
+N["slope"] = f"{naive.params[1]:.4f}"
+N["se_ratio"] = f"{robust.bse[1] / naive.bse[1]:.1f}"
+N["se_pct"] = f"{100 * (robust.bse[1] / naive.bse[1] - 1):.0f}"
+N["t_naive"] = f"{naive.tvalues[1]:.0f}"
+N["t_robust"] = f"{robust.tvalues[1]:.1f}"
+```
+
+- Temperature alone explains `{python} N['r2']` of the variance ($R^2$) and each extra °C is associated with a change of `{python} N['slope']` kWh per half hour.
+- The naive t-statistic is `{python} N['t_naive']`. With errors that are correlated over time the robust standard error is `{python} N['se_ratio']` times larger and the t-statistic falls to `{python} N['t_robust']`.
+- The effect is still clearly non-zero, but the naive evidence is **overstated by about `{python} N['se_pct']`%**. That is the practical cost of autocorrelated errors: the slope is fine, the confidence in it is not. (Newey-West with 48 lags only partly corrects a dependence that runs for days, so even the robust figure is probably optimistic.)
+
+## Fit on London data
+
+Seven iterations. The first five are static regressions on the full history, each adding one idea. The last two compare static and dynamic regression on the same, shorter training window (see below).
+
+```{python}
+#| label: features
+SEASONS = {"daily": (48, 10), "weekly": (336, 5), "annual": (17520, 3)}  # (period, K)
+BASE = series.select("unique_id", "ds", "y", "temperature")
+
+
+def with_fourier(parts, temperature):
+    """Feature frame: unique_id, ds, y, Fourier columns, and temperature if requested."""
+    feats = [partial(fourier, season_length=SEASONS[p][0], k=SEASONS[p][1]) for p in parts]
+    df, _ = pipeline(BASE, features=feats, freq=config.FREQ, h=0)
+    return df if temperature else df.drop("temperature")
+
+
+FRAMES = {
+    "temp": BASE,
+    "daily": with_fourier(["daily"], temperature=False),
+    "daily-weekly": with_fourier(["daily", "weekly"], temperature=False),
+    "daily-weekly-temp": with_fourier(["daily", "weekly"], temperature=True),
+    "daily-weekly-annual-temp": with_fourier(["daily", "weekly", "annual"], temperature=True),
+}
+N["cols_daily_weekly"] = FRAMES["daily-weekly"].width - 3
+```
+
+- The daily and weekly Fourier set has `{python} N['cols_daily_weekly']` regressor columns ($2 \times 10 + 2 \times 5$).
+
+```{python}
+#| label: variants
+WEEKS = 16
+
+
+def training_window(df, cfg):
+    """Last WEEKS of data before the first cutoff, plus the test span (the CV frame stops at the end)."""
+    span = WEEKS * 336 + cfg["h"] + (cfg["n_windows"] - 1) * cfg["step_size"]
+    return df.tail(span)
+
+
+def linear_cv(column, frame_key, window=False):
+    def run(cfg):
+        df = FRAMES[frame_key]
+        df = training_window(df, cfg) if window else df
+        return MLForecast(models={column: LinearRegression()}, freq=config.FREQ).cross_validation(
+            df=df, h=cfg["h"], n_windows=cfg["n_windows"], step_size=cfg["step_size"], static_features=[]
+        )
+    return run
+
+
+def dynamic_cv(column, frame_key):
+    def run(cfg):
+        df = training_window(FRAMES[frame_key], cfg)
+        model = AutoARIMA(max_d=0, seasonal=False, nmodels=20, max_p=3, max_q=3, alias=column)
+        return StatsForecast(models=[model], freq=config.FREQ).cross_validation(
+            df=df, h=cfg["h"], n_windows=cfg["n_windows"], step_size=cfg["step_size"], level=config.LEVELS
+        )
+    return run
+
+
+def lin(column, iteration, frame_key, regressors, window=False):
+    params = {"regressors": regressors, "fourier": {k: SEASONS[k] for k in SEASONS if k in frame_key},
+              "train_window_weeks": WEEKS if window else "full"}
+    return CVVariant(column, "LinearRegression", iteration, linear_cv(column, frame_key, window), params)
+
+
+VARIANTS = [
+    lin("TempOnly", "v1-temperature", "temp", "temperature"),
+    lin("FourierDaily", "v2-fourier-daily-k10", "daily", "daily Fourier"),
+    lin("FourierDailyWeekly", "v3-fourier-daily-k10-weekly-k5", "daily-weekly", "daily + weekly Fourier"),
+    lin("FourierDailyWeeklyTemp", "v4-fourier-weekly-plus-temperature", "daily-weekly-temp", "daily + weekly Fourier, temperature"),
+    lin("FourierAnnualTemp", "v5-fourier-plus-annual-k3", "daily-weekly-annual-temp", "daily + weekly + annual Fourier, temperature"),
+    lin("StaticRegression16w", "v6-static-fourier-16w", "daily-weekly", "daily + weekly Fourier", window=True),
+    CVVariant("DynamicRegression16w", "DynamicRegression", "v7-dynamic-fourier-16w", dynamic_cv("DynamicRegression16w", "daily-weekly"),
+              {"regressors": "daily + weekly Fourier", "errors": "AutoARIMA(max_d=0, max_p=3, max_q=3, nonseasonal)",
+               "train_window_weeks": WEEKS}, intervals=True),
+]
+run_single = run_variants(series, VARIANTS, protocol="single-h48", chapter=CHAPTER, family="regression")
+run_cv10 = run_variants(series, VARIANTS, protocol="single-h48-cv10", chapter=CHAPTER, family="regression")
+N["fit_dyn"] = f"{run_cv10.seconds['DynamicRegression16w']:.0f}"
+N["fit_lin"] = f"{run_cv10.seconds['FourierDailyWeekly']:.1f}"
+```
+
+- v1 to v5 train on the full history (about 789 days). v6 and v7 train on the **last `{python} WEEKS` weeks** before each forecast origin.
+- **Why a window:** `AutoARIMA` with the 30 Fourier regressors on the full 37,872 points had not finished one fit after 10 minutes, while a 16-week fit takes seconds. The window length was chosen for cost before looking at any test scores. v6 is the *static* regression on the same window, so the difference between v6 and v7 is purely the ARIMA error model.
+- With ten windows the dynamic regression took about `{python} N['fit_dyn']` seconds in total, against `{python} N['fit_lin']` seconds for the static regression on the full history.
+
+## Results
+
+Read back from MLflow, next to the best baseline (weekly seasonal naive) and the best ETS from the previous chapters.
+
+```{python}
+#| label: results
+def results(protocol):
+    runs = tracking.latest_runs(protocol)
+    keep = (
+        (pl.col("chapter") == CHAPTER)
+        | ((pl.col("chapter") == "03-baselines") & (pl.col("model") == "SeasonalNaive"))
+        | ((pl.col("chapter") == "04-exponential-smoothing") & (pl.col("iteration") == "v4-ana-s48"))
+    )
+    cols = ["chapter", "model", "iteration", "mae", "rmse", "mase", "coverage_80", "fit_seconds"]
+    out = runs.filter(keep).select(cols).sort("mae").to_pandas()
+    return out
+
+
+def blank_nan(df):
+    """Show missing values (models without prediction intervals) as empty cells."""
+    return df.astype(object).where(df.notna(), None)
+
+
+res_single, res_cv10 = results("single-h48"), results("single-h48-cv10")
+```
+
+```{python}
+#| label: tbl-results-single
+#| tbl-cap: "Regression variants, the seasonal naive baselines and the best ETS on the single test day (single-h48). coverage_80 is empty for models without prediction intervals."
+print(blank_nan(res_single.drop(columns=["chapter"])).to_markdown(index=False, floatfmt=".3f"))
+```
+
+```{python}
+#| label: tbl-results-cv10
+#| tbl-cap: "The same models averaged over 10 daily windows (single-h48-cv10), sorted by MAE."
+print(blank_nan(res_cv10.drop(columns=["chapter"])).to_markdown(index=False, floatfmt=".3f"))
+```
+
+```{python}
+#| label: numbers
+def get(df, iteration, col, chapter=CHAPTER):
+    return float(df.loc[(df["chapter"] == chapter) & (df["iteration"] == iteration), col].iloc[0])
+
+
+V = {1: "v1-temperature", 2: "v2-fourier-daily-k10", 3: "v3-fourier-daily-k10-weekly-k5",
+     4: "v4-fourier-weekly-plus-temperature", 5: "v5-fourier-plus-annual-k3",
+     6: "v6-static-fourier-16w", 7: "v7-dynamic-fourier-16w"}
+for tag, df in [("s", res_single), ("c", res_cv10)]:
+    for k, it in V.items():
+        N[f"{tag}{k}_mae"] = get(df, it, "mae")
+        N[f"{tag}{k}_rmse"] = get(df, it, "rmse")
+    N[f"{tag}_sn"] = get(df, "v2-weekly-s336", "mae", "03-baselines")
+    N[f"{tag}_ets"] = get(df, "v4-ana-s48", "mae", "04-exponential-smoothing")
+N["c7_cov"] = get(res_cv10, V[7], "coverage_80")
+N["c_ha"] = float(tracking.latest_runs("single-h48-cv10", chapter="03-baselines").filter(pl.col("model") == "HistoricAverage")["mae"][0])
+pct = lambda a, b: 100 * (a / b - 1)  # a relative to b, positive = a is larger (worse)
+N["window_gain"] = -pct(N["c6_mae"], N["c3_mae"])
+N["window_vs_sn"] = -pct(N["c6_mae"], N["c_sn"])
+N["full_vs_sn"] = pct(N["c3_mae"], N["c_sn"])
+N["temp_mae"] = pct(N["c4_mae"], N["c3_mae"])
+N["temp_rmse"] = -pct(N["c4_rmse"], N["c3_rmse"])
+N["annual_mae"] = pct(N["c5_mae"], N["c4_mae"])
+N["dyn_vs_static"] = pct(N["c7_mae"], N["c6_mae"])
+N["reg_vs_ets"] = pct(N["c6_mae"], N["c_ets"])
+N["s_best_reg"] = min(N[f"s{k}_mae"] for k in V)
+N["single_loss"] = pct(N["s_best_reg"], N["s_sn"])
+N["c_cheaper"] = get(res_cv10, "v4-ana-s48", "fit_seconds", "04-exponential-smoothing") / get(res_cv10, V[6], "fit_seconds")
+```
+
+- **The ranking changes with the protocol, again.** On the single test day the weekly seasonal naive (MAE `{python} f"{N['s_sn']:.3f}"`) beats every regression (best `{python} f"{N['s_best_reg']:.3f}"`, `{python} f"{N['single_loss']:.0f}"`% worse). Over 10 windows the 16-week regressions (`{python} f"{N['c6_mae']:.3f}"`) beat it (`{python} f"{N['c_sn']:.3f}"`). Decisions use the 10-window numbers.
+- **The training window matters more than anything else in this chapter.** The same static Fourier regression scores MAE `{python} f"{N['c3_mae']:.3f}"` trained on the full history (v3) and `{python} f"{N['c6_mae']:.3f}"` on the last 16 weeks (v6): `{python} f"{N['window_gain']:.0f}"`% better. Trained on everything it is `{python} f"{N['full_vs_sn']:.0f}"`% *worse* than the weekly seasonal naive; trained on the recent weeks it is `{python} f"{N['window_vs_sn']:.0f}"`% better.
+    - **Hypothesis:** the household's daily shape changes over the two years (season, occupancy), and a regression with fixed coefficients can only learn one average shape. We did not test the cause.
+    - **Implication:** for the machine learning chapters, treat the amount of history as a tuning choice.
+- **Temperature does not help this household's MAE, even with the observed temperature.** Adding it to the Fourier regression (v3 to v4) changes MAE by `{python} f"{N['temp_mae']:+.1f}"`% and RMSE by `{python} f"{-N['temp_rmse']:+.1f}"`%. Temperature alone (v1, MAE `{python} f"{N['c1_mae']:.3f}"`) is no better than the historic average (`{python} f"{N['c_ha']:.3f}"`). The daily correlation of `{python} N['corr_daily']` is real, but at half-hourly resolution the daily rhythm dominates and a single linear slope adds little. Remember this is the *best case* for temperature.
+- **More Fourier terms are not better.** The annual terms (v5) raise MAE by `{python} f"{N['annual_mae']:.1f}"`% (and lower RMSE slightly): with about two years of data the annual curve is fitted from two cycles.
+- **Dynamic regression is not better on average error.** On the same 16-week window the ARIMA error model changes MAE by `{python} f"{N['dyn_vs_static']:+.1f}"`% over the static regression (v7 vs v6). Its advantage is that it provides prediction intervals: 80% intervals covered `{python} f"{100 * N['c7_cov']:.0f}"`% of the points, close to nominal.
+- **Against the previous chapter:** the best regression (MAE `{python} f"{N['c6_mae']:.3f}"`) is `{python} f"{N['reg_vs_ets']:.0f}"`% worse than the best ETS (`{python} f"{N['c_ets']:.3f}"`) over 10 windows, and the static regression fits about `{python} f"{N['c_cheaper']:.0f}"` times faster.
+
+```{python}
+#| label: fig-forecasts
+#| fig-cap: "Actual use and three regression forecasts for the test day (2014-02-27), with the three days before it. Compare how well each follows the evening peak."
+last_day = run_single.cv
+history = series.filter(pl.col("ds") >= series["ds"].max() - pl.duration(days=3))
+fig = go.Figure()
+fig.add_scatter(x=history["ds"], y=history["y"], name="Actual", line=dict(color="black", width=1.5))
+for column in ["FourierDailyWeekly", "StaticRegression16w", "DynamicRegression16w"]:
+    fig.add_scatter(x=last_day["ds"], y=last_day[column], name=column, line=dict(width=1.5))
+fig.update_layout(height=420, xaxis_title="Time", yaxis_title="Energy (kWh per half hour)", margin=dict(l=40, r=10, t=10, b=40))
+fig
+```
+
+## Diagnostics: static versus dynamic regression
+
+Both models are fitted on the last 16 weeks with the same daily and weekly Fourier regressors. We compare their in-sample residuals.
+
+```{python}
+#| label: diagnostics
+window = FRAMES["daily-weekly"].tail(WEEKS * 336)
+mf = MLForecast(models={"static": LinearRegression()}, freq=config.FREQ)
+mf.fit(window, fitted=True, static_features=[])
+fv = mf.forecast_fitted_values()
+resid_static = (fv["y"] - fv["static"]).to_numpy()
+time_static = fv["ds"].to_numpy()
+
+sf = StatsForecast(models=[AutoARIMA(max_d=0, seasonal=False, nmodels=20, max_p=3, max_q=3, alias="dyn")], freq=config.FREQ)
+sf.fit(df=window)
+fitted_dyn = sf.fitted_[0, 0].model_
+resid_dyn = np.asarray(fitted_dyn["residuals"])
+N["arima_order"] = str(tuple(int(v) for v in fitted_dyn["arma"][:2][::-1][::-1])) if False else None
+arma = [int(v) for v in fitted_dyn["arma"]]
+N["order_p"], N["order_q"] = arma[0], arma[1]
+for tag, r in [("static", resid_static), ("dyn", resid_dyn)]:
+    a = acf(r, nlags=48)
+    N[f"acf1_{tag}"] = f"{a[1]:.2f}"
+    N[f"acf48_{tag}"] = f"{a[48]:.2f}"
+    N[f"std_{tag}"] = f"{r.std():.3f}"
+```
+
+```{python}
+#| label: fig-residuals-static
+#| fig-cap: "Residuals of the static regression (daily and weekly Fourier terms, last 16 weeks), last 4 weeks plotted. Look at the autocorrelation panel: long runs of bars outside the band mean errors persist from one half hour to the next."
+tail4 = slice(-4 * 336, None)
+plot_residuals_diagnostic(residuals=resid_static[tail4], time=time_static[tail4], nlags=100, width=1000, height=600)
+```
+
+```{python}
+#| label: fig-residuals-dynamic
+#| fig-cap: "Residuals of the dynamic regression on the same window and period. Compare the autocorrelation panel with the previous figure."
+plot_residuals_diagnostic(residuals=resid_dyn[tail4], time=time_static[tail4], nlags=100, width=1000, height=600)
+```
+
+```{python}
+#| label: tbl-ljungbox
+#| tbl-cap: "Ljung-Box test on in-sample residuals of both models (p-values; below 0.05 means autocorrelation remains)."
+rows = []
+for name, r in [("static regression", resid_static), ("dynamic regression", resid_dyn)]:
+    lb = acorr_ljungbox(r, lags=[10, 48, 96])
+    rows.append({"model": name, **{f"lag {lag}": p for lag, p in zip([10, 48, 96], lb["lb_pvalue"])}})
+print(pd.DataFrame(rows).to_markdown(index=False, floatfmt=".3g"))
+```
+
+- **Static regression:** residual standard deviation `{python} N['std_static']` kWh, autocorrelation `{python} N['acf1_static']` at lag 1 and `{python} N['acf48_static']` at lag 48. Most of what the Fourier terms leave behind is **persistent**: an error in one half hour predicts the next.
+- **Dynamic regression** chose `{python} N['order_p']` autoregressive and `{python} N['order_q']` moving average terms. Its residual standard deviation is `{python} N['std_dyn']` kWh and the lag 1 autocorrelation falls to `{python} N['acf1_dyn']`.
+```{python}
+#| label: lb-numbers
+lb_static = acorr_ljungbox(resid_static, lags=[10, 48, 96])["lb_pvalue"].to_numpy()
+lb_dyn = acorr_ljungbox(resid_dyn, lags=[10, 48, 96])["lb_pvalue"].to_numpy()
+N["lb_dyn_pass"] = ", ".join(str(lag) for lag, p in zip([10, 48, 96], lb_dyn) if p >= 0.05) or "none"
+N["lb_dyn_fail"] = ", ".join(str(lag) for lag, p in zip([10, 48, 96], lb_dyn) if p < 0.05) or "none"
+N["lb_static_fail"] = ", ".join(str(lag) for lag, p in zip([10, 48, 96], lb_static) if p < 0.05) or "none"
+```
+
+- Ljung-Box rejects white noise for the static regression at lags `{python} N['lb_static_fail']`. The dynamic regression passes at lags `{python} N['lb_dyn_pass']` and still fails at lags `{python} N['lb_dyn_fail']`: the short-term dependence is gone but some structure remains at longer lags.
+
+### Does the error model help at short horizons?
+
+The ARIMA error forecast fades towards zero as the horizon grows, so any benefit should be at the first steps. We test that on the ten cross-validation windows by comparing MAE of the static (v6) and dynamic (v7) models by forecast step.
+
+```{python}
+#| label: tbl-horizon
+#| tbl-cap: "MAE by forecast step over 10 windows, static versus dynamic regression on the same 16-week window. Step 1 is the half hour after the cutoff."
+by_step = (
+    run_cv10.cv.with_columns(step=pl.col("ds").rank("ordinal").over("unique_id", "cutoff"))
+    .with_columns(
+        steps=pl.when(pl.col("step") <= 2).then(pl.lit("1-2 (first hour)"))
+        .when(pl.col("step") <= 6).then(pl.lit("3-6 (hours 2 to 3)"))
+        .when(pl.col("step") <= 24).then(pl.lit("7-24 (hours 4 to 12)"))
+        .otherwise(pl.lit("25-48 (hours 13 to 24)"))
+    )
+    .group_by("steps")
+    .agg(
+        pl.col("step").min().alias("first_step"),
+        (pl.col("y") - pl.col("StaticRegression16w")).abs().mean().alias("static"),
+        (pl.col("y") - pl.col("DynamicRegression16w")).abs().mean().alias("dynamic"),
+    )
+    .sort("first_step")
+    .drop("first_step")
+    .with_columns(change_pct=100 * (pl.col("dynamic") / pl.col("static") - 1))
+)
+print(by_step.to_pandas().to_markdown(index=False, floatfmt=".3f"))
+N["h1_change"] = float(by_step["change_pct"][0])
+N["h48_change"] = float(by_step["change_pct"][-1])
+N["h1_static"] = float(by_step["static"][0])
+N["h1_dynamic"] = float(by_step["dynamic"][0])
+N["h36_change"] = float(by_step["change_pct"][1])
+N["h7_change"] = float(by_step["change_pct"][2])
+```
+
+- **The prediction failed.** If the error model helped early, the dynamic MAE would be lower in the first hour. It is not: `{python} f"{N['h1_dynamic']:.3f}"` against `{python} f"{N['h1_static']:.3f}"` for the static model (`{python} f"{N['h1_change']:+.0f}"`%), and `{python} f"{N['h36_change']:+.0f}"`% in hours 2 to 3. From hour 4 on the two are the same to within `{python} f"{abs(N['h7_change']):.2f}"`%.
+- **Caveats on this test.** Every window starts at midnight, so forecast step and time of day are the same thing here; "first hour" is midnight to 00:30, not a typical hour. The first-hour figure averages only 20 points (10 windows, 2 steps), so differences of this size may be noise.
+- **What we can say:** in this setup the ARIMA error model brings no accuracy gain at any horizon step, even though it removes the lag 1 residual autocorrelation in-sample. We did not find out why. Candidates to test: the error model is estimated over the training window while the forecast origin is always at the quietest time of day, or the regression already absorbs most of the predictable part.
+
+## Takeaways
+
+- Regression with Fourier terms is a cheap, transparent way to model several seasonalities: `{python} N['cols_daily_weekly']` columns carry a daily and a weekly cycle, with a fit that takes a fraction of a second.
+- **How much history to train on is a first-order choice.** The same regression went from `{python} f"{N['full_vs_sn']:.0f}"`% worse to `{python} f"{N['window_vs_sn']:.0f}"`% better than the weekly seasonal naive just by training on 16 weeks instead of two years (a hypothesis, untested: the daily shape drifts).
+- Temperature, even observed and not forecast, added little for half-hourly forecasts of one household. Check a feature's value on held-out windows before adding it.
+- Plain regression errors are autocorrelated, so p-values are overstated. Use robust standard errors, or model the errors (dynamic regression), when you need inference or intervals.
+- Dynamic regression removed the in-sample short-term autocorrelation but did not improve the forecast at any horizon step in our test. What it did give is prediction intervals with close to nominal coverage.
+- In practice: use Fourier regression when you need an interpretable model with multiple seasonal cycles or known future drivers. Use dynamic regression when you need prediction intervals from a regression model. For pure point accuracy at this horizon, the ETS from the previous chapter is still ahead.
+
+## Exercises
+
+1. Vary the daily Fourier order $K$ (try 3, 10, 20). Where does the 10-window MAE stop improving?
+2. Replace temperature with temperature and its square (`temperature**2`) to allow curvature. Does MAE change?
+3. Re-run v6 with training windows of 4, 8 and 26 weeks. Which is best, and how does this relate to the drifting-daily-shape hypothesis?
+
+## Further reading
+
+- Hyndman & Athanasopoulos, [*Forecasting: Principles and Practice* (3rd ed.), Time series regression models](https://otexts.com/fpp3/regression.html) and [Dynamic regression](https://otexts.com/fpp3/dynamic.html)
+- Newey & West (1987), *A simple, positive semi-definite, heteroskedasticity and autocorrelation consistent covariance matrix*.
+- [utilsforecast `fourier`](https://nixtlaverse.nixtla.io/utilsforecast/feature_engineering.html)
