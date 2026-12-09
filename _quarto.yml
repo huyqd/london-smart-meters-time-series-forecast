@@ -11,6 +11,7 @@ book:
     - part: "Foundations"
       chapters:
         - chapters/00-data.qmd
+        - chapters/01-eda.qmd
     - part: "Statistical models"
       chapters:
         - chapters/03-baselines.qmd

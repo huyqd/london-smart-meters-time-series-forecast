@@ -31,6 +31,21 @@ WEATHER_COLUMNS = [
 ]
 
 
+# The Kaggle bank holiday file has day and month swapped for 8 of its 25 rows (all in 2012 and 2013,
+# all with a day number of 12 or less). Each corrected date below is the real UK holiday named in the
+# row (for example 2012-04-06 was Good Friday, not 2012-06-04). Keys are the dates as published.
+HOLIDAY_DATE_FIXES = {
+    "2012-02-01": "2012-01-02",  # New Year's Day (substitute day)
+    "2012-04-06": "2012-06-04",  # Spring bank holiday (substitute day)
+    "2012-05-06": "2012-06-05",  # Queen's Diamond Jubilee (extra bank holiday)
+    "2012-06-04": "2012-04-06",  # Good Friday
+    "2012-07-05": "2012-05-07",  # Early May bank holiday
+    "2012-09-04": "2012-04-09",  # Easter Monday
+    "2013-01-04": "2013-04-01",  # Easter Monday
+    "2013-06-05": "2013-05-06",  # Early May bank holiday
+}
+
+
 def _read_block(block: str) -> pl.LazyFrame:
     path = config.RAW_DIR / "halfhourly_dataset" / "halfhourly_dataset" / f"{block}.csv"
     return (
@@ -83,8 +98,8 @@ def build_long_dataset(blocks: Iterable[str] = config.BLOCKS) -> pl.DataFrame:
     info = pl.read_csv(config.RAW_DIR / "informations_households.csv").select(
         pl.col("LCLid").alias("unique_id"), "Acorn", "Acorn_grouped"
     )
-    holidays = pl.read_csv(config.RAW_DIR / "uk_bank_holidays.csv").select(
-        pl.col("Bank holidays").str.to_date("%Y-%m-%d").alias("date"),
+    holidays = pl.read_csv(config.RAW_DIR / "uk_bank_holidays.csv", encoding="utf8-lossy").select(
+        pl.col("Bank holidays").replace(HOLIDAY_DATE_FIXES).str.to_date("%Y-%m-%d").alias("date"),
         pl.col("Type").alias("holidays"),
     )
     weather = (

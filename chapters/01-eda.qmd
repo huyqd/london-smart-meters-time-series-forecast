@@ -1,0 +1,384 @@
+---
+title: "Exploratory data analysis"
+---
+
+## Why this chapter
+
+- Every modelling choice later in the book (season length, exogenous variables, how to handle gaps, local vs global models) should come from something seen in the data first.
+- This chapter looks at the data from four angles: **quality** (gaps, zeros), **scale** (households differ a lot), **rhythm** (day, week, year) and **drivers** (temperature, holidays).
+- Each section ends with what it means for modelling. The last section collects them in one table.
+
+```{python}
+#| label: setup
+import numpy as np
+import pandas as pd
+import plotly.express as px
+import plotly.graph_objects as go
+import polars as pl
+from statsmodels.tsa.stattools import acf
+
+from tsf import config
+from tsf.data import load_long, load_series
+from tsf.plotting import setup_plotly
+
+setup_plotly()
+N = {}  # numbers quoted in the text
+block = load_long([config.DEFAULT_BLOCK], ["unique_id", "ds", "y", "temperature"])  # nulls kept
+series = load_series(with_exog=True)  # default household, gaps forward-filled
+WEEKDAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+```
+
+## Data quality
+
+### Gaps
+
+Block 7 has `{python} block['unique_id'].n_unique()` households. Each was reindexed to a complete half-hourly grid, so a missing reading is a null, not a missing row.
+
+```{python}
+#| label: gap-stats
+per_hh = block.group_by("unique_id").agg(
+    n=pl.len(),
+    nulls=pl.col("y").is_null().sum(),
+    start=pl.col("ds").min(),
+).with_columns(share=pl.col("nulls") / pl.col("n"))
+
+N["hh"] = f"{per_hh.height}"
+N["any_null"] = f"{per_hh.filter(pl.col('nulls') > 0).height}"
+N["lt100"] = f"{per_hh.filter(pl.col('nulls') < 100).height}"
+N["ge100"] = f"{per_hh.filter(pl.col('nulls') >= 100).height}"
+N["max_share"] = f"{100 * per_hh['share'].max():.1f}"
+N["median_share"] = f"{100 * per_hh['share'].median():.2f}"
+N["first_start"] = f"{per_hh['start'].min():%Y-%m-%d}"
+N["last_start"] = f"{per_hh['start'].max():%Y-%m-%d}"
+N["min_days"] = f"{per_hh['n'].min() / config.SEASON_LENGTH:.0f}"
+N["max_days"] = f"{per_hh['n'].max() / config.SEASON_LENGTH:.0f}"
+```
+
+```{python}
+#| label: fig-missing
+#| fig-cap: "Share of readings missing, by household (rows, ordered by first reading) and month (columns). Grey means the household had not started reporting yet. Look for the few bright cells: gaps are short and concentrated in a handful of households."
+monthly = (
+    block.with_columns(month=pl.col("ds").dt.truncate("1mo"))
+    .group_by("unique_id", "month")
+    .agg(share=pl.col("y").is_null().mean())
+)
+order = per_hh.sort("start")["unique_id"].to_list()
+grid = monthly.to_pandas().pivot(index="unique_id", columns="month", values="share").loc[order]
+grid.columns = [f"{c:%Y-%m}" for c in grid.columns]
+fig = px.imshow(
+    grid, aspect="auto", color_continuous_scale="Reds", zmin=0, zmax=0.2,
+    labels=dict(x="Month", y="Household", color="Share missing"),
+)
+fig.update_layout(height=520, margin=dict(l=40, r=10, t=10, b=40), plot_bgcolor="lightgrey")
+fig
+```
+
+- **Finding:** gaps are rare. The median household misses `{python} N['median_share']`% of its readings and the worst `{python} N['max_share']`%. `{python} N['any_null']` of `{python} N['hh']` households have at least one gap, and `{python} N['lt100']` have fewer than 100 missing readings.
+- **Finding:** households start at different times, from `{python} N['first_start']` to `{python} N['last_start']`, so series lengths range from `{python} N['min_days']` to `{python} N['max_days']` days.
+- **Implication:** the 100-reading threshold used in this book is about 2 days of a 2-year series, so forward-filling changes little, but it hides which values were measured. The missing data chapter compares better imputations. Models that need equal-length series cannot use all households.
+- **Action:** single-household chapters forward-fill (`load_series()`). Multi-series chapters keep the `{python} N['lt100']` households under the threshold.
+
+### Zeros and spikes
+
+```{python}
+#| label: dist-stats
+y = series["y"]
+N["id"] = config.DEFAULT_ID
+N["n_zero"] = f"{int((y == 0).sum())}"
+N["share_zero"] = f"{100 * (y == 0).mean():.2f}"
+N["mean"] = f"{y.mean():.3f}"
+N["median"] = f"{y.median():.3f}"
+N["p99"] = f"{y.quantile(0.99):.2f}"
+N["max"] = f"{y.max():.2f}"
+N["skew"] = f"{((y - y.mean()) ** 3).mean() / y.std() ** 3:.1f}"
+```
+
+```{python}
+#| label: fig-hist
+#| fig-cap: "Distribution of half-hourly use for the default household (count axis is logarithmic). Most readings are small and a long tail reaches several times the typical value."
+fig = px.histogram(series.to_pandas(), x="y", nbins=80, log_y=True, labels={"y": "Energy (kWh per half hour)"})
+fig.update_layout(height=320, margin=dict(l=40, r=10, t=10, b=40), yaxis_title="Count (log scale)")
+fig
+```
+
+- **Finding:** household `{python} N['id']` has a median of `{python} N['median']` kWh per half hour but a mean of `{python} N['mean']`, a 99th percentile of `{python} N['p99']` and a maximum of `{python} N['max']`. Skewness is `{python} N['skew']`: the distribution is strongly right-skewed.
+- **Finding:** there are `{python} N['n_zero']` exact zeros (`{python} N['share_zero']`% of readings).
+- **Implication:** errors will be dominated by the spikes, so RMSE will be much larger than MAE. Exact zeros rule out multiplicative models and log transforms without an offset (seen in the exponential smoothing chapter), and make percentage errors unstable.
+- **Action:** report MAE first. Test a `log1p` or Box-Cox style target transform in the target transform chapter.
+
+## Households differ in scale and shape
+
+```{python}
+#| label: scale
+daily = (
+    block.with_columns(date=pl.col("ds").dt.date())
+    .group_by("unique_id", "date")
+    .agg(kwh=pl.col("y").mean() * config.SEASON_LENGTH)  # mean x 48 so days with a gap are not undercounted
+)
+level = daily.group_by("unique_id").agg(kwh=pl.col("kwh").mean()).sort("kwh")
+N["lvl_min"] = f"{level['kwh'].min():.1f}"
+N["lvl_med"] = f"{level['kwh'].median():.1f}"
+N["lvl_max"] = f"{level['kwh'].max():.1f}"
+N["lvl_ratio"] = f"{level['kwh'].max() / level['kwh'].min():.0f}"
+N["default_kwh"] = f"{level.filter(pl.col('unique_id') == config.DEFAULT_ID)['kwh'][0]:.1f}"
+```
+
+```{python}
+#| label: fig-levels
+#| fig-cap: "Average daily use of each household in block 7, sorted, on a logarithmic axis. The default household is highlighted."
+lv = level.to_pandas()
+lv["rank"] = range(len(lv))
+lv["default"] = np.where(lv["unique_id"] == config.DEFAULT_ID, "default household", "other")
+fig = px.bar(lv, x="rank", y="kwh", color="default", log_y=True, hover_name="unique_id",
+             color_discrete_map={"other": "#9ecae1", "default household": "#d62728"},
+             labels={"kwh": "Mean daily use (kWh, log scale)", "rank": "Household (sorted)"})
+fig.update_layout(height=320, margin=dict(l=40, r=10, t=10, b=40), legend_title_text="")
+fig
+```
+
+- **Finding:** mean daily use runs from `{python} N['lvl_min']` to `{python} N['lvl_max']` kWh, a factor of `{python} N['lvl_ratio']`, with a median of `{python} N['lvl_med']`. The default household uses `{python} N['default_kwh']` kWh per day, near the middle.
+- **Implication:** an unscaled error metric is dominated by the largest households. MASE or per-series scaling is needed to compare across households, and a global model needs scaling or per-series normalisation.
+
+```{python}
+#| label: shape-stats
+slots = (
+    block.with_columns(slot=pl.col("ds").dt.hour() * 2 + pl.col("ds").dt.minute() // 30)
+    .group_by("unique_id", "slot").agg(m=pl.col("y").mean()).sort("unique_id", "slot")
+    .to_pandas().pivot(index="unique_id", columns="slot", values="m")
+)
+peak_hour = slots.idxmax(axis=1) / 2
+z = slots.sub(slots.mean(axis=1), axis=0).div(slots.std(axis=1), axis=0)
+cc = np.corrcoef(z.values)[np.triu_indices(len(z), 1)]
+N["evening_share"] = f"{100 * ((peak_hour >= 17) & (peak_hour < 22)).mean():.0f}"
+N["default_peak"] = f"{int(peak_hour[config.DEFAULT_ID]):02d}:{int(round((peak_hour[config.DEFAULT_ID] % 1) * 60)):02d}"
+N["corr_med"], N["corr_min"], N["corr_max"] = f"{np.median(cc):.2f}", f"{cc.min():.2f}", f"{cc.max():.2f}"
+```
+
+```{python}
+#| label: fig-shapes
+#| fig-cap: "Average day for six random households, each divided by its own mean so shapes can be compared. Compare where each line peaks."
+rng = np.random.default_rng(config.SEED)
+ids = list(rng.choice(level["unique_id"].to_numpy(), size=6, replace=False))
+prof = (
+    block.filter(pl.col("unique_id").is_in(ids))
+    .with_columns(slot=pl.col("ds").dt.hour() * 2 + pl.col("ds").dt.minute() // 30)
+    .group_by("unique_id", "slot")
+    .agg(m=pl.col("y").mean())
+    .with_columns(rel=pl.col("m") / pl.col("m").mean().over("unique_id"), hour=pl.col("slot") / 2)
+    .sort("unique_id", "slot")
+)
+fig = px.line(prof.to_pandas(), x="hour", y="rel", color="unique_id",
+              labels={"hour": "Hour of day", "rel": "Use relative to own mean"})
+fig.update_layout(height=340, margin=dict(l=40, r=10, t=10, b=40), legend_title_text="")
+fig
+```
+
+- **Finding:** `{python} N['evening_share']`% of the households peak in the evening (17:00 to 22:00), but the default household peaks at `{python} N['default_peak']`. Pairwise correlation between household daily profiles has a median of `{python} N['corr_med']`, ranging from `{python} N['corr_min']` to `{python} N['corr_max']`.
+- **Implication:** the default household has an unusual daily shape, and some households have opposite shapes. Results from it will not transfer automatically. One model per household (local) and one model for all (global) are both defensible; the local versus global chapters test this.
+
+## Rhythm of the default household
+
+### Time of day
+
+```{python}
+#| label: daily-profile
+d = series.with_columns(
+    slot=pl.col("ds").dt.hour() * 2 + pl.col("ds").dt.minute() // 30,
+    wd=pl.col("ds").dt.weekday() - 1,  # 0 = Monday
+    date=pl.col("ds").dt.date(),
+    month=pl.col("ds").dt.month(),
+    year=pl.col("ds").dt.year(),
+)
+profile = d.group_by("slot").agg(
+    mean=pl.col("y").mean(), p10=pl.col("y").quantile(0.1), p90=pl.col("y").quantile(0.9)
+).sort("slot").with_columns(hour=pl.col("slot") / 2)
+peak, trough = profile.sort("mean", descending=True).row(0, named=True), profile.sort("mean").row(0, named=True)
+fmt = lambda h: f"{int(h):02d}:{int(round((h % 1) * 60)):02d}"
+N["peak_t"], N["peak_v"] = fmt(peak["hour"]), f"{peak['mean']:.2f}"
+N["trough_t"], N["trough_v"] = fmt(trough["hour"]), f"{trough['mean']:.3f}"
+N["pt_ratio"] = f"{peak['mean'] / trough['mean']:.0f}"
+N["band_lo"], N["band_hi"] = f"{peak['p10']:.2f}", f"{peak['p90']:.2f}"
+N["night"] = f"{d.filter(pl.col('slot') < 12)['y'].mean():.3f}"
+N["day_mean"] = f"{d.filter(pl.col('slot') >= 12)['y'].mean():.3f}"
+```
+
+```{python}
+#| label: fig-profile
+#| fig-cap: "Average use by time of day, with the 10th to 90th percentile band. Look at how wide the band is at the peak compared with the mean."
+fig = go.Figure()
+fig.add_scatter(x=profile["hour"], y=profile["p90"], line=dict(width=0), showlegend=False, hoverinfo="skip")
+fig.add_scatter(x=profile["hour"], y=profile["p10"], fill="tonexty", line=dict(width=0),
+                fillcolor="rgba(31,119,180,0.2)", name="10th to 90th percentile")
+fig.add_scatter(x=profile["hour"], y=profile["mean"], name="Mean", line=dict(color="#1f77b4"))
+fig.update_layout(height=340, xaxis_title="Hour of day", yaxis_title="Energy (kWh per half hour)",
+                  margin=dict(l=40, r=10, t=10, b=40))
+fig
+```
+
+- **Finding:** use peaks at `{python} N['peak_t']` (`{python} N['peak_v']` kWh) and bottoms out at `{python} N['trough_t']` (`{python} N['trough_v']` kWh), a ratio of `{python} N['pt_ratio']` to 1. Between 00:00 and 06:00 the mean is `{python} N['night']` kWh, against `{python} N['day_mean']` for the rest of the day.
+- **Implication:** the daily cycle is the dominant structure, which is why every successful model so far used a season of 48. At the peak slot the 10th to 90th percentile range is `{python} N['band_lo']` to `{python} N['band_hi']` kWh, so the cycle describes the typical day, not each individual day.
+
+### Day of week
+
+```{python}
+#| label: weekly
+dow = d.group_by("wd").agg(m=pl.col("y").mean()).sort("wd")
+N["wd_min"] = f"{dow['m'].min():.3f}"
+N["wd_max"] = f"{dow['m'].max():.3f}"
+N["wd_min_day"] = WEEKDAYS[dow.sort("m").row(0)[0]]
+N["wd_max_day"] = WEEKDAYS[dow.sort("m", descending=True).row(0)[0]]
+N["wd_spread"] = f"{100 * (dow['m'].max() / dow['m'].min() - 1):.0f}"
+heat = (
+    d.group_by("wd", "slot").agg(m=pl.col("y").mean()).sort("wd", "slot")
+    .to_pandas().pivot(index="wd", columns="slot", values="m")
+)
+heat.index = WEEKDAYS
+heat.columns = [fmt(s / 2) for s in heat.columns]
+```
+
+```{python}
+#| label: fig-weekday-hour
+#| fig-cap: "Average use by day of week (rows) and time of day (columns). Compare rows: if every row has the same shape, the weekly effect is only a change in level."
+fig = px.imshow(heat, aspect="auto", color_continuous_scale="Blues",
+                labels=dict(x="Time of day", y="Day", color="kWh"))
+fig.update_layout(height=320, margin=dict(l=40, r=10, t=10, b=40))
+fig
+```
+
+- **Finding:** average use ranges from `{python} N['wd_min']` kWh (`{python} N['wd_min_day']`) to `{python} N['wd_max']` kWh (`{python} N['wd_max_day']`), a spread of `{python} N['wd_spread']`%.
+- **Implication:** for this household the weekly cycle is weak next to the daily one. A weekly seasonal period (336) must be justified by accuracy, not assumed. The baselines chapter found the weekly seasonal naive more accurate than the daily one, yet an exponential smoothing model with a weekly period was less accurate than one with a daily period.
+
+### Season of the year
+
+```{python}
+#| label: seasonal
+mon = d.group_by("year", "month").agg(y=pl.col("y").mean(), t=pl.col("temperature").mean()).sort("year", "month")
+full = mon.filter(pl.col("year") == 2013)  # only complete calendar year in the data
+N["m_max"], N["m_max_v"] = full.sort("y", descending=True).row(0)[1], f"{full['y'].max():.3f}"
+N["m_min"], N["m_min_v"] = full.sort("y").row(0)[1], f"{full['y'].min():.3f}"
+N["m_ratio"] = f"{full['y'].max() / full['y'].min():.1f}"
+daytab = d.group_by("date").agg(kwh=pl.col("y").sum(), t=pl.col("temperature").mean()).drop_nulls("t")
+N["corr"] = f"{daytab.select(pl.corr('kwh', 't')).item():.2f}"
+slope = np.polyfit(daytab["t"].to_numpy(), daytab["kwh"].to_numpy(), 1)[0]
+N["slope"] = f"{abs(slope):.2f}"
+assert slope < 0  # the text below says warmer days use less
+MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+N["m_max"], N["m_min"] = MONTHS[N["m_max"] - 1], MONTHS[N["m_min"] - 1]
+```
+
+```{python}
+#| label: fig-monthly
+#| fig-cap: "Mean half-hourly use by month, one line per year (2012 and 2013 are complete; 2014 has January and February only). Winter use is far above summer use in both years."
+mm = mon.with_columns(year=pl.col("year").cast(pl.String)).to_pandas()
+fig = px.line(mm, x="month", y="y", color="year", markers=True,
+              labels={"month": "Month", "y": "Mean energy (kWh per half hour)"})
+fig.update_xaxes(tickmode="array", tickvals=list(range(1, 13)), ticktext=MONTHS)
+fig.update_layout(height=320, margin=dict(l=40, r=10, t=10, b=40), legend_title_text="")
+fig
+```
+
+```{python}
+#| label: fig-temp-scatter
+#| fig-cap: "Daily use against average daily temperature, one point per day, with a least-squares line. Colder days use more."
+fig = px.scatter(daytab.to_pandas(), x="t", y="kwh", opacity=0.5, trendline="ols",
+                 trendline_color_override="black",
+                 labels={"t": "Mean daily temperature (°C)", "kwh": "Daily use (kWh)"})
+fig.update_layout(height=340, margin=dict(l=40, r=10, t=10, b=40))
+fig
+```
+
+- **Finding:** in 2013, monthly mean use is highest in `{python} N['m_max']` (`{python} N['m_max_v']` kWh) and lowest in `{python} N['m_min']` (`{python} N['m_min_v']` kWh), a ratio of `{python} N['m_ratio']`.
+- **Finding:** daily use and daily mean temperature have correlation `{python} N['corr']`, so each degree Celsius of warming goes with about `{python} N['slope']` kWh less daily use (a negative relationship).
+- **Implication:** temperature explains a large part of the slow movement of the level, which pure time series models see as a drifting mean. It is also a legitimate exogenous variable, since weather forecasts exist at forecast time. The regression chapter uses it.
+- **Caveat:** the data holds about two winters and one summer pair. Any yearly seasonality estimate rests on two cycles.
+
+### Holidays
+
+```{python}
+#| label: holidays
+hol = (
+    load_long([config.DEFAULT_BLOCK], ["unique_id", "ds", "holidays"])
+    .filter(pl.col("unique_id") == config.DEFAULT_ID)
+    .select(pl.col("ds").dt.date().alias("date"), "holidays")
+    .unique("date")
+)
+days = d.group_by("date").agg(kwh=pl.col("y").sum(), wd=pl.col("wd").first()).join(hol, on="date", how="left")
+typical = days.filter(pl.col("holidays").is_null()).group_by("wd").agg(typ=pl.col("kwh").median())
+hd = (
+    days.filter(pl.col("holidays").is_not_null()).join(typical, on="wd")
+    .with_columns(ratio=pl.col("kwh") / pl.col("typ"))
+    .sort("date")
+)
+N["n_hol"] = f"{hd.height}"
+N["hol_median"] = f"{hd['ratio'].median():.2f}"
+N["hol_lo"] = f"{hd['ratio'].min():.2f}"
+N["hol_hi"] = f"{hd['ratio'].max():.2f}"
+N["hol_below"] = f"{hd.filter(pl.col('ratio') < 1).height}"
+```
+
+```{python}
+#| label: tbl-holidays
+#| tbl-cap: "Daily use on bank holidays relative to the median non-holiday day of the same weekday (ratio below 1 means less than usual)."
+show = hd.select("date", pl.col("holidays").str.slice(0, 32).alias("holiday"), "kwh", "typ", "ratio")
+print(show.to_pandas().to_markdown(index=False, floatfmt=".2f"))
+```
+
+- **Finding:** over `{python} N['n_hol']` bank holidays in the data, daily use is a median `{python} N['hol_median']` times the typical same-weekday value, with a range of `{python} N['hol_lo']` to `{python} N['hol_hi']`. `{python} N['hol_below']` holidays are below typical.
+- **Implication:** the effect varies by holiday, and the sample is small (one or two of each kind). Christmas and New Year behave very differently from a spring Monday, so a single holiday flag would blur them. Expect holidays to be a hard-to-learn effect and a source of large errors, not a quick win.
+
+## Autocorrelation
+
+```{python}
+#| label: acf
+nl = 2 * config.WEEK_LENGTH
+a = acf(series["y"].to_numpy(), nlags=nl, fft=True)
+for k, name in [(1, "lag1"), (24, "lag24"), (48, "lag48"), (96, "lag96"), (336, "lag336"), (672, "lag672")]:
+    N[name] = f"{a[k]:.2f}"
+N["lag_gap"] = f"{abs(a[48] - a[336]):.2f}"
+```
+
+```{python}
+#| label: fig-acf
+#| fig-cap: "Autocorrelation of the default household up to two weeks (672 lags). Peaks at multiples of 48 are the daily cycle; the weekly lag of 336 is only slightly higher than the daily lag."
+fig = go.Figure(go.Scatter(x=np.arange(nl + 1), y=a, mode="lines", line=dict(width=1)))
+for k in (config.SEASON_LENGTH, config.WEEK_LENGTH, 2 * config.WEEK_LENGTH):
+    fig.add_vline(x=k, line_dash="dot", line_color="grey")
+fig.update_layout(height=320, xaxis_title="Lag (half hours)", yaxis_title="Autocorrelation",
+                  margin=dict(l=40, r=10, t=10, b=40))
+fig
+```
+
+- **Finding:** autocorrelation is `{python} N['lag1']` at lag 1, `{python} N['lag24']` at lag 24 (twelve hours: opposite phase of the day), `{python} N['lag48']` at lag 48 (one day), `{python} N['lag336']` at lag 336 (one week) and `{python} N['lag672']` at lag 672 (two weeks).
+- **Implication:** the series remembers its recent past (lag 1) and its daily and weekly echoes. Autoregressive terms and lag features at 1, 48 and 336 are natural inputs, and the daily and weekly lags differ by only `{python} N['lag_gap']`, so one past day carries almost as much information as one past week.
+
+## What the data asks of the models
+
+| Finding | Implication | Where it is used |
+|---|---|---|
+| Daily cycle dominates, peak to trough about `{python} N['pt_ratio']` to 1 | Season length 48 as the primary period | baselines, ETS, ARIMA, all later models |
+| Weekly cycle is weak for this household | Weekly terms must earn their keep | baselines, regression, MSTL |
+| Winter use is `{python} N['m_ratio']` times summer use and tracks temperature (r = `{python} N['corr']`) | Temperature as an exogenous variable | regression, feature engineering |
+| Heavy right tail, `{python} N['n_zero']` exact zeros | MAE as the headline metric, no multiplicative models, careful transforms | metrics, ETS, target transforms |
+| Scale differs by `{python} N['lvl_ratio']` times across households | Scaled metrics (MASE), per-series normalisation for global models | local vs global |
+| Short gaps in `{python} N['any_null']` of `{python} N['hh']` households | Compare imputation methods, keep the original nulls | missing data |
+| Holiday effects vary from `{python} N['hol_lo']` to `{python} N['hol_hi']` times typical | Expect large errors on holidays, test a holiday feature | feature engineering |
+| Strong lag 1 and lag 48 autocorrelation | Lag features and autoregressive terms | ARIMA, machine learning chapters |
+
+## Takeaways
+
+- The data is clean enough to model directly: gaps are short and rare, but zeros and a heavy right tail matter.
+- One rhythm dominates (the day). Weekly structure is weak for this household and yearly structure is tied to temperature.
+- Households differ by a factor of `{python} N['lvl_ratio']` in scale, so every multi-series comparison needs scaled metrics.
+- Findings from one household do not automatically transfer. The default household is an example, not a representative.
+- In practice, run these same checks (gaps, zeros, scale, daily and weekly profile, autocorrelation) on any new series before choosing a model.
+
+## Exercises
+
+1. Repeat the weekday by time-of-day heatmap for three other households. Is the weekly cycle weak for all of them?
+2. Compute the autocorrelation of the *daily-differenced* series (`y_t - y_{t-48}`). What happens to the peak at lag 48?
+3. Plot the profile of the default household for summer and winter separately. Does the shape change, or only the level?
+
+## Further reading
+
+- Hyndman & Athanasopoulos, [*Forecasting: Principles and Practice* (3rd ed.), Time series graphics](https://otexts.com/fpp3/graphics.html)
+- [Smart meters in London (Kaggle)](https://www.kaggle.com/datasets/jeanmidev/smart-meters-in-london)
