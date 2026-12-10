@@ -1,0 +1,12 @@
+{
+  "hash": "bfe48a8854cc416493f713d64d57ae06",
+  "result": {
+    "engine": "jupyter",
+    "markdown": "# Preface {.unnumbered}\n\nThis book is a hands-on manual for **applied time series forecasting**. It starts from simple baselines and builds up to statistical, machine learning and probabilistic models. Every model is explained (intuition, math, assumptions) and then fitted on the same real dataset: half-hourly electricity use of households in London.\n\n## How to read this book\n\n- Read in order. Each chapter assumes the earlier ones.\n- Every model chapter follows the same outline: why, intuition, the model in depth, assumptions, implementation, fit, diagnostics, results, takeaways.\n- Every model is compared against the same baselines on the same test window, so numbers are comparable across chapters.\n\n## Shared evaluation setup\n\n\n\n- **Series:** household MAC000193, half-hourly.\n- **Horizon:** 48 steps, one day ahead.\n- **Seasonal period:** 48 steps, one day.\n- **Prediction intervals:** 80%\\, 95%.\n- **Metrics:** MAE, RMSE, MASE and sMAPE, defined in the baselines chapter.\n\n## Reproduce\n\n```bash\nuv sync\nuv run python scripts/download_data.py   # raw Kaggle data, needs ~/.kaggle/kaggle.json\nuv run python scripts/prepare_data.py    # processed parquet\nuv run quarto render\nuv run mlflow ui --backend-store-uri sqlite:///mlflow.db\n```\n\n",
+    "supporting": [
+      "index_files"
+    ],
+    "filters": [],
+    "includes": {}
+  }
+}

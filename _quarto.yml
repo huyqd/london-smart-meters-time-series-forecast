@@ -18,6 +18,7 @@ book:
         - chapters/03-baselines.qmd
         - chapters/04-exponential-smoothing.qmd
         - chapters/05-arima.qmd
+        - chapters/06-regression.qmd
     # Parts below are added as chapters are migrated (see plans/quarto-migration-plan.md).
 
 format:
