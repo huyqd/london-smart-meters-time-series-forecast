@@ -253,3 +253,8 @@ N["sma1"] = float(mdl["coef"]["sma1"])
 N["ar1"], N["ar2"], N["ma1"] = (float(mdl["coef"][k]) for k in ("ar1", "ar2", "ma1"))
 N["gamma_equiv"] = 1 + N["sma1"]
 ```
+
+::: {.callout-warning}
+## Work in progress
+This chapter stops here. Still to come: the results tables (read from MLflow, next to the baselines and ETS), residual diagnostics, takeaways, exercises and further reading. The variants above are already fitted and logged.
+:::
