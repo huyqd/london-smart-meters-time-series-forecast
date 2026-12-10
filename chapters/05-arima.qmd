@@ -1,0 +1,255 @@
+---
+title: "ARIMA and seasonal ARIMA"
+---
+
+## Why this chapter
+
+- ARIMA models describe a series through its **own past values and past errors**. They are the standard answer to "the errors are still autocorrelated", which is exactly what the baseline and exponential smoothing chapters ended with (lag 1 autocorrelation of 0.48).
+- The model has three kinds of dials: how many past values to use (AR), how many past errors (MA), and how much differencing to apply to make the series stable (I). The seasonal version repeats the three dials at the seasonal lag.
+- This chapter also shows where the textbook workflow breaks on half-hourly data: automatic selection, long seasonal periods and computing cost.
+
+```{python}
+#| label: setup
+import time
+import warnings
+
+import numpy as np
+import pandas as pd
+import plotly.graph_objects as go
+import polars as pl
+from plotly.subplots import make_subplots
+from statsforecast import StatsForecast
+from statsforecast.arima import ndiffs, nsdiffs
+from statsforecast.models import ARIMA, AutoARIMA
+from statsmodels.stats.diagnostic import acorr_ljungbox
+from statsmodels.tsa.stattools import acf, adfuller, kpss
+
+from tsf import config, tracking
+from tsf.data import load_series
+from tsf.evaluation import score, score_wide
+from tsf.plotting import plot_acf_pacf, plot_residuals_diagnostic, setup_plotly
+from tsf.runner import Variant, run_statsforecast
+
+warnings.filterwarnings("ignore")
+setup_plotly()
+CHAPTER = "05-arima"
+N = {}  # numbers quoted in the text
+series = load_series()
+y = series["y"].to_numpy()
+M = config.SEASON_LENGTH
+WINDOW = 8 * config.WEEK_LENGTH  # training window used for every ARIMA fit, see Implementation
+```
+
+## Intuition
+
+- **AR (autoregressive):** today looks like a weighted blend of the last few readings. If the last half hour was high, the next one probably is too.
+- **MA (moving average of errors):** today also carries a memory of recent *surprises*. If the last reading was much higher than predicted, part of that surprise lingers.
+- **I (integrated):** instead of modelling the level, model the *change*. Differencing turns "use this half hour" into "use this half hour minus the previous one", which removes slow drifts.
+- **Seasonal part:** do the same at the daily lag. A seasonal difference models "use now minus use at the same time yesterday", and a seasonal AR or MA term lets yesterday's surprise echo into today.
+
+## The model in depth
+
+### Building blocks
+
+Write $B$ for the **backshift operator**, $B y_t = y_{t-1}$, and $\varepsilon_t$ for white-noise errors with variance $\sigma^2$.
+
+$$\text{AR}(p):\quad y_t = c + \phi_1 y_{t-1} + \dots + \phi_p y_{t-p} + \varepsilon_t \qquad\Longleftrightarrow\qquad \phi(B)\,y_t = c + \varepsilon_t$$
+
+$$\text{MA}(q):\quad y_t = c + \varepsilon_t + \theta_1 \varepsilon_{t-1} + \dots + \theta_q \varepsilon_{t-q} \qquad\Longleftrightarrow\qquad y_t = c + \theta(B)\,\varepsilon_t$$
+
+- $\phi(B) = 1 - \phi_1 B - \dots - \phi_p B^p$ and $\theta(B) = 1 + \theta_1 B + \dots + \theta_q B^q$ are polynomials in $B$.
+- An AR model is stationary when the roots of $\phi(B)$ lie outside the unit circle: shocks fade away.
+
+### ARIMA
+
+Differencing $d$ times is $(1-B)^d y_t$. An ARIMA$(p,d,q)$ model applies ARMA to the differenced series:
+
+$$\phi(B)\,(1-B)^d\, y_t = c + \theta(B)\,\varepsilon_t$$
+
+### Seasonal ARIMA (SARIMA)
+
+With seasonal period $m$ (48 here), add seasonal polynomials in $B^m$ and a seasonal difference $(1-B^m)^D$. A SARIMA$(p,d,q)(P,D,Q)_m$ model is
+
+$$\Phi(B^m)\,\phi(B)\,(1-B)^d\,(1-B^m)^D\, y_t = c + \Theta(B^m)\,\theta(B)\,\varepsilon_t$$
+
+- $\Phi(B^m) = 1 - \Phi_1 B^m - \dots - \Phi_P B^{Pm}$ and $\Theta(B^m) = 1 + \Theta_1 B^m + \dots + \Theta_Q B^{Qm}$.
+- Example: the model $(0,0,0)(0,1,1)_{48}$ gives $y_t - y_{t-48} = \varepsilon_t + \Theta_1 \varepsilon_{t-48}$. If $\Theta_1$ is close to $-1$ this is a **seasonal exponential smoothing**: the forecast for a time of day is a weighted average of all past days at that time, with weights decaying like $(-\Theta_1)^k$. This links ARIMA to the ETS chapter.
+
+### Estimation and selection
+
+- Parameters are estimated by **maximum likelihood** (the model is put in state-space form and the likelihood is computed with a Kalman filter).
+- The orders $(p, d, q, P, D, Q)$ are chosen by comparing **AICc**, a penalised likelihood, or by the ACF and PACF rules below. The likelihood is of the *one-step-ahead* errors again, so the same caution as in the ETS chapter applies.
+
+| Pattern in the differenced series | Suggests |
+|---|---|
+| PACF cuts off after lag $p$, ACF decays | AR($p$) |
+| ACF cuts off after lag $q$, PACF decays | MA($q$) |
+| Both decay | ARMA, search over small orders |
+| Spikes at multiples of $m$ | seasonal AR or MA terms |
+
+### What the forecasts look like
+
+- With $d=0$ and $D=0$ the forecast **returns to the mean** at long horizons: the memory of recent values fades.
+- With $D=1$ the daily shape of the recent past **persists in the forecast**, adjusted by the short-term AR and MA terms.
+- Prediction intervals come from the model's error variance and widen with the horizon.
+
+## Assumptions and failure modes
+
+- **Stationarity after differencing.** The differenced series must have a stable mean and variance. Over-differencing adds a unit root to the MA part and inflates variance.
+- **Linear and one seasonal period.** SARIMA has one seasonal cycle. Half-hourly data has two (daily, weekly), so we choose one.
+- **Long seasonal periods are expensive.** A seasonal lag of 48 means the state vector holds more than 48 values; a period of 336 holds more than 336 and the likelihood becomes slow and unstable (shown below).
+- **Normal errors for intervals.** Skewed spiky data can break this.
+- **Automatic order selection optimises one-step fit**, and can skip the differencing that matters for multi-step accuracy.
+
+## Stationarity and differencing on our data
+
+Two tests with opposite null hypotheses are used together:
+
+- **ADF** (augmented Dickey-Fuller): null is a unit root (non-stationary). A small p-value says stationary.
+- **KPSS**: null is stationarity. A small p-value says non-stationary.
+
+```{python}
+#| label: stationarity
+d1 = np.diff(y)
+d48 = y[M:] - y[:-M]
+d336 = y[config.WEEK_LENGTH:] - y[:-config.WEEK_LENGTH]
+d48_336 = d48[config.WEEK_LENGTH:] - d48[:-config.WEEK_LENGTH]
+versions = {
+    "original": y,
+    "difference (lag 1)": d1,
+    "daily difference (lag 48)": d48,
+    "weekly difference (lag 336)": d336,
+    "daily and weekly difference": d48_336,
+}
+
+
+def p_text(p):
+    return "<= 0.01" if p <= 0.0101 else ">= 0.10" if p >= 0.0999 else f"{p:.3f}"
+
+
+rows = []
+for name, x in versions.items():
+    adf_p = adfuller(x, autolag="AIC")[1]
+    kpss_stat, kpss_p = kpss(x, regression="c", nlags="auto")[:2]
+    rows.append(dict(version=name, n=len(x), std=x.std(), adf_p=p_text(adf_p), kpss_stat=kpss_stat, kpss_p=p_text(kpss_p)))
+tests = pd.DataFrame(rows)
+N["ndiffs"] = int(ndiffs(y))
+N["nsd48"], N["nsd336"] = int(nsdiffs(y, period=M)), int(nsdiffs(y, period=config.WEEK_LENGTH))
+N["std_orig"], N["std_d1"], N["std_d48"] = tests["std"].iloc[0], tests["std"].iloc[1], tests["std"].iloc[2]
+N["std_both"] = tests["std"].iloc[4]
+N["kpss_orig"], N["kpss_d1"] = tests["kpss_stat"].iloc[0], tests["kpss_stat"].iloc[1]
+```
+
+```{python}
+#| label: tbl-stationarity
+#| tbl-cap: "Stationarity tests on the default series and four differenced versions. KPSS p-values are clipped by the tables to the range 0.01 to 0.10."
+print(tests.to_markdown(index=False, floatfmt=".3f"))
+```
+
+- **The tests disagree on the raw series.** ADF rejects a unit root (p `{python} tests['adf_p'].iloc[0]`) while KPSS rejects stationarity (statistic `{python} f"{N['kpss_orig']:.2f}"`, p `{python} tests['kpss_p'].iloc[0]`). The usual reading: the series has no unit root but strong deterministic-looking structure (the daily cycle and slow level changes), so it is not stationary around a constant mean.
+- **One difference resolves it.** After a lag-1 difference KPSS drops to `{python} f"{N['kpss_d1']:.3f}"` and does not reject.
+- **Differencing is not free.** The standard deviation is `{python} f"{N['std_orig']:.3f}"` originally, `{python} f"{N['std_d1']:.3f}"` after a lag-1 difference, `{python} f"{N['std_d48']:.3f}"` after a daily difference and `{python} f"{N['std_both']:.3f}"` after both a daily and weekly difference. Differencing at the seasonal lag adds noise because it subtracts a noisy value, so the daily difference is not smaller than the original. That is the price of removing the seasonal pattern.
+- **The automatic seasonal tests say no seasonal difference is needed:** `nsdiffs` returns `{python} N['nsd48']` for period 48 and `{python} N['nsd336']` for period 336, while `ndiffs` returns `{python} N['ndiffs']`. Keep this in mind: the forecasting results below disagree with that advice.
+
+```{python}
+#| label: fig-differences
+#| fig-cap: "The default series (top), its lag 1 difference (middle) and its daily difference (bottom) over the last two weeks. Differencing removes the slow level; the daily difference also removes the daily shape but leaves spikes where one day differs from the next."
+two = slice(-14 * M, None)
+ds = series["ds"].to_numpy()
+fig = make_subplots(rows=3, cols=1, shared_xaxes=True, vertical_spacing=0.06,
+                    subplot_titles=("Original", "Lag 1 difference", "Daily (lag 48) difference"))
+fig.add_scatter(x=ds[two], y=y[two], line=dict(width=1), showlegend=False, row=1, col=1)
+fig.add_scatter(x=ds[1:][two], y=d1[two], line=dict(width=1), showlegend=False, row=2, col=1)
+fig.add_scatter(x=ds[M:][two], y=d48[two], line=dict(width=1), showlegend=False, row=3, col=1)
+fig.update_yaxes(title_text="kWh", row=2, col=1)
+fig.update_layout(height=520, margin=dict(l=40, r=10, t=30, b=40))
+fig
+```
+
+### Reading the ACF and PACF
+
+```{python}
+#| label: fig-acf-pacf
+#| fig-cap: "Autocorrelation and partial autocorrelation of the daily-differenced series up to 3 days (144 lags). Spikes outside the band at lags 1 and 2 point to short-term AR terms; the spike at lag 48 points to a seasonal term."
+plot_acf_pacf(d48, nlags=3 * M, title_acf="ACF of the daily difference", title_pacf="PACF of the daily difference")
+```
+
+- The pictures guide the choice but do not settle it. We try a small set of candidate orders and let the forecast results decide.
+
+## Implementation
+
+- `statsforecast.models.ARIMA(order=(p,d,q), seasonal_order=(P,D,Q), season_length=m)` fits one fixed specification. `AutoARIMA` searches over orders with a stepwise algorithm.
+- **Training window.** ARIMA fits are slow on long series, and the old notebook warned about it. We fit every ARIMA variant on the **latest 8 weeks** (`input_size`), refit for each forecast window. The next chunk checks how accuracy and fit time change with the window.
+
+```{python}
+#| label: window-check
+#| tbl-cap: "One ARIMA(2,0,1)(1,1,1)[48] fit and forecast of the test day with different training windows."
+cand = ARIMA(order=(2, 0, 1), seasonal_order=(1, 1, 1), season_length=M, alias="cand")
+rows = []
+for weeks in (2, 4, 8, 16):
+    start = time.perf_counter()
+    cv = StatsForecast(models=[cand], freq=config.FREQ).cross_validation(
+        df=series, h=config.H, n_windows=1, step_size=config.STEP_SIZE, input_size=weeks * config.WEEK_LENGTH
+    )
+    secs = time.perf_counter() - start
+    rows.append(dict(weeks=weeks, fit_seconds=secs, mae=float(score_wide(score(cv, ["cand"], series)).row(0, named=True)["mae"])))
+win = pd.DataFrame(rows)
+print(win.to_markdown(index=False, floatfmt=".3f"))
+N["win_best"] = int(win.loc[win["mae"].idxmin(), "weeks"])
+N["win16_s"], N["win8_s"] = win.loc[win.weeks == 16, "fit_seconds"].iloc[0], win.loc[win.weeks == 8, "fit_seconds"].iloc[0]
+```
+
+- This is a single test day, so the MAE differences between windows are small and noisy. The reliable pattern is the **cost**: 16 weeks takes `{python} f"{N['win16_s']:.0f}"` s against `{python} f"{N['win8_s']:.0f}"` s for 8 weeks. We use 8 weeks throughout. The seasonal naive baselines only look back at most one week, so they are unaffected; the ETS chapter used the full history.
+
+## Fit on London data
+
+Seven variants, in the order a modeller would try them: plain AR, a differenced ARMA, three hand-specified seasonal models, and two automatic searches. Each is an iteration in MLflow.
+
+```{python}
+#| label: variants
+def arima(column, iteration, order, seasonal=None, m=1):
+    kw = dict(order=order, season_length=m, alias=column)
+    if seasonal:
+        kw["seasonal_order"] = seasonal
+    spec = f"ARIMA{order}" + (f"{seasonal}[{m}]" if seasonal else "")
+    return Variant(column, ARIMA(**kw), "ARIMA", iteration, {"spec": spec, "train_weeks": 8}, input_size=WINDOW)
+
+
+def auto(column, iteration, **kw):
+    return Variant(column, AutoARIMA(season_length=M, approximation=True, alias=column, **kw), "AutoARIMA", iteration,
+                   {"season_length": M, "approximation": True, "train_weeks": 8, **kw}, input_size=WINDOW)
+
+
+VARIANTS = [
+    arima("AR2", "v1-ar2", (2, 0, 0)),
+    arima("ARIMA212", "v2-arima-212", (2, 1, 2)),
+    arima("SARIMA201_111", "v3-sarima-201-111-s48", (2, 0, 1), (1, 1, 1), M),
+    arima("SARIMA200_011", "v4-sarima-200-011-s48", (2, 0, 0), (0, 1, 1), M),
+    arima("SARIMA103_111", "v5-sarima-103-111-s48", (1, 0, 3), (1, 1, 1), M),
+    auto("AutoARIMA", "v6-auto-s48"),
+    auto("AutoARIMA_D1", "v7-auto-d1-s48", D=1),
+]
+run_single = run_statsforecast(series, VARIANTS, protocol="single-h48", chapter=CHAPTER, family="arima")
+run_cv10 = run_statsforecast(series, VARIANTS, protocol="single-h48-cv10", chapter=CHAPTER, family="arima")
+N["fit_cv10"] = f"{sum(run_cv10.seconds.values()):.0f}"
+N["failures"] = {**run_single.failures, **run_cv10.failures}
+```
+
+- Fitting all seven variants on ten windows took `{python} N['fit_cv10']` seconds in total.
+
+### What the best hand-specified model learned
+
+```{python}
+#| label: coefficients
+#| tbl-cap: "Estimated coefficients of ARIMA(2,0,1)(1,1,1)[48] fitted on the latest 8 weeks."
+fit_sf = StatsForecast(models=[ARIMA(order=(2, 0, 1), seasonal_order=(1, 1, 1), season_length=M, alias="m")], freq=config.FREQ)
+fit_sf.fit(df=series.tail(WINDOW))
+mdl = fit_sf.fitted_[0, 0].model_
+coef = pd.DataFrame({"term": list(mdl["coef"].keys()), "estimate": list(mdl["coef"].values())})
+coef["std_error"] = np.sqrt(np.diag(mdl["var_coef"]))
+coef["z"] = coef["estimate"] / coef["std_error"]
+print(coef.to_markdown(index=False, floatfmt=".3f"))
+N["sma1"] = float(mdl["coef"]["sma1"])
+N["ar1"], N["ar2"], N["ma1"] = (float(mdl["coef"][k]) for k in ("ar1", "ar2", "ma1"))
+N["gamma_equiv"] = 1 + N["sma1"]
+```

@@ -27,6 +27,7 @@ class Variant:
     model: str  # MLflow ``model`` tag, shared by iterations of the same model
     iteration: str  # MLflow ``iteration`` tag, for example "v2-holt"
     params: dict[str, Any] = field(default_factory=dict)
+    input_size: int | None = None  # train each window on at most this many latest observations
 
 
 @dataclass
@@ -55,7 +56,12 @@ def run_statsforecast(
         start = time.perf_counter()
         try:
             frames[v.column] = StatsForecast(models=[v.estimator], freq=config.FREQ).cross_validation(
-                df=series, h=cfg["h"], n_windows=cfg["n_windows"], step_size=cfg["step_size"], level=config.LEVELS
+                df=series,
+                h=cfg["h"],
+                n_windows=cfg["n_windows"],
+                step_size=cfg["step_size"],
+                level=config.LEVELS,
+                input_size=v.input_size,
             )
         except Exception as exc:  # collected so the chapter can explain it
             failures[v.column] = f"{type(exc).__name__}: {exc}"
