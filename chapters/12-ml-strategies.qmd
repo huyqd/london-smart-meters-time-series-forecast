@@ -1,0 +1,458 @@
+---
+title: "Multi-step strategies for machine learning models"
+---
+
+## Why this chapter
+
+- A machine learning regressor predicts **one number** from a row of features. We need **48 numbers** (the next day, half hour by half hour). The way we turn one into the other is the **multi-step strategy**.
+- Statistical models (ETS, ARIMA) have a built-in answer: they roll their own equations forward. For a gradient boosting model we have to choose.
+- Four strategies are in common use: **recursive**, **direct**, **DirRec** (direct plus recursive) and **multi-output**. They differ in how many models are fitted, what each model sees, and where the errors come from.
+- To compare the strategies and nothing else, we keep the learner (XGBoost, small trees) and the features (the same four lags and calendar columns) fixed, and change only the strategy.
+
+```{python}
+#| label: setup
+import numpy as np
+import pandas as pd
+import plotly.graph_objects as go
+import polars as pl
+from mlforecast import MLForecast
+from numpy.lib.stride_tricks import sliding_window_view
+from sklearn.multioutput import MultiOutputRegressor, RegressorChain
+from xgboost import XGBRegressor
+
+from tsf import config, tracking
+from tsf.cvrun import CVVariant, run_variants
+from tsf.data import load_series
+from tsf.plotting import setup_plotly
+
+setup_plotly()
+CHAPTER = "12-ml-strategies"
+N = {}  # numbers quoted in the text
+series = load_series()
+```
+
+## Intuition
+
+- Picture forecasting tomorrow's use at midnight. You have four ways to use a model that only knows how to answer "what comes next?".
+    - **Recursive:** ask for the next half hour, write the answer down as if it had happened, ask again, and repeat 48 times. One model, but later answers are built on earlier guesses.
+    - **Direct:** hire 48 specialists. Specialist $h$ was trained only to answer "what will happen $h$ half hours from now?". No guesses are fed back, but the specialists never talk to each other.
+    - **DirRec:** the same 48 specialists, but specialist $h$ is also shown the answers of specialists $1, \dots, h-1$.
+    - **Multi-output:** one model that writes all 48 answers at once and shares what it learns across them.
+- The trade-off is between **feedback** (recursive, DirRec: errors can compound) and **independence** (direct: no compounding, but 48 times the models and no shared structure).
+
+## The model in depth
+
+### Notation
+
+- $y_t$ is the energy use at time $t$ (the last observed value is the forecast origin $t$), $h \in \{1, \dots, H\}$ is the step ahead with $H = 48$, and $\hat y_{t+h}$ is the forecast of $y_{t+h}$ made at $t$.
+- $\mathbf{x}_t$ is the feature vector built from information up to the origin: the lags $y_t, y_{t-1}, y_{t-47}, y_{t-335}$ (called lags 1, 2, 48 and 336 of the first forecast step $t+1$) and the calendar columns (hour, minute, weekday) of $t+1$.
+- $f$ and $f_h$ are regression functions (here gradient boosted trees).
+
+### Recursive (iterated)
+
+One model $f$ is trained to predict a single step from its lags and the calendar of the target time $c_s$:
+
+$$\hat y_{s} = f\big(\tilde y_{s-1}, \tilde y_{s-2}, \tilde y_{s-48}, \tilde y_{s-336}, c_s\big), \qquad \tilde y_u = \begin{cases} y_u & u \le t \\ \hat y_u & u > t \end{cases}$$
+
+- $s = t+h$ runs from $t+1$ to $t+48$. Observed values are used while they exist; after the origin, forecasts take their place.
+- With lags 1, 2, 48 and 336 and $h \le 48$, only lags 1 and 2 are ever replaced by forecasts. Lags 48 and 336 always point to real data ("same time yesterday", "same time last week"). Feedback therefore enters through two inputs.
+- **Error accumulation.** For a linear model $y_s = \phi\, y_{s-1} + \varepsilon_s$ the $h$-step forecast error variance is $\sigma^2 \sum_{j=0}^{h-1} \phi^{2j}$. Each step adds one more shock, and a wrong $\hat y_{s-1}$ is passed on as an input. A tree model is not linear, but the same mechanism applies: the model is trained on **true** lags and used on **forecast** lags, a mismatch it never saw in training.
+- **Cost.** One fit. Training rows are the one-step-ahead pairs, as many as possible.
+
+### Direct
+
+One model per step, all using the same origin-time features $\mathbf{x}_t$:
+
+$$\hat y_{t+h} = f_h(\mathbf{x}_t), \qquad h = 1, \dots, 48$$
+
+- Model $f_h$ is trained on pairs $(\mathbf{x}_t,\, y_{t+h})$. No forecast is ever an input, so errors cannot feed back.
+- **What gets lost.** The 48 models are fitted independently, so nothing forces $\hat y_{t+1}, \dots, \hat y_{t+48}$ to form a coherent day (the forecast path can be jagged).
+- **Feature alignment.** The lag features are measured from the origin. For model 48 the "lag 48" input is $y_{t-47}$, which is one day plus 47 half hours before the target. The recursive model's "lag 48" is always exactly one day before its target. We keep the features identical across strategies in the sense of "same columns from the same origin", but this is a structural difference between recursive and direct that we do not try to remove (see the exercises).
+- **Cost.** 48 fits per window. In this chapter all 48 models are trained on the same rows (those with all 48 targets), so that direct, DirRec and multi-output see identical training data.
+
+### DirRec (direct-recursive)
+
+Model $h$ is direct (its own function $f_h$) but it also takes the forecasts of the earlier steps as inputs:
+
+$$\hat y_{t+h} = f_h\big(\mathbf{x}_t, \hat y_{t+1}, \dots, \hat y_{t+h-1}\big)$$
+
+- The input grows by one column per step, up to 47 extra columns for model 48.
+- Training uses the **true** earlier values $y_{t+1}, \dots, y_{t+h-1}$ in those columns (this is what `scikit-learn`'s `RegressorChain` does when no `cv` is given), and forecasts only at prediction time. So DirRec shares the train/use mismatch of the recursive strategy, and also costs 48 fits.
+- Idea: let each specialist condition on what the earlier specialists said, so the path is coherent, without relying on one shared function.
+
+### Multi-output
+
+One model with a vector output:
+
+$$\big[\hat y_{t+1}, \dots, \hat y_{t+48}\big] = F(\mathbf{x}_t), \qquad F : \mathbb{R}^{d} \to \mathbb{R}^{48}$$
+
+- XGBoost supports this natively with `multi_strategy="multi_output_tree"`: each tree has **vector leaves** (one value per step) and the split is chosen to reduce the loss summed over all 48 outputs. All steps share the same tree structure.
+- The default `one_output_per_tree` grows 48 separate trees per boosting round, which is the direct strategy in disguise. `sklearn.multioutput.MultiOutputRegressor` also fits one independent model per output, so it is the direct strategy too, not a shared model.
+- **Cost.** One fit, on rows that have all 48 targets.
+
+### Which model predicts which step from which inputs
+
+| Strategy | Fits per window | Model for step $h$ | Inputs | Feeds forecasts back? | Shares structure across steps? |
+|---|---|---|---|---|---|
+| Recursive | 1 | the same $f$ for every $h$ | lags (true, then forecast) of step $t+h$, calendar of $t+h$ | yes, lags 1 and 2 | yes, one function |
+| Direct | 48 | $f_h$, its own model | $\mathbf{x}_t$ only | no | no |
+| DirRec | 48 | $f_h$, its own model | $\mathbf{x}_t$ and $\hat y_{t+1..t+h-1}$ | yes, all earlier steps | no |
+| Multi-output | 1 | one vector-valued $F$ | $\mathbf{x}_t$ only | no | yes, shared trees |
+
+## Assumptions and failure modes
+
+- **Stationary mapping.** Every strategy assumes the relation from features to target is the same in training and forecasting. With the short window below, it is only asked to hold for a few weeks.
+- **Recursive:** exposure bias (trained on true lags, used on forecasts), and a systematic drift if the one-step model is slightly biased, because the bias is re-applied at every step. Tree models also cannot extrapolate: forecasts stay inside the range of the training targets.
+- **Direct:** inconsistent paths across horizons, and 48 times the number of models to tune.
+- **DirRec:** the same exposure bias as recursive with the cost of direct, and a feature matrix whose width grows with $h$.
+- **Multi-output:** a shared tree structure is a compromise: splits that help the evening hours may hurt the night hours.
+- **Features known only at the origin.** None of these strategies, as configured here, uses future-known covariates other than the calendar.
+
+## Implementation
+
+- **Recursive** is the default of `MLForecast.predict` and of `MLForecast.cross_validation`: [`mlforecast`](https://nixtlaverse.nixtla.io/mlforecast/) builds lag and date columns, fits one model on one-step pairs, and at prediction time appends each forecast to the history and recomputes the lag columns before the next step.
+- **Direct** is `max_horizon=48` in `MLForecast.fit` and `MLForecast.cross_validation`. The library builds 48 target columns (`y0`, ..., `y47`) from the same feature rows and fits one clone of every model per column. **We do not use it for the logged direct variant**, because with `date_features` the version installed here (1.1.0) builds the calendar columns of the *first* forecast step for training but of the *target* step at prediction time, so each direct model is fed calendar values it was never trained on. A check below measures the effect. The logged direct variant is [`sklearn.multioutput.MultiOutputRegressor`](https://scikit-learn.org/stable/modules/generated/sklearn.multioutput.MultiOutputRegressor.html), which fits one independent clone of the estimator per output column, on the same origin features as every other strategy.
+- **DirRec** and **multi-output** are not in `mlforecast` either. All three non-recursive strategies are written with plain numpy and scikit-learn (no `sktime`):
+    - a small function builds the same lag and calendar columns at the origin, and the targets as a sliding window of the next 48 values;
+    - direct is `MultiOutputRegressor(XGBRegressor)`;
+    - DirRec is [`sklearn.multioutput.RegressorChain`](https://scikit-learn.org/stable/modules/generated/sklearn.multioutput.RegressorChain.html) around an XGBoost regressor (chain order 1 to 48);
+    - multi-output is one `XGBRegressor(multi_strategy="multi_output_tree")` given the 48-column target ([XGBoost multi-output docs](https://xgboost.readthedocs.io/en/stable/tutorials/multioutput.html)).
+- The first check below confirms that our hand-built training matrix is identical to the one `mlforecast` builds, so any difference between strategies is not a feature difference.
+- **Cost control.** Direct and DirRec fit 48 models per window, and the protocol `single-h48-cv10` has ten windows. We therefore train on a **short window** (8 weeks before the first cutoff; later windows in the 10-window protocol train on up to 9 days more, because `mlforecast` uses every row before the cutoff in the frame we pass) and use small trees (100 trees, depth 4). This was chosen for the render time, not tuned on test scores, and it is far from the best XGBoost configuration.
+
+```{python}
+#| label: strategy-setup
+WEEKS = 8
+LAGS = [1, 2, 48, 336]
+DATE_FEATURES = ["hour", "minute", "weekday"]
+FEATURES = [f"lag{k}" for k in LAGS] + DATE_FEATURES
+XGB_PARAMS = dict(n_estimators=100, max_depth=4, learning_rate=0.1, tree_method="hist", random_state=config.SEED, n_jobs=4)
+
+
+def xgb(**extra):
+    """The same learner for every strategy; only the strategy changes."""
+    return XGBRegressor(**XGB_PARAMS, **extra)
+
+
+def training_window(df, cfg):
+    """Last WEEKS of data before the first cutoff, plus the test span."""
+    span = WEEKS * config.WEEK_LENGTH + cfg["h"] + (cfg["n_windows"] - 1) * cfg["step_size"]
+    return df.tail(span)
+
+
+def origin_features(y, ds, rows):
+    """Lags 1, 2, 48, 336 and calendar columns of the first forecast step ``rows`` (an index array).
+
+    Same columns as ``MLForecast(lags=LAGS, date_features=DATE_FEATURES)`` builds for a direct model.
+    """
+    stamps = pd.DatetimeIndex(ds)
+    lags = np.column_stack([y[rows - k] for k in LAGS])
+    calendar = np.column_stack([stamps[rows].hour, stamps[rows].minute, stamps[rows].dayofweek + 1])
+    return np.column_stack([lags, calendar]).astype(float)
+
+
+def multi_target_cv(df, cfg, make_model, column):
+    """Rolling-origin cross-validation for models that map one feature row to all 48 targets.
+
+    For each window: build the training matrix from rows that have all 48 targets, fit once,
+    predict from the features at the cutoff.
+    """
+    h, y_all, ds_all = cfg["h"], df["y"].to_numpy(), df["ds"].to_numpy()
+    frames = []
+    for w in range(cfg["n_windows"]):
+        n_train = len(y_all) - h - (cfg["n_windows"] - 1 - w) * cfg["step_size"]
+        y = y_all[:n_train]
+        rows = np.arange(max(LAGS), n_train - h + 1)
+        X = origin_features(y, ds_all, rows)
+        Y = sliding_window_view(y, h)[rows]
+        model = make_model().fit(X, Y)
+        x_now = origin_features(y, ds_all, np.array([n_train]))
+        frames.append(
+            pl.DataFrame(
+                {
+                    "unique_id": df["unique_id"][0],
+                    "ds": ds_all[n_train : n_train + h],
+                    "cutoff": ds_all[n_train - 1],
+                    "y": y_all[n_train : n_train + h],
+                    column: model.predict(x_now).ravel(),
+                }
+            )
+        )
+    return pl.concat(frames)
+```
+
+### Check: our features equal the library's
+
+```{python}
+#| label: feature-check
+chk = series.tail(WEEKS * config.WEEK_LENGTH)
+prep = MLForecast(models={"m": xgb()}, freq=config.FREQ, lags=LAGS, date_features=DATE_FEATURES).preprocess(
+    chk, max_horizon=config.H
+)
+rows = np.arange(max(LAGS), len(chk) - config.H + 1)
+ours = origin_features(chk["y"].to_numpy(), chk["ds"].to_numpy(), rows)
+theirs = prep.select(FEATURES).to_numpy()[: len(rows)]
+targets_theirs = prep.select([f"y{i}" for i in range(config.H)]).to_numpy()[: len(rows)]
+targets_ours = sliding_window_view(chk["y"].to_numpy(), config.H)[rows]
+N["feature_diff"] = float(np.abs(ours - theirs).max())
+N["target_diff"] = float(np.abs(targets_ours - targets_theirs).max())
+N["rows_mo"] = len(rows)
+N["rows_rec"] = len(chk) - max(LAGS)
+```
+
+- The largest absolute difference between our feature matrix and the `mlforecast` one is `{python} f"{N['feature_diff']:.1g}"`, and between the 48 target columns `{python} f"{N['target_diff']:.1g}"`.
+- On a training frame of `{python} WEEKS` weeks, the recursive model and the `max_horizon=1` direct model can use `{python} N['rows_rec']` rows (the first 336 are lost to the longest lag). Multi-output and DirRec need all 48 targets, so they use `{python} N['rows_mo']` rows: the last 47 origins are lost.
+
+## Fit on London data
+
+Four iterations, one per strategy, all `XGBoost` in family `ml-boosting`, logged under both protocols.
+
+```{python}
+#| label: variants
+def recursive_cv(cfg):
+    df = training_window(series, cfg)
+    mlf = MLForecast(models={"Recursive": xgb()}, freq=config.FREQ, lags=LAGS, date_features=DATE_FEATURES)
+    return mlf.cross_validation(df=df, h=cfg["h"], n_windows=cfg["n_windows"], step_size=cfg["step_size"])
+
+
+def direct_cv(cfg):
+    return multi_target_cv(training_window(series, cfg), cfg, lambda: MultiOutputRegressor(xgb()), "Direct")
+
+
+def dirrec_cv(cfg):
+    return multi_target_cv(training_window(series, cfg), cfg, lambda: RegressorChain(xgb()), "DirRec")
+
+
+def multioutput_cv(cfg):
+    return multi_target_cv(
+        training_window(series, cfg), cfg, lambda: xgb(multi_strategy="multi_output_tree"), "MultiOutput"
+    )
+
+
+COMMON = dict(
+    lags=LAGS, date_features=DATE_FEATURES, train_window_weeks=WEEKS,
+    n_estimators=XGB_PARAMS["n_estimators"], max_depth=XGB_PARAMS["max_depth"], learning_rate=XGB_PARAMS["learning_rate"],
+)
+VARIANTS = [
+    CVVariant("Recursive", "XGBoost", "v1-recursive", recursive_cv,
+              {**COMMON, "strategy": "recursive", "n_models": 1, "implementation": "mlforecast default"}),
+    CVVariant("Direct", "XGBoost", "v2-direct", direct_cv,
+              {**COMMON, "strategy": "direct", "n_models": config.H, "implementation": "sklearn MultiOutputRegressor, 48 independent XGBoost models"}),
+    CVVariant("DirRec", "XGBoost", "v3-dirrec", dirrec_cv,
+              {**COMMON, "strategy": "dirrec", "n_models": config.H, "implementation": "sklearn RegressorChain, true previous targets in training"}),
+    CVVariant("MultiOutput", "XGBoost", "v4-multioutput", multioutput_cv,
+              {**COMMON, "strategy": "multi-output", "n_models": 1, "implementation": "XGBoost multi_strategy=multi_output_tree"}),
+]
+STRATEGIES = [v.column for v in VARIANTS]
+run_single = run_variants(series, VARIANTS, protocol="single-h48", chapter=CHAPTER, family="ml-boosting")
+run_cv10 = run_variants(series, VARIANTS, protocol="single-h48-cv10", chapter=CHAPTER, family="ml-boosting")
+N["failures"] = str({**run_single.failures, **run_cv10.failures}) if (run_single.failures or run_cv10.failures) else "none"
+for s in STRATEGIES:
+    N[f"sec_{s}"] = run_cv10.seconds.get(s, float("nan"))
+```
+
+- Every variant trains on the **last `{python} WEEKS` weeks** before the cutoff (about `{python} WEEKS * config.WEEK_LENGTH` half hours), with 100 trees of depth 4 and learning rate 0.1. The same window and the same learner are used for all four. The 10-window protocol refits every model at every cutoff.
+- Failures during the run, if any, are listed here: `{python} N['failures']`.
+- Wall-clock time over the ten windows: recursive `{python} f"{N['sec_Recursive']:.1f}"` s, direct `{python} f"{N['sec_Direct']:.1f}"` s, DirRec `{python} f"{N['sec_DirRec']:.1f}"` s, multi-output `{python} f"{N['sec_MultiOutput']:.1f}"` s. (The timings are logged as `fit_seconds` and include feature building and prediction.)
+
+### Why not `max_horizon`: a check on one window
+
+```{python}
+#| label: direct-check
+def mlforecast_direct_mae(date_features):
+    cfg = config.PROTOCOLS["single-h48"]
+    mlf = MLForecast(models={"m": xgb()}, freq=config.FREQ, lags=LAGS, date_features=date_features)
+    out = mlf.cross_validation(
+        df=training_window(series, cfg), h=cfg["h"], n_windows=1, step_size=cfg["step_size"], max_horizon=cfg["h"]
+    )
+    return float((out["y"] - out["m"]).abs().mean())
+
+
+N["chk_with_date"] = mlforecast_direct_mae(DATE_FEATURES)
+N["chk_lags_only"] = mlforecast_direct_mae([])
+N["chk_ours"] = float((run_single.cv["y"] - run_single.cv["Direct"]).abs().mean())
+```
+
+- Single test day, MAE: `mlforecast` `max_horizon=48` with calendar columns `{python} f"{N['chk_with_date']:.3f}"`, the same with lags only `{python} f"{N['chk_lags_only']:.3f}"`, our direct variant (lags and origin calendar, consistent in training and prediction) `{python} f"{N['chk_ours']:.3f}"`. One day is a noisy comparison and we did not repeat it over more windows. The `mlforecast` results are not logged.
+
+## Results
+
+Read back from MLflow, next to the earlier references: the weekly and daily seasonal naive, the best ETS and the static regression on the same kind of short window.
+
+```{python}
+#| label: results
+def results(protocol):
+    runs = tracking.latest_runs(protocol)
+    keep = (
+        (pl.col("chapter") == CHAPTER)
+        | ((pl.col("chapter") == "03-baselines") & pl.col("iteration").is_in(["v1-daily-s48", "v2-weekly-s336"]))
+        | ((pl.col("chapter") == "04-exponential-smoothing") & (pl.col("iteration") == "v4-ana-s48"))
+        | ((pl.col("chapter") == "06-regression") & (pl.col("iteration") == "v6-static-fourier-16w"))
+    )
+    cols = ["chapter", "model", "iteration", "mae", "rmse", "mase", "fit_seconds"]
+    return runs.filter(keep).select(cols).sort("mae").to_pandas()
+
+
+res_single, res_cv10 = results("single-h48"), results("single-h48-cv10")
+```
+
+```{python}
+#| label: tbl-results-single
+#| tbl-cap: "The four strategies and the reference models on the single test day (single-h48), sorted by MAE."
+print(res_single.drop(columns=["chapter"]).to_markdown(index=False, floatfmt=".3f", missingval="-"))
+```
+
+```{python}
+#| label: tbl-results-cv10
+#| tbl-cap: "The same models averaged over 10 daily windows (single-h48-cv10), sorted by MAE. Trust this table more than the single-day one."
+print(res_cv10.drop(columns=["chapter"]).to_markdown(index=False, floatfmt=".3f", missingval="-"))
+```
+
+```{python}
+#| label: numbers
+def get(df, iteration, col, chapter=CHAPTER):
+    return float(df.loc[(df["chapter"] == chapter) & (df["iteration"] == iteration), col].iloc[0])
+
+
+ITER = {"Recursive": "v1-recursive", "Direct": "v2-direct", "DirRec": "v3-dirrec", "MultiOutput": "v4-multioutput"}
+pct = lambda a, b: 100 * (a / b - 1)  # a relative to b, positive = a is larger (worse)
+for tag, df in [("s", res_single), ("c", res_cv10)]:
+    for k, it in ITER.items():
+        N[f"{tag}_{k}"] = get(df, it, "mae")
+    N[f"{tag}_sn"] = get(df, "v2-weekly-s336", "mae", "03-baselines")
+    N[f"{tag}_sd"] = get(df, "v1-daily-s48", "mae", "03-baselines")
+    N[f"{tag}_ets"] = get(df, "v4-ana-s48", "mae", "04-exponential-smoothing")
+    N[f"{tag}_reg"] = get(df, "v6-static-fourier-16w", "mae", "06-regression")
+    N[f"{tag}_best"] = min(ITER, key=lambda k: N[f"{tag}_{k}"])
+    N[f"{tag}_worst"] = max(ITER, key=lambda k: N[f"{tag}_{k}"])
+    N[f"{tag}_spread"] = pct(N[f"{tag}_{N[f'{tag}_worst']}"], N[f"{tag}_{N[f'{tag}_best']}"])
+    N[f"{tag}_rank"] = " < ".join(sorted(ITER, key=lambda k: N[f"{tag}_{k}"]))
+N["same_best"] = "the same" if N["s_best"] == N["c_best"] else "a different"
+for k in ITER:
+    N[f"rel_sn_{k}"] = pct(N[f"c_{k}"], N["c_sn"])
+    N[f"fit_{k}"] = get(res_cv10, ITER[k], "fit_seconds")
+N["beats_sn"] = ", ".join(k for k in ITER if N[f"c_{k}"] < N["c_sn"]) or "none"
+N["fails_sn"] = ", ".join(k for k in ITER if N[f"c_{k}"] >= N["c_sn"]) or "none"
+N["cost_direct_x"] = N["fit_Direct"] / N["fit_Recursive"]
+N["cost_dirrec_x"] = N["fit_DirRec"] / N["fit_Recursive"]
+N["cost_mo_x"] = N["fit_MultiOutput"] / N["fit_Recursive"]
+```
+
+- **Strategy ranking on 10 windows (MAE, low to high):** `{python} N['c_rank']`. The best strategy is `{python} N['c_best']` (`{python} f"{N['c_' + N['c_best']]:.3f}"`) and the worst is `{python} N['c_worst']` (`{python} f"{N['c_' + N['c_worst']]:.3f}"`), `{python} f"{N['c_spread']:.0f}"`% higher.
+- **Single test day:** ranking `{python} N['s_rank']`. The best strategy on the single day is `{python} N['s_best']` against `{python} N['c_best']` over ten windows, so the two protocols pick `{python} N['same_best']` winner.
+- **Against the weekly seasonal naive** (10-window MAE `{python} f"{N['c_sn']:.3f}"`): strategies with a lower MAE are `{python} N['beats_sn']`; strategies with an equal or higher MAE are `{python} N['fails_sn']`. The percentage differences are recursive `{python} f"{N['rel_sn_Recursive']:+.0f}"`, direct `{python} f"{N['rel_sn_Direct']:+.0f}"`, DirRec `{python} f"{N['rel_sn_DirRec']:+.0f}"` and multi-output `{python} f"{N['rel_sn_MultiOutput']:+.0f}"`%.
+- **References on 10 windows:** best ETS `{python} f"{N['c_ets']:.3f}"`, static Fourier regression on 16 weeks `{python} f"{N['c_reg']:.3f}"`, daily seasonal naive `{python} f"{N['c_sd']:.3f}"`.
+- **Cost relative to recursive** (wall clock over ten windows): direct `{python} f"{N['cost_direct_x']:.1f}"` times, DirRec `{python} f"{N['cost_dirrec_x']:.1f}"` times, multi-output `{python} f"{N['cost_mo_x']:.1f}"` times.
+
+```{python}
+#| label: fig-forecasts
+#| fig-cap: "Actual use and the four strategies' forecasts for the single test day (2014-02-27), with the three days before it. Compare the shape of the path: whether the forecast is smooth or jagged from one half hour to the next."
+last_day = run_single.cv
+history = series.filter(pl.col("ds") >= series["ds"].max() - pl.duration(days=3))
+fig = go.Figure()
+fig.add_scatter(x=history["ds"], y=history["y"], name="Actual", line=dict(color="black", width=1.5))
+for s in STRATEGIES:
+    fig.add_scatter(x=last_day["ds"], y=last_day[s], name=s, line=dict(width=1.5))
+fig.update_layout(height=420, xaxis_title="Time", yaxis_title="Energy (kWh per half hour)", margin=dict(l=40, r=10, t=10, b=40))
+fig
+```
+
+## Diagnostics: error by forecast step
+
+This is the central diagnostic of the chapter. Each of the 10 windows gives one forecast per step $h = 1, \dots, 48$, so MAE at each step is an average of 10 points.
+
+- Recursive errors should **grow** with $h$ if feedback hurts. Direct errors should be flat in $h$ apart from the difficulty of the time of day.
+- **Caveat.** Every window starts at midnight (the cutoff is 23:30), so step and time of day are the same thing. A step with a high error may be a hard time of day (the evening peak), not a long horizon. The weekly seasonal naive, which does not depend on the horizon, is therefore included as a yardstick, and the second figure shows each strategy minus the recursive one, which cancels the time-of-day difficulty.
+
+```{python}
+#| label: by-step
+cv = run_cv10.cv
+naive = series.select("ds", SeasonalNaive=pl.col("y").shift(config.WEEK_LENGTH))
+frame = (
+    cv.join(naive, on="ds")
+    .with_columns(step=pl.col("ds").rank("ordinal").over("unique_id", "cutoff"))
+    .drop_nulls("SeasonalNaive")
+)
+CURVES = STRATEGIES + ["SeasonalNaive"]
+by_step = (
+    frame.group_by("step")
+    .agg([(pl.col("y") - pl.col(c)).abs().mean().alias(c) for c in CURVES])
+    .sort("step")
+    .to_pandas()
+)
+N["n_windows_step"] = int(frame.select(pl.col("cutoff").n_unique()).item())
+BLOCKS = [("1-6", 1, 6), ("7-24", 7, 24), ("25-48", 25, 48)]
+block_rows = []
+for name, lo, hi in BLOCKS:
+    part = by_step[(by_step["step"] >= lo) & (by_step["step"] <= hi)]
+    block_rows.append({"steps": name, **{c: part[c].mean() for c in CURVES}})
+blocks = pd.DataFrame(block_rows)
+for i, (name, _, _) in enumerate(BLOCKS):
+    row = blocks.iloc[i]
+    N[f"block{i}_best"] = min(STRATEGIES, key=lambda s: row[s])
+    N[f"block{i}_worst"] = max(STRATEGIES, key=lambda s: row[s])
+for s in STRATEGIES:
+    N[f"late_early_{s}"] = blocks.iloc[2][s] / blocks.iloc[0][s]
+N["step1_best"] = min(STRATEGIES, key=lambda s: by_step.loc[0, s])
+N["step1_best_mae"] = float(by_step.loc[0, N["step1_best"]])
+N["step1_rec"] = float(by_step.loc[0, "Recursive"])
+N["step1_dir"] = float(by_step.loc[0, "Direct"])
+N["step48_rec"] = float(by_step.loc[47, "Recursive"])
+N["step48_dir"] = float(by_step.loc[47, "Direct"])
+slope = {s: float(np.polyfit(by_step["step"], by_step[s], 1)[0]) for s in STRATEGIES}
+for s in STRATEGIES:
+    N[f"slope_{s}"] = slope[s]
+```
+
+```{python}
+#| label: fig-mae-by-step
+#| fig-cap: "MAE at each forecast step over 10 windows, by strategy, with the weekly seasonal naive as a reference (step 1 is 00:00 and step 48 is 23:30 on the forecast day). Look at whether the recursive curve rises with the step relative to the others."
+fig = go.Figure()
+for c in CURVES:
+    dash = "dot" if c == "SeasonalNaive" else "solid"
+    fig.add_scatter(x=by_step["step"], y=by_step[c], name=c, mode="lines", line=dict(width=1.5, dash=dash))
+fig.update_layout(height=420, xaxis_title="Forecast step (half hours ahead)", yaxis_title="MAE (kWh per half hour)",
+                  margin=dict(l=40, r=10, t=10, b=40))
+fig
+```
+
+```{python}
+#| label: fig-diff-by-step
+#| fig-cap: "MAE of each strategy minus MAE of the recursive strategy at the same step (negative means better than recursive). Time of day affects all strategies at a given step, so this isolates the effect of the strategy. Ten windows per step, so single steps are noisy: read the trend."
+fig = go.Figure()
+for s in STRATEGIES:
+    if s == "Recursive":
+        continue
+    fig.add_scatter(x=by_step["step"], y=by_step[s] - by_step["Recursive"], name=f"{s} minus Recursive", mode="lines", line=dict(width=1.5))
+fig.add_hline(y=0, line=dict(color="grey", width=1))
+fig.update_layout(height=380, xaxis_title="Forecast step (half hours ahead)", yaxis_title="MAE difference (kWh per half hour)",
+                  margin=dict(l=40, r=10, t=10, b=40))
+fig
+```
+
+```{python}
+#| label: tbl-blocks
+#| tbl-cap: "MAE by block of forecast steps over 10 windows. Steps 1-6 are the first three hours after midnight, 7-24 are 03:00 to 11:30, 25-48 are 12:00 to 23:30."
+print(blocks.to_markdown(index=False, floatfmt=".3f"))
+```
+
+- **Steps 1 to 6:** lowest MAE `{python} N['block0_best']`, highest `{python} N['block0_worst']`. **Steps 7 to 24:** lowest `{python} N['block1_best']`, highest `{python} N['block1_worst']`. **Steps 25 to 48:** lowest `{python} N['block2_best']`, highest `{python} N['block2_worst']`.
+- **Step 1** (00:00): the lowest MAE is `{python} N['step1_best']` at `{python} f"{N['step1_best_mae']:.3f}"`; recursive `{python} f"{N['step1_rec']:.3f}"`, direct `{python} f"{N['step1_dir']:.3f}"`. **Step 48** (23:30): recursive `{python} f"{N['step48_rec']:.3f}"`, direct `{python} f"{N['step48_dir']:.3f}"`.
+- **Ratio of late to early error** (mean MAE of steps 25 to 48 divided by steps 1 to 6): recursive `{python} f"{N['late_early_Recursive']:.2f}"`, direct `{python} f"{N['late_early_Direct']:.2f}"`, DirRec `{python} f"{N['late_early_DirRec']:.2f}"`, multi-output `{python} f"{N['late_early_MultiOutput']:.2f}"`. A ratio above 1 mixes "longer horizon" with "evening is harder", so compare strategies with each other, not with 1.
+- **Linear trend of MAE against step** (kWh per half hour, per step): recursive `{python} f"{N['slope_Recursive']:+.5f}"`, direct `{python} f"{N['slope_Direct']:+.5f}"`, DirRec `{python} f"{N['slope_DirRec']:+.5f}"`, multi-output `{python} f"{N['slope_MultiOutput']:+.5f}"`.
+- With `{python} N['n_windows_step']` windows per step, differences of a few percent at one step are within noise. We did not run a significance test.
+
+## Exercises
+
+1. Change the training window to 4, 16 and 26 weeks. Does the ranking of the strategies change? Which strategy gains most from more data per model?
+2. Give the direct models **target-aligned** lags: for model $h$ use $y_{t+h-48}$ and $y_{t+h-336}$ (always observed for $h \le 48$) instead of lags counted from the origin. Does the direct strategy close the gap to the recursive one?
+3. For DirRec, replace the true previous targets used in training by out-of-fold predictions (`RegressorChain(..., cv=5)`). Does the exposure-bias argument predict a change in the error by step?
+4. Replace XGBoost by `Ridge`. For a linear model the recursive strategy has a closed form for how errors accumulate (see the formula above). Compare the MAE by step curve.
+5. Multi-output with `multi_strategy="one_output_per_tree"` should behave like the direct strategy. Check that, and compare the fit time with `multi_output_tree`.
+
+## Further reading
+
+- Taieb, Bontempi, Atiya & Sorjamaa (2012), *A review and comparison of strategies for multi-step ahead time series forecasting based on the NN5 forecasting competition*, Expert Systems with Applications. The source of the recursive, direct, DirRec and multi-output taxonomy.
+- Hyndman & Athanasopoulos, [*Forecasting: Principles and Practice* (3rd ed.), Forecasting with ML models](https://otexts.com/fpp3/) and the discussion of multi-step errors.
+- [`mlforecast` documentation](https://nixtlaverse.nixtla.io/mlforecast/) (see the `max_horizon` argument of `MLForecast.fit`).
+- [`sklearn.multioutput.RegressorChain`](https://scikit-learn.org/stable/modules/generated/sklearn.multioutput.RegressorChain.html) and [XGBoost multi-output trees](https://xgboost.readthedocs.io/en/stable/tutorials/multioutput.html).

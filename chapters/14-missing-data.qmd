@@ -1,0 +1,662 @@
+---
+title: "Missing and abnormal data"
+---
+
+## Why this chapter
+
+- Every earlier chapter used a series without holes. That was a choice, not a fact: the raw data has missing readings, and the book's default loader hides them with a forward fill.
+- This chapter asks three questions in order. **Where are the gaps and what do they look like?** **Should we repair them at all?** **If so, which repair is least wrong?**
+- The answer to the third question is measured, not argued. We hide values we know, repair them with each method, and compare the repair with the truth.
+- This is **not forecast evaluation**. Nothing here is logged to MLflow and the numbers are not comparable with the model chapters. The scores answer "how well is a gap reconstructed", not "how well is tomorrow forecast".
+
+```{python}
+#| label: setup
+import time
+
+import numpy as np
+import pandas as pd
+import plotly.express as px
+import plotly.graph_objects as go
+import polars as pl
+from statsmodels.tsa.seasonal import STL
+
+from tsf import config
+from tsf.data import load_panel, load_series
+from tsf.plotting import setup_plotly
+
+setup_plotly()
+N = {}  # numbers quoted in the text
+M_DAY, M_WEEK = config.SEASON_LENGTH, config.WEEK_LENGTH
+```
+
+## Intuition
+
+- A smart meter reports a number every 30 minutes. A **missing** reading is a row whose value is absent. An **abnormal** reading is present but not believable (a long run of zeros, a frozen value, a spike).
+- Missing values arise in the chain meter, communication link, collection server. A meter can be off or fail. A reading can be lost in transmission and sometimes is recovered later. Several households can lose data at the same moment if the fault sits on the shared part of the chain.
+- A repair is a guess. The question is how good a guess you can make from the neighbours, and how quickly the guess gets worse as the gap gets longer.
+- Think of a gap in a song. One missing note: the neighbours tell you almost everything. A missing bar: you rely on the rhythm of the song (the daily and weekly pattern). A missing verse: you only know the style.
+
+### The shape of a gap
+
+| Type | Length | Typical cause | What a repair can use |
+|---|---|---|---|
+| Single point | 1 half hour | one lost message | both neighbours |
+| Short run | 2 to 47 half hours | brief outage or link problem | both neighbours, the daily pattern |
+| Long block | 48 half hours or more | meter off, link down for days | the daily and weekly pattern only |
+| Leading gap | before the first reading | household joined the study later | nothing (there is no history) |
+
+- In this dataset the table of readings is built on a complete 30 minute grid **from each household's first to its last reading**. So a leading gap is not stored as nulls. It shows up as a **late start date**. A household that stops early shows up as an **early end date**. We check both below.
+
+### Why values are missing: MCAR, MAR, MNAR
+
+- Statisticians separate three mechanisms. **MCAR** (missing completely at random): whether a value is missing is unrelated to anything, including the value. **MAR** (missing at random): missingness depends on things we observe (the time of day, the household, the weather) but not on the unseen value itself. **MNAR** (missing not at random): missingness depends on the unseen value, for example a meter that fails when load is highest, or that records nothing because the house is empty.
+- Honest position: from the data alone we **cannot test** MNAR, because the missing values are, by definition, not there. We can only look for structure in *when* the gaps occur (same dates across households, same time of day) and argue about the mechanism.
+- The evaluation below masks values **completely at random** (MCAR by construction). Real gaps probably are not MCAR (the next sections show common start dates across households). So the benchmark tells us which method reconstructs well in principle, and real data may be harder.
+
+## The model in depth
+
+We observe $y_1, \dots, y_T$ with a gap $\mathcal{G} = \{s, s+1, \dots, s+L-1\}$ of length $L$ (so $y_{s-1}$ and $y_{s+L}$ are the last and next observed values). Each method produces $\hat{y}_t$ for $t \in \mathcal{G}$. Repair uses data on **both sides** of the gap. That is allowed here because imputation is an offline cleaning step, unlike forecasting.
+
+### Forward fill
+
+$$\hat{y}_t = y_{s-1}, \qquad t \in \mathcal{G}$$
+
+- Repeat the last observed value. It is what the book's `load_series(fill="forward")` does.
+- Fine for $L=1$ when the series is smooth. For long gaps it produces a flat line that no household ever draws.
+
+### Linear interpolation
+
+$$\hat{y}_t = y_{s-1} + \frac{t - (s-1)}{L+1}\,\bigl(y_{s+L} - y_{s-1}\bigr), \qquad t \in \mathcal{G}$$
+
+- A straight line between the two observed neighbours. Uses the future side too.
+- It cannot create a daily shape. Over a day-long gap it draws a ramp.
+
+### Seasonal imputation
+
+With seasonal period $m$ (48 for a day, 336 for a week), copy the value from the **same phase of the cycle** on each side of the gap:
+
+$$\hat{y}_t = \tfrac{1}{2}\bigl(y_{t - jm} + y_{t + km}\bigr)$$
+
+- $j \ge 1$ is the smallest integer such that $y_{t-jm}$ is observed (not inside a gap), and $k \ge 1$ the smallest such that $y_{t+km}$ is observed. If only one side exists we use that one.
+- For $m = 48$: "the same time yesterday and the same time tomorrow". For $m = 336$: "the same time last week and next week". The **seasonal average** method averages the daily and the weekly estimates.
+- For a gap longer than $m$, the nearest valid copy is $j$ or $k$ periods away, so the estimate is older.
+- If neither side is available we fall back to linear interpolation.
+
+### Seasonal decomposition (STL) imputation
+
+STL splits a series into trend, seasonal and remainder, $y_t = T_t + S_t + R_t$ (see the decomposition chapter). To use it for imputation we need a series without gaps, which is circular, so we iterate:
+
+1. Fill the gap coarsely with linear interpolation.
+2. Fit STL with period $m = 48$ on the filled series.
+3. Replace the gap by $\hat{y}_t = T_t + S_t$ (the remainder is dropped, so the repaired values are smooth).
+4. Repeat steps 2 and 3 a few times. Each pass improves the coarse fill because the trend and seasonal shape are estimated from data that increasingly look like the truth.
+
+- This is a simple EM-style scheme. It uses the whole local window, not only the nearest neighbours. Its seasonal component has period 48 only, so it has no weekly pattern.
+
+### Model-based imputation (not run here)
+
+- State-space models (`statsmodels` ARIMA, SARIMAX and ETS-like models) accept missing values directly: the Kalman filter skips the update step for a missing observation, and the smoother gives the expected value given **all** the data. This is the principled version of "use both sides". It is also much slower, and it needs a well specified model per household. We leave it out and list it in the exercises.
+
+### How we score a repair
+
+- Pick a household and a random position, hide $L$ true readings, repair them, and compare:
+
+$$\text{MAE} = \frac{1}{L}\sum_{t \in \mathcal{G}} |y_t - \hat{y}_t|, \qquad \text{RMSE} = \sqrt{\frac{1}{L}\sum_{t \in \mathcal{G}} (y_t - \hat{y}_t)^2}$$
+
+- Households differ in size, so errors are divided by the household mean $\bar{y}$ of its observed readings: **scaled MAE** $= \text{MAE}/\bar{y}$ and **scaled RMSE** is the same for RMSE. A scaled MAE of 0.3 means the typical error is 30 percent of an average half hour. When pooling across cases the scaled RMSE is $\sqrt{\text{mean}(\text{MSE}/\bar{y}^2)}$.
+
+## Assumptions and failure modes
+
+- **Imputation invents data.** Any repair makes the series smoother or more regular than reality. Models trained on repaired data may become overconfident, and prediction intervals shrink for a bad reason.
+- **A long gap is not a short gap repeated.** Methods that look good at $L=1$ can be poor at $L=48$ and the ranking changes with $L$ (measured below).
+- **Seasonal methods assume the pattern repeats.** A household away on holiday, or a bank holiday week, breaks "same time last week".
+- **The masking benchmark is MCAR** and uses gaps that were observed in the first place. Real gaps cluster in time, may be MNAR, and may sit next to other anomalies.
+- **A zero is not always a gap and not always a fault.** A household can really use nothing for a half hour, but 48 zeros in a row more likely means the meter or the house was off. The decision has to be made per case.
+
+## Implementation
+
+- `tsf.data.load_series(fill=None)` and `load_panel(fill=None, max_nulls=10**9, common_end=False)` return the series **with** their original nulls. `fill="forward"` (the default) is the book's repair.
+- We implement the methods in about 60 lines of `numpy` and use [`statsmodels.tsa.seasonal.STL`](https://www.statsmodels.org/stable/generated/statsmodels.tsa.seasonal.STL.html) for the decomposition. We use `robust=False` for speed (`robust=True` is about six times slower and down-weights outliers when fitting the trend and seasonal parts; it is an exercise). `sktime`'s `Imputer` (used in the old notebook) is not needed.
+- Each method takes a window of the series (`x`, with `NaN` where unobserved) and a boolean `gap` array, and returns the estimates for the gap positions.
+
+```{python}
+#| label: methods
+def _obs_index(x):
+    return np.flatnonzero(~np.isnan(x))
+
+
+def fill_forward(x, gap):
+    """Last observed value before each gap point (first observed value if none precedes it)."""
+    idx, obs = np.flatnonzero(gap), _obs_index(x)
+    prev = np.clip(np.searchsorted(obs, idx) - 1, 0, None)
+    return x[obs[prev]]
+
+
+def fill_linear(x, gap):
+    """Straight line between the nearest observed neighbours (np.interp holds the edge value at the ends)."""
+    idx, obs = np.flatnonzero(gap), _obs_index(x)
+    return np.interp(idx, obs, x[obs])
+
+
+def fill_seasonal(x, gap, m):
+    """Average of the nearest observed values at the same phase before and after, falling back to linear."""
+    idx, n = np.flatnonzero(gap), len(x)
+    jmax = int(gap.sum() // m) + 2
+
+    def nearest(sign):
+        out = np.full(len(idx), np.nan)
+        for j in range(1, jmax + 1):
+            pos = idx + sign * j * m
+            ok = (pos >= 0) & (pos < n)
+            val = np.full(len(idx), np.nan)
+            val[ok] = x[pos[ok]]
+            take = np.isnan(out) & ~np.isnan(val)
+            out[take] = val[take]
+        return out
+
+    both = np.vstack([nearest(-1), nearest(1)])
+    count = (~np.isnan(both)).sum(axis=0)
+    total = np.where(np.isnan(both), 0.0, both).sum(axis=0)
+    pred = np.where(count > 0, total / np.maximum(count, 1), np.nan)
+    return np.where(np.isnan(pred), fill_linear(x, gap), pred)
+
+
+def fill_seasonal_avg(x, gap):
+    return 0.5 * (fill_seasonal(x, gap, M_DAY) + fill_seasonal(x, gap, M_WEEK))
+
+
+def fill_stl(x, gap, period=M_DAY, n_iter=3):
+    """Iterate: coarse fill, STL, replace the gap by trend + seasonal."""
+    y = x.copy()
+    holes = np.flatnonzero(np.isnan(y))
+    y[holes] = np.interp(holes, _obs_index(x), x[_obs_index(x)])
+    idx = np.flatnonzero(gap)
+    for _ in range(n_iter):
+        res = STL(y, period=period, robust=False).fit()
+        y[idx] = (res.trend + res.seasonal)[idx]
+    return y[idx]
+
+
+METHODS = {
+    "forward_fill": fill_forward,
+    "linear": fill_linear,
+    "seasonal_day": lambda x, g: fill_seasonal(x, g, M_DAY),
+    "seasonal_week": lambda x, g: fill_seasonal(x, g, M_WEEK),
+    "seasonal_avg": fill_seasonal_avg,
+    "stl_day": fill_stl,
+}
+CONTEXT = 3 * M_WEEK  # half-hours of context kept on each side of a gap (three weeks)
+
+
+def repair_window(y, start, length, method):
+    """Repair y[start:start+length] using a window of CONTEXT points each side. y is not modified."""
+    lo, hi = max(0, start - CONTEXT), min(len(y), start + length + CONTEXT)
+    seg = y[lo:hi].copy()
+    gap = np.zeros(len(seg), dtype=bool)
+    gap[start - lo : start - lo + length] = True
+    seg[gap] = np.nan
+    return METHODS[method](seg, gap)
+```
+
+## Where the gaps are
+
+### The default household
+
+```{python}
+#| label: default-gaps
+def gap_runs(df: pl.DataFrame) -> pl.DataFrame:
+    """One row per run of consecutive nulls: household, first missing timestamp, length."""
+    return (
+        df.sort("unique_id", "ds")
+        .with_columns(rid=pl.col("y").is_null().rle_id().over("unique_id"))
+        .filter(pl.col("y").is_null())
+        .group_by("unique_id", "rid")
+        .agg(start=pl.col("ds").min(), length=pl.len())
+        .drop("rid")
+        .sort("unique_id", "start")
+    )
+
+
+raw = load_series(fill=None)
+ffilled = load_series()  # the book default
+default_gaps = gap_runs(raw)
+N["default_rows"] = raw.height
+N["default_nulls"] = int(raw["y"].null_count())
+N["default_gap_runs"] = default_gaps.height
+N["default_longest_gap"] = int(default_gaps["length"].max()) if default_gaps.height else 0
+N["default_zeros"] = int((raw["y"] == 0).sum())
+print(default_gaps.to_pandas().to_markdown(index=False))
+```
+
+- The default household has `{python} N['default_nulls']` missing readings out of `{python} f"{N['default_rows']:,}"` (in `{python} N['default_gap_runs']` run(s), the longest `{python} N['default_longest_gap']` half hour(s)). The forward fill therefore changes almost nothing for it. That is why the earlier chapters could ignore the issue, and why this household is a poor place to study imputation.
+- It does have `{python} N['default_zeros']` **exact zeros**, which is a different problem and is handled in the detection section.
+
+### The block 7 panel
+
+```{python}
+#| label: panel-gaps
+panel_raw = load_panel(fill=None, max_nulls=10**9, common_end=False, columns=[])
+panel_gaps = gap_runs(panel_raw)
+
+per_hh = (
+    panel_raw.group_by("unique_id")
+    .agg(
+        readings=pl.len(),
+        nulls=pl.col("y").is_null().sum(),
+        start=pl.col("ds").min(),
+        end=pl.col("ds").max(),
+        mean_kwh=pl.col("y").mean(),
+    )
+    .join(
+        panel_gaps.group_by("unique_id").agg(gap_runs=pl.len(), longest=pl.col("length").max()),
+        on="unique_id",
+        how="left",
+    )
+    .with_columns(pl.col("gap_runs", "longest").fill_null(0))
+    .sort("unique_id")
+)
+last_day = per_hh["end"].max()
+N["panel_households"] = per_hh.height
+N["panel_with_nulls"] = int((per_hh["nulls"] > 0).sum())
+N["panel_nulls_total"] = int(per_hh["nulls"].sum())
+N["panel_readings_total"] = int(per_hh["readings"].sum())
+N["panel_null_share_pct"] = 100 * N["panel_nulls_total"] / N["panel_readings_total"]
+N["panel_gap_runs"] = panel_gaps.height
+N["panel_longest_gap"] = int(panel_gaps["length"].max())
+N["panel_median_gap"] = float(panel_gaps["length"].median())
+N["panel_share_single_pct"] = 100 * float((panel_gaps["length"] == 1).mean())
+
+start_days = per_hh.select(d=(pl.col("start") - pl.lit(config.START)).dt.total_days())["d"]
+N["late_start_n"] = int((start_days > 0).sum())
+N["late_start_median_days"] = float(start_days.median())
+N["late_start_max_days"] = int(start_days.max())
+N["early_end_n"] = int((per_hh["end"] < last_day).sum())
+
+top_start = panel_gaps.with_columns(day=pl.col("start").dt.date()).group_by("day").agg(
+    households=pl.col("unique_id").n_unique(), runs=pl.len()
+).sort("households", descending=True)
+N["top_gap_day"] = str(top_start["day"][0])
+N["top_gap_day_households"] = int(top_start["households"][0])
+```
+
+- Across the `{python} N['panel_households']` block 7 households, `{python} N['panel_with_nulls']` have at least one missing reading. In total `{python} f"{N['panel_nulls_total']:,}"` of `{python} f"{N['panel_readings_total']:,}"` readings are null (`{python} f"{N['panel_null_share_pct']:.2f}"` percent), in `{python} N['panel_gap_runs']` runs.
+- `{python} f"{N['panel_share_single_pct']:.0f}"` percent of the runs are single points, the median run is `{python} f"{N['panel_median_gap']:.0f}"` half hour(s) and the longest is `{python} N['panel_longest_gap']` half hours.
+- **Leading and trailing gaps:** `{python} N['late_start_n']` households start after `{python} config.START.date()` (median `{python} f"{N['late_start_median_days']:.0f}"` days late, at most `{python} N['late_start_max_days']`), and `{python} N['early_end_n']` stop before `{python} last_day.date()`. These are not nulls in the table, but they matter: a household cannot be repaired before it exists, and one that stops early has no test day in the common window.
+- **Common cause (a hint about MCAR):** the date on which most households have a gap starting is `{python} N['top_gap_day']`, shared by `{python} N['top_gap_day_households']` households. Hypothesis: gaps that begin on the same day on several meters come from a shared cause (a collection or communication fault), not from independent household events. The data cannot confirm it.
+
+```{python}
+#| label: fig-gap-lengths
+#| fig-cap: "Length of every missing run in block 7 (half hours, log x axis; counts on a log y axis). Most runs are a single reading; a minority last a day or more."
+lens = panel_gaps["length"].to_pandas()
+bins = [0, 1, 5, 47, 335, 10**9]
+labels = ["1", "2 to 5", "6 to 47", "48 to 335", "336 or more"]
+cat = pd.cut(lens, bins=bins, labels=labels)
+dist = cat.value_counts().reindex(labels).fillna(0).astype(int).rename("runs").reset_index()
+dist.columns = ["run length (half hours)", "runs"]
+fig = px.histogram(lens, x="length", nbins=60, log_x=True, log_y=True, labels={"length": "run length (half hours, log)"})
+fig.update_layout(yaxis_title="runs (log)", showlegend=False)
+fig.show()
+```
+
+```{python}
+#| label: tbl-gap-types
+#| tbl-cap: "Missing runs in block 7 grouped by the gap taxonomy. 'Long block' starts at one day (48 half hours)."
+dist["share of runs (%)"] = (100 * dist["runs"] / dist["runs"].sum()).round(1)
+N["panel_long_runs"] = int((lens >= 48).sum())
+N["panel_short_runs"] = int(((lens >= 2) & (lens < 48)).sum())
+N["panel_week_runs"] = int((lens >= M_WEEK).sum())
+print(dist.to_markdown(index=False))
+```
+
+- Runs of a day or more number `{python} N['panel_long_runs']`; runs of a week or more number `{python} N['panel_week_runs']`. So the 336 half hour gaps in the benchmark below are **more severe than anything in this panel**. They are included to see how the methods degrade, not because such gaps were observed.
+
+### What the `max_nulls=100` rule keeps and drops
+
+- Elsewhere in the book `load_panel()` keeps households with **fewer than 100 missing readings** and, with `common_end=True`, only those that end on the last day. Together this gives the 34 households used in `block7-h48`.
+- The rule is a convenience, not a statistical result: 100 half hours is about two days in 17 months of data. It keeps a household if repairs are small enough to be harmless and drops it otherwise.
+
+```{python}
+#| label: tbl-panel-rule
+#| tbl-cap: "What the panel rule excludes. 'Too many nulls' is 100 or more missing readings; 'ends early' means the household's last reading is before the common last day."
+many = per_hh["nulls"] >= 100
+early = per_hh["end"] < last_day
+rule = pd.DataFrame(
+    {
+        "households": [per_hh.height, int(many.sum()), int(early.sum()), int((many | early).sum()), int((~(many | early)).sum())],
+    },
+    index=["block 7 total", "too many nulls", "ends early", "excluded (either)", "kept by load_panel()"],
+)
+N["rule_total"] = per_hh.height
+N["rule_many_nulls"] = int(many.sum())
+N["rule_early_end"] = int(early.sum())
+N["rule_excluded"] = int((many | early).sum())
+N["rule_kept"] = int((~(many | early)).sum())
+N["rule_kept_default"] = load_panel(columns=[])["unique_id"].n_unique()
+N["rule_nulls_in_kept"] = int(per_hh.filter(~(many | early))["nulls"].sum())
+N["rule_nulls_in_dropped_many"] = int(per_hh.filter(many)["nulls"].sum())
+print(rule.to_markdown())
+```
+
+- `{python} N['rule_many_nulls']` households are dropped for **too many nulls** (they hold `{python} f"{N['rule_nulls_in_dropped_many']:,}"` of the panel's missing readings) and `{python} N['rule_early_end']` for **ending early**. The kept `{python} N['rule_kept']` households (check: `load_panel()` returns `{python} N['rule_kept_default']`) have `{python} N['rule_nulls_in_kept']` missing readings between them, which the forward fill handles.
+- What the rule does **not** do: it does not look at gap **length** (a household with 99 nulls could have one 99 point gap), at zeros, or at spikes.
+
+## Detecting abnormal values
+
+- Nulls are the easy case. Three other patterns are valid numbers that may not be real. We count them on the whole block 7 panel and **flag, not repair**: whether a flagged value is a fault needs context we do not have.
+
+```{python}
+#| label: detect
+FLAT_MIN = 12  # a run of identical non-zero values lasting 6 hours or more
+ZERO_MIN = M_DAY  # a run of exact zeros lasting a day or more
+SPIKE_Z = 50  # robust z-score threshold (a loose threshold of 10 flags thousands of ordinary evening peaks)
+
+d = (
+    panel_raw.sort("unique_id", "ds")
+    .with_columns(
+        same=(pl.col("y") != pl.col("y").shift(1)).fill_null(True).cum_sum().over("unique_id"),
+        tod=(pl.col("ds").dt.hour() * 2 + pl.col("ds").dt.minute() // 30),
+    )
+    .with_columns(
+        med=pl.col("y").median().over("unique_id", "tod"),
+    )
+    .with_columns(mad=(pl.col("y") - pl.col("med")).abs().median().over("unique_id", "tod"))
+    .with_columns(z=pl.when(pl.col("mad") > 0).then((pl.col("y") - pl.col("med")) / (1.4826 * pl.col("mad"))))
+)
+runs = (
+    d.filter(pl.col("y").is_not_null())
+    .group_by("unique_id", "same")
+    .agg(value=pl.col("y").first(), length=pl.len(), start=pl.col("ds").min())
+)
+zero_runs = runs.filter(pl.col("value") == 0)
+flat_runs = runs.filter((pl.col("value") > 0) & (pl.col("length") >= FLAT_MIN))
+spikes = d.filter(pl.col("z") > SPIKE_Z)
+
+N["zero_points"] = int((panel_raw["y"] == 0).sum())
+N["zero_hh"] = zero_runs["unique_id"].n_unique()
+N["zero_long_runs"] = int((zero_runs["length"] >= ZERO_MIN).sum())
+N["zero_longest"] = int(zero_runs["length"].max()) if zero_runs.height else 0
+N["zero_single_runs"] = int((zero_runs["length"] == 1).sum())
+N["flat_runs"] = flat_runs.height
+N["flat_longest"] = int(flat_runs["length"].max()) if flat_runs.height else 0
+N["spike_points"] = spikes.height
+N["spike_points_z10"] = d.filter(pl.col("z") > 10).height
+N["spike_hh"] = spikes["unique_id"].n_unique()
+N["spike_max_z"] = float(spikes["z"].max())
+N["spike_max_value"] = float(spikes["y"].max())
+N["panel_max_value"] = float(panel_raw["y"].max())
+
+# default household zero runs
+dz = zero_runs.filter(pl.col("unique_id") == config.DEFAULT_ID)
+N["default_zero_runs"] = dz.height
+N["default_zero_longest"] = int(dz["length"].max()) if dz.height else 0
+N["default_zero_run_single"] = int((dz["length"] == 1).sum())
+```
+
+```{python}
+#| label: tbl-detect
+#| tbl-cap: "Anomaly flags on the block 7 panel. Thresholds: flat-line = identical non-zero value for 12 or more consecutive readings; long zero run = 48 or more consecutive exact zeros; spike = robust z-score above 50 against the household's own median and MAD at the same time of day."
+tbl = pd.DataFrame(
+    [
+        ["exact zero readings", N["zero_points"], N["zero_hh"], f"{N['zero_single_runs']} single zeros; longest run {N['zero_longest']}"],
+        ["zero runs of a day or more", N["zero_long_runs"], "", ""],
+        ["flat-line runs (non-zero)", N["flat_runs"], flat_runs["unique_id"].n_unique(), f"longest {N['flat_longest']} readings"],
+        ["spikes (robust z above 50)", N["spike_points"], N["spike_hh"], f"largest value {N['spike_max_value']:.2f} kWh"],
+    ],
+    columns=["check", "count", "households", "note"],
+)
+print(tbl.to_markdown(index=False))
+```
+
+- **Exact zeros:** `{python} N['zero_points']` readings equal zero in the panel, in `{python} N['zero_hh']` household(s). `{python} N['zero_single_runs']` of the runs are a single half hour; the longest run is `{python} N['zero_longest']`. For the default household, `{python} N['default_zero_runs']` zero runs (`{python} N['default_zero_run_single']` of length 1, longest `{python} N['default_zero_longest']`). A single zero between normal values may be genuine low use (hypothesis, not tested here). A run of a day or more is treated as a **sensor or meter fault** and should be set to missing before imputation.
+- **Flat lines:** a meter that repeats the same non-zero value for hours is usually stuck. We found `{python} N['flat_runs']` runs of 12 or more readings (longest `{python} N['flat_longest']`).
+- **Spikes:** `{python} N['spike_points']` readings sit more than 50 robust standard deviations above the household's usual value for that time of day (a threshold of 10 would flag `{python} f"{N['spike_points_z10']:,}"`; largest raw value in the panel: `{python} f"{N['panel_max_value']:.2f}"` kWh). A spike can be a real appliance (an electric shower, an oven) or a fault. Setting these to missing is a modelling decision, not a cleaning rule. Check the surrounding readings first.
+
+## The decision framework
+
+```{python}
+#| label: tbl-decision
+#| tbl-cap: "A rule of thumb for what to do with a gap. The thresholds are judgement calls and not derived from the data."
+decision = pd.DataFrame(
+    [
+        ["Series with many gaps (here: 100 or more nulls)", "Drop the series", "Repairs would dominate the signal; the book's panel rule"],
+        ["Late start or early stop", "Trim: use only the span with data", "There is nothing to repair before the first reading"],
+        ["Single points and short runs", "Impute", "Neighbours carry the information; the error is small"],
+        ["Runs of a day or more", "Impute with a seasonal method, or leave as missing and use a model that accepts gaps", "Neighbours are far away; flat or ramp repairs are wrong in shape"],
+        ["Long zero runs or stuck values", "Set to missing first, then treat as above", "They are faults, not information"],
+        ["Spikes", "Keep unless there is evidence of a fault", "Real appliances produce spikes"],
+    ],
+    columns=["situation", "action", "reason"],
+)
+print(decision.to_markdown(index=False))
+```
+
+- **Leave it to the model** only works if the model accepts missing values (state-space models and some tree models do; most neural networks and the `statsforecast` models used in this book do not). For the models in this book a complete series is required, so the practical choices are drop, trim or impute.
+- The decision should not be made by looking at the test set. Impute and trim using only information available at the forecast origin, or the evaluation leaks the future (a two-sided repair uses data from after the gap).
+
+## Fit on London data: masking experiment
+
+### Design
+
+- **Households.** We start from the `load_panel()` households (fewer than 100 nulls, common end) so that each household has a long clean history, and draw a small random sample of them with a fixed seed (the number is set in the next chunk and quoted below) (`config.SEED`). The same draw is used for all methods.
+- **Gap lengths.** 1, 4, 48 and 336 half hours (a point, two hours, a day, a week).
+- **Positions.** For each household and length, random start positions (seeded), keeping only positions where the hidden values were really observed and where the surrounding window of three weeks on each side has at least 98 percent of its readings.
+- **Scoring.** MAE and RMSE on the hidden values only, scaled by the household mean. All methods see the identical windows.
+- This benchmark is MCAR by construction and it is *not* a forecast test, so **nothing here is logged to MLflow**.
+
+```{python}
+#| label: experiment
+GAP_LENGTHS = [1, 4, 48, 336]
+N_HH, N_REPS = 10, 6  # households drawn, random positions per household and length
+
+rng = np.random.default_rng(config.SEED)
+clean = load_panel(fill=None, columns=[])
+eligible = sorted(clean["unique_id"].unique().to_list())
+chosen = sorted(rng.choice(eligible, size=N_HH, replace=False).tolist())
+N["eval_eligible"] = len(eligible)
+N["eval_households"] = len(chosen)
+N["eval_reps"] = N_REPS
+
+
+def draw_starts(y, length, reps, rng, tries=3000):
+    obs = ~np.isnan(y)
+    csum = np.concatenate([[0], np.cumsum(obs)])
+    found = []
+    for _ in range(tries):
+        if len(found) == reps:
+            break
+        s = int(rng.integers(CONTEXT, len(y) - length - CONTEXT))
+        win = csum[s + length + CONTEXT] - csum[s - CONTEXT]
+        if obs[s : s + length].all() and win >= 0.98 * (length + 2 * CONTEXT):
+            found.append(s)
+    return found
+
+
+t0 = time.perf_counter()
+rows = []
+for hid in chosen:
+    y = clean.filter(pl.col("unique_id") == hid).sort("ds")["y"].to_numpy()
+    scale = float(np.nanmean(y))
+    for length in GAP_LENGTHS:
+        for s in draw_starts(y, length, N_REPS, rng):
+            truth = y[s : s + length]
+            for name in METHODS:
+                est = repair_window(y, s, length, name)
+                err = est - truth
+                rows.append((hid, length, s, name, scale, float(np.abs(err).mean()), float((err**2).mean())))
+res = pd.DataFrame(rows, columns=["unique_id", "gap_length", "start", "method", "scale", "mae", "mse"])
+res["smae"] = res["mae"] / res["scale"]
+res["smse"] = res["mse"] / res["scale"] ** 2
+N["eval_seconds"] = time.perf_counter() - t0
+N["eval_cases"] = int(res.groupby(["unique_id", "gap_length", "start"]).ngroups)
+```
+
+- The experiment drew `{python} N['eval_households']` of the `{python} N['eval_eligible']` eligible households, with up to `{python} N['eval_reps']` positions for each household and gap length, a total of `{python} N['eval_cases']` repaired gaps per method.
+
+### Results by method and gap length
+
+```{python}
+#| label: tbl-smae
+#| tbl-cap: "Scaled MAE (MAE divided by the household mean) by imputation method and gap length. Mean over all repaired gaps; lower is better."
+order = list(METHODS)
+smae = res.pivot_table(index="method", columns="gap_length", values="smae", aggfunc="mean").loc[order]
+srmse = np.sqrt(res.pivot_table(index="method", columns="gap_length", values="smse", aggfunc="mean")).loc[order]
+mae_kwh = res.pivot_table(index="method", columns="gap_length", values="mae", aggfunc="mean").loc[order]
+rmse_kwh = np.sqrt(res.pivot_table(index="method", columns="gap_length", values="mse", aggfunc="mean")).loc[order]
+print(smae.round(3).to_markdown())
+N["best_by_length"] = {int(L): smae[L].idxmin() for L in smae.columns}
+N["best_value_by_length"] = {int(L): float(smae[L].min()) for L in smae.columns}
+N["ffill_vs_best_ratio"] = {int(L): float(smae.loc["forward_fill", L] / smae[L].min()) for L in smae.columns}
+```
+
+```{python}
+#| label: tbl-srmse
+#| tbl-cap: "Scaled RMSE (square root of the mean of MSE divided by squared household mean) by method and gap length. RMSE punishes large misses more than MAE."
+print(srmse.round(3).to_markdown())
+N["best_rmse_by_length"] = {int(L): srmse[L].idxmin() for L in srmse.columns}
+```
+
+```{python}
+#| label: tbl-kwh
+#| tbl-cap: "The same errors in kWh per half hour (pooled over households of different size, so read as an order of magnitude only). MAE first, then RMSE."
+print(pd.concat({"MAE": mae_kwh, "RMSE": rmse_kwh}).round(3).to_markdown())
+```
+
+```{python}
+#| label: fig-smae-by-length
+#| fig-cap: "Scaled MAE by gap length (log x axis, in half hours). Each line is one method; vertical position is the average error as a share of the household mean. Look at where lines cross: the ranking depends on the gap length."
+long = smae.reset_index().melt(id_vars="method", var_name="gap_length", value_name="scaled MAE")
+fig = px.line(long, x="gap_length", y="scaled MAE", color="method", markers=True, log_x=True, category_orders={"method": order})
+fig.update_xaxes(tickvals=GAP_LENGTHS, title="gap length (half hours, log scale)")
+fig.update_layout(yaxis_title="scaled MAE (MAE / household mean)")
+fig.show()
+```
+
+```{python}
+#| label: numbers-eval
+#| echo: false
+se = res.groupby(["method", "gap_length"])["smae"].agg(["mean", "std", "count"])
+se["se"] = se["std"] / np.sqrt(se["count"])
+N["se_max"] = float(se["se"].max())
+for L in GAP_LENGTHS:
+    N[f"ffill_{L}"] = float(smae.loc["forward_fill", L])
+    N[f"linear_{L}"] = float(smae.loc["linear", L])
+    N[f"sday_{L}"] = float(smae.loc["seasonal_day", L])
+    N[f"sweek_{L}"] = float(smae.loc["seasonal_week", L])
+    N[f"savg_{L}"] = float(smae.loc["seasonal_avg", L])
+    N[f"stl_{L}"] = float(smae.loc["stl_day", L])
+# paired comparison: share of gaps where each method beats linear interpolation
+piv = res.pivot_table(index=["unique_id", "gap_length", "start"], columns="method", values="mae")
+win = {int(L): {m: float((piv.xs(L, level="gap_length")[m] < piv.xs(L, level="gap_length")["linear"]).mean()) for m in order if m != "linear"} for L in GAP_LENGTHS}
+N["win_vs_linear"] = win
+```
+
+- Best method by scaled MAE: `{python} ", ".join(f"{L} hh: {m} ({N['best_value_by_length'][L]:.3f})" for L, m in N['best_by_length'].items())`. Best by scaled RMSE: `{python} ", ".join(f"{L} hh: {m}" for L, m in N['best_rmse_by_length'].items())`.
+- Forward fill relative to the best method (ratio of scaled MAE): `{python} ", ".join(f"{L} hh: {r:.2f}x" for L, r in N['ffill_vs_best_ratio'].items())`.
+- The largest standard error of a cell in the scaled MAE table is `{python} f"{N['se_max']:.3f}"` (cases are not independent within a household, so this understates the uncertainty). Differences smaller than that should not be read as a ranking.
+
+### What the methods do on one day-long gap
+
+```{python}
+#| label: fig-one-gap
+#| fig-cap: "A day-long gap (48 half hours) hidden on one household and repaired by each method. Black is the truth; the shaded band is the hidden day. Look at the shape: forward fill is flat, linear is a ramp, the seasonal and STL repairs follow a daily profile."
+hid_demo = chosen[0]
+y_demo = clean.filter(pl.col("unique_id") == hid_demo).sort("ds")
+ds_demo = y_demo["ds"].to_numpy()
+yv = y_demo["y"].to_numpy()
+s_demo = draw_starts(yv, 48, 1, np.random.default_rng(config.SEED))[0]
+show = slice(s_demo - 2 * M_DAY, s_demo + 3 * M_DAY)
+fig = go.Figure()
+fig.add_trace(go.Scatter(x=ds_demo[show], y=yv[show], name="truth", line=dict(color="black")))
+for name in METHODS:
+    est = repair_window(yv, s_demo, 48, name)
+    fig.add_trace(go.Scatter(x=ds_demo[s_demo : s_demo + 48], y=est, name=name, mode="lines"))
+fig.add_vrect(x0=ds_demo[s_demo], x1=ds_demo[s_demo + 47], fillcolor="grey", opacity=0.15, line_width=0)
+fig.update_layout(yaxis_title="energy (kWh per half hour)", xaxis_title="time")
+fig.show()
+```
+
+## Real gaps before and after imputation
+
+- The benchmark hides readings that were real. Real gaps have no truth, so we can only **compare repairs with each other**. We take the longest real gap shorter than a week in the full panel (not only the 34 eligible households) and show the book's forward fill next to the others, in a window of two weeks.
+
+```{python}
+#| label: fig-real-gap
+#| fig-cap: "The longest real gap in block 7 (shaded) with each repair, in a window of two weeks. Grey is the original series. The forward fill draws a flat line, the other methods draw a daily shape."
+cand = panel_gaps.filter(pl.col("length") < M_WEEK).sort("length", descending=True).row(0, named=True)
+hh = panel_raw.filter(pl.col("unique_id") == cand["unique_id"]).sort("ds")
+ds_h, y_h = hh["ds"].to_numpy(), hh["y"].to_numpy()
+s_real = int(np.flatnonzero(ds_h == np.datetime64(cand["start"]))[0])
+L_real = int(cand["length"])
+N["real_gap_household"] = cand["unique_id"]
+N["real_gap_start"] = str(cand["start"])
+N["real_gap_length"] = L_real
+pad = (2 * M_WEEK - L_real) // 2
+show = slice(max(0, s_real - pad), s_real + L_real + pad)
+fig = go.Figure()
+fig.add_trace(go.Scatter(x=ds_h[show], y=y_h[show], name="observed", line=dict(color="grey")))
+real_fits = {}
+for name in METHODS:
+    real_fits[name] = repair_window(y_h, s_real, L_real, name)
+    fig.add_trace(go.Scatter(x=ds_h[s_real : s_real + L_real], y=real_fits[name], name=name))
+fig.add_vrect(x0=ds_h[s_real], x1=ds_h[s_real + L_real - 1], fillcolor="grey", opacity=0.15, line_width=0)
+fig.update_layout(yaxis_title="energy (kWh per half hour)", xaxis_title="time")
+fig.show()
+```
+
+- The gap shown is `{python} N['real_gap_length']` half hours long, in household `{python} N['real_gap_household']`, starting `{python} N['real_gap_start']`.
+
+### How far apart are the repairs on all real gaps?
+
+```{python}
+#| label: tbl-real-diff
+#| tbl-cap: "On every real gap of 6 half hours or more in block 7: mean absolute difference between the book's forward fill and two other repairs, as a share of the household mean. Larger means the forward fill is further from what a seasonal method would put there. This compares methods with each other; there is no truth."
+t0 = time.perf_counter()
+big = panel_gaps.filter(pl.col("length") >= 6)
+arrays = {}
+for u in big["unique_id"].unique().to_list():
+    g = panel_raw.filter(pl.col("unique_id") == u).sort("ds")
+    arrays[u] = (g["ds"].to_numpy(), g["y"].to_numpy())
+recs = []
+for r in big.iter_rows(named=True):
+    u = r["unique_id"]
+    ds_u, y_u = arrays[u]
+    s = int(np.flatnonzero(ds_u == np.datetime64(r["start"]))[0])
+    L = r["length"]
+    scale = float(np.nanmean(y_u))
+    ff = repair_window(y_u, s, L, "forward_fill")
+    for other in ["linear", "seasonal_avg", "stl_day"]:
+        o = repair_window(y_u, s, L, other)
+        recs.append((u, L, other, float(np.abs(ff - o).mean() / scale)))
+rd = pd.DataFrame(recs, columns=["unique_id", "length", "other", "diff"])
+rd["bucket"] = pd.cut(rd["length"], bins=[5, 47, 10**9], labels=["6 to 47", "48 or more"])
+tab = rd.pivot_table(index="bucket", columns="other", values="diff", aggfunc=["mean", "count"], observed=True)
+print(tab["mean"].round(3).assign(gaps=tab["count"]["linear"]).to_markdown())
+N["real_big_gaps"] = int(big.height)
+N["real_diff_seconds"] = time.perf_counter() - t0
+```
+
+- There are `{python} N['real_big_gaps']` real gaps of 6 half hours or more. The table shows how much a seasonal repair would differ from the forward fill the book uses, by gap length.
+
+## Downstream effect on forecasts
+
+- We do not run a forecast comparison with repaired training data. It would need a full cross-validation per method and household, which is outside this chapter's compute budget. In the exercises it is posed as a question: does the choice of repair move the MASE of a weekly seasonal naive?
+
+## Takeaways
+
+- Left to the coordinator after the chapter is rendered (see the review note).
+
+## Exercises
+
+1. Add a model-based repair: fit `statsmodels` `SARIMAX` or `UnobservedComponents` with a daily seasonal on a window with `NaN` in the gap and take the smoothed values. Compare it to STL on gap lengths 4 and 48.
+2. Change the seasonal imputation to use the median of the last $k$ weeks at the same phase. Does it help at 336 half hours?
+3. Hide the gap only on weekends or only during the evening peak (MAR instead of MCAR). Do the rankings change?
+4. Impute the training window with each method and forecast the next day with a weekly `SeasonalNaive`. Does the forecast error depend on the imputation method? Why might it not?
+5. Set `robust=True` in `fill_stl`. Does it change the 48 half hour result?
+6. Add `period=M_WEEK` to STL (or use `MSTL` with both 48 and 336). Does the weekly term help for long gaps?
+
+## Further reading
+
+- Hyndman and Athanasopoulos, [*Forecasting: Principles and Practice*](https://otexts.com/fpp3/missing-outliers.html), section on missing values and outliers.
+- Little and Rubin, *Statistical Analysis with Missing Data*, for MCAR, MAR and MNAR.
+- Cleveland et al. (1990), STL: A Seasonal-Trend Decomposition Procedure Based on Loess.
+- [statsmodels STL](https://www.statsmodels.org/stable/generated/statsmodels.tsa.seasonal.STL.html) and [state-space models with missing data](https://www.statsmodels.org/stable/statespace.html).

@@ -1,0 +1,453 @@
+---
+title: "Target transforms for machine learning models"
+---
+
+## Why this chapter
+
+- Machine learning models see the target only through the numbers we hand them. Changing the **scale or shape** of the target before fitting can change what the model finds easy to learn.
+- Four questions drive the chapter: should we **difference** (remove the previous day's level), **scale** (put the series on a unit scale), **compress** (a log-like transform) or **leave it alone**? And in what **order**?
+- The forecast is produced on the transformed scale and must be **mapped back** to kWh. Nonlinear maps back can add a bias, so we measure it.
+- We use one model (LightGBM with fixed lags and date features) and change only the target transform. Any difference in the leaderboard is then due to the transform.
+
+```{python}
+#| label: setup
+import numpy as np
+import pandas as pd
+import plotly.graph_objects as go
+import polars as pl
+from lightgbm import LGBMRegressor
+from mlforecast import MLForecast
+from mlforecast.target_transforms import (
+    Differences,
+    GlobalSklearnTransformer,
+    LocalMinMaxScaler,
+    LocalStandardScaler,
+)
+from plotly.subplots import make_subplots
+from sklearn.preprocessing import FunctionTransformer, PowerTransformer
+
+from tsf import config, tracking
+from tsf.cvrun import CVVariant, run_variants
+from tsf.data import load_series
+from tsf.plotting import setup_plotly
+
+setup_plotly()
+CHAPTER = "10-target-transforms"
+LOG = True
+N = {}  # numbers quoted in the text
+series = load_series()
+y_all = series["y"].to_numpy()
+N["n_obs"] = f"{series.height:,}"
+N["n_zero"] = int((y_all == 0).sum())
+N["y_min"] = f"{y_all.min():.3f}"
+N["y_median"] = f"{np.median(y_all):.3f}"
+N["y_mean"] = f"{y_all.mean():.3f}"
+N["y_max"] = f"{y_all.max():.2f}"
+N["frac_below_1"] = f"{100 * (y_all < 1).mean():.0f}"
+```
+
+## Intuition
+
+- Think of a model as a student who sees the numbers in a unit it does not know. If every reading is shifted by the previous day's level, or divided by the household's typical use, the **pattern stays the same but the student sees an easier or harder problem**.
+- Differencing asks "how much more than yesterday at this time?" instead of "how much?". Scaling asks "how many standard deviations?". A log asks "by what percentage?".
+- Whatever we do to the target, the forecast comes out in the new unit. A last step converts it back to kWh. That step is where most mistakes hide.
+
+## The model in depth
+
+### Differencing
+
+For a lag $d$ (1 for the previous half hour, 48 for the same time yesterday, 336 for the same time last week):
+
+$$w_t = y_t - y_{t-d}, \qquad \hat y_{T+h} = \hat w_{T+h} + y_{T+h-d}$$
+
+- $y_t$ is the energy use at half hour $t$, $w_t$ the differenced target and $\hat w$ the model's forecast of it.
+- The inverse adds the **known past value** back. For horizons above $d$ the past value is itself a forecast, so mlforecast rebuilds it step by step. With $d = 48$ and $h = 48$ every needed $y_{T+h-48}$ is observed, so the inverse is exact.
+- `Differences([1, 48])` applies lag 1 first, then lag 48 to the result, so the target becomes $(y_t - y_{t-1}) - (y_{t-48} - y_{t-49})$. The first $\sum d$ rows of each series are lost.
+- Differencing removes a slow-moving level and a repeating pattern at lag $d$. It also **adds noise**: if $y_t$ and $y_{t-d}$ carry independent noise of variance $\sigma^2$, the difference has variance $2\sigma^2$.
+
+### Local scaling
+
+$$z_t = \frac{y_t - \mu_i}{\sigma_i}, \qquad \hat y_{t} = \hat z_t\,\sigma_i + \mu_i$$
+
+- $\mu_i$ and $\sigma_i$ are the mean and standard deviation of **series $i$** over the training data. `LocalStandardScaler` computes them per `unique_id`; `LocalMinMaxScaler` uses $(y_t - \min_i)/(\max_i - \min_i)$ instead.
+- This matters when **one model is trained on many series** with different sizes: after scaling, a 0.2 kWh household and a 2 kWh household look alike. In this chapter we have **one series**, so a local scaler is just one global affine map. We include it because it shows the mechanics and tests whether an affine map changes a tree model at all.
+- Trees split on thresholds, so a monotone map of the features does not change which splits are possible. Regularisation settings that depend on the target's size (for example the minimum loss reduction) are the exception.
+
+### Global transforms with scikit-learn
+
+`GlobalSklearnTransformer(transformer)` wraps any scikit-learn transformer that is fitted once on all the target values and has an `inverse_transform`. Three useful ones:
+
+$$\text{log1p: } w = \log(1 + y), \qquad y = e^{w} - 1$$
+
+$$\text{Box-Cox: } w = \begin{cases} (y^{\lambda} - 1)/\lambda & \lambda \ne 0 \\ \log y & \lambda = 0\end{cases} \qquad (y > 0)$$
+
+$$\text{Yeo-Johnson: } w = \begin{cases} ((1+y)^{\lambda} - 1)/\lambda & y \ge 0,\ \lambda \ne 0 \\ \log(1+y) & y \ge 0,\ \lambda = 0 \\ \text{a mirror image for } y < 0 \end{cases}$$
+
+- $\lambda$ is a shape parameter chosen by maximum likelihood to make the transformed values look as Gaussian as possible.
+- **Plain log fails here.** The default series has `{python} N['n_zero']` exact zeros out of `{python} N['n_obs']` readings, and $\log 0 = -\infty$. Box-Cox needs $y > 0$ for the same reason.
+- **log1p** adds one before taking the log, so zeros map to zero. It is a **compromise**: the "1" is in kWh, an arbitrary unit. For readings far below 1 kWh the transform is nearly linear ($\log(1+y) \approx y$), and only for large readings does it behave like a log. Here the median reading is `{python} N['y_median']` kWh and `{python} N['frac_below_1']`% of readings are below 1 kWh, so most of the series sits in the nearly linear part.
+- **Yeo-Johnson** is defined for any real $y$ and also estimates $\lambda$ from the data. It is the data-driven version of the same idea.
+
+### Order of transformations
+
+mlforecast applies `target_transforms` **in the order given** when fitting, then builds lag and date features **from the transformed target**, trains the model, and on prediction applies the **inverses in reverse order**:
+
+$$y \xrightarrow{f_1} f_1(y) \xrightarrow{f_2} f_2(f_1(y)) \rightarrow \text{lags, model} \rightarrow \hat w \xrightarrow{f_2^{-1}} \xrightarrow{f_1^{-1}} \hat y$$
+
+- The order is not cosmetic. `[log1p, Differences([48])]` models the **ratio** of today to yesterday (a difference of logs is the log of a ratio). `[Differences([48]), log1p]` would take the log of a number that can be negative, which is undefined.
+- Scale-then-difference and difference-then-scale give the same standardised result up to a constant, but the mean and standard deviation are estimated on different series, so the results differ slightly.
+- The lag features see the transformed target, so a lag-1 feature in a differenced model is "the last change", not "the last level".
+
+### Bias after a nonlinear inverse
+
+If the model forecasts the **mean** of the transformed target, $\hat w = \mathbb{E}[w]$, then for a convex inverse $g$ such as $e^{w}$, **Jensen's inequality** says
+
+$$g\big(\mathbb{E}[w]\big) \le \mathbb{E}\big[g(w)\big]$$
+
+- The back-transformed forecast $g(\hat w)$ is then **below** the mean of $y$: it estimates something closer to the median. For a log-normal $y$ with parameters $\mu, \sigma$ the mean is $e^{\mu + \sigma^2/2}$ but $e^{\mu}$ is what comes back.
+- Affine maps (differencing, standard and min-max scaling) have $g(\mathbb{E}[w]) = \mathbb{E}[g(w)]$, so they add **no** such bias. Log, Box-Cox and Yeo-Johnson do.
+- We measure it directly: the **mean error** $\frac{1}{n}\sum (y - \hat y)$ in kWh for each variant.
+
+## Assumptions and failure modes
+
+- **Differencing amplifies noise** and needs history: a lag 336 difference drops a week. With a pattern that is not stable from one day to the next, the difference carries the old noise into the new target.
+- **Differencing across a gap or regime change** (holiday, an unoccupied week) carries that anomaly into every later difference at that lag.
+- **Log-like transforms change the loss.** A model trained with squared error on $\log(1+y)$ penalises relative errors, so it can look worse in kWh (MAE) while being better on the log scale. We score in kWh only, so the comparison is fair to the business metric but not to the training objective.
+- **Fitting a transform on the test period leaks information.** All transforms here are fitted on each window's training data only (mlforecast refits per cross-validation window).
+- **Local scalers with a single series are global.** Their benefit appears with many series of different sizes.
+
+## Implementation
+
+- `MLForecast(models=..., freq=..., lags=..., date_features=..., target_transforms=[...])` ([docs](https://nixtlaverse.nixtla.io/mlforecast/target_transforms.html)). Transforms run in list order; predictions are inverse transformed **automatically**, so the forecast frame is already in kWh. Every score below is computed on that frame against the raw series.
+- `Differences`, `LocalStandardScaler`, `LocalMinMaxScaler` and `GlobalSklearnTransformer` are the transforms used here. `GlobalSklearnTransformer` takes any scikit-learn transformer: `FunctionTransformer(np.log1p, np.expm1)` for log1p and `PowerTransformer()` for Yeo-Johnson.
+- **The model is fixed**: `LGBMRegressor(n_estimators=200, learning_rate=0.05, num_leaves=31)` with default regularisation, lags `[1, 2, 48, 336]`, and two date features, half hour of day and day of week. The only thing that changes between variants is `target_transforms`.
+- **Short training window.** Each window trains on the last 10 weeks before its forecast origin, so that seven variants times eleven fits render in about a minute. This is a cost choice made before looking at scores. The amount of history is a tuning choice in its own right (see the exercises).
+
+## What the transforms do to the target
+
+```{python}
+#| label: demo-transforms
+LOG1P = FunctionTransformer(np.log1p, np.expm1)
+WEEKS = 10
+demo = series.tail(WEEKS * 336)
+
+
+def transformed(tt):
+    """Training target after the transforms (rows lost to differencing are dropped)."""
+    f = MLForecast(models=[], freq=config.FREQ, target_transforms=tt)
+    return f.preprocess(demo, static_features=[])["y"].to_numpy()
+
+
+DEMO = {
+    "raw (kWh)": None,
+    "Differences([1])": [Differences([1])],
+    "Differences([48])": [Differences([48])],
+    "Differences([48, 1])": [Differences([48, 1])],
+    "LocalStandardScaler": [LocalStandardScaler()],
+    "LocalMinMaxScaler": [LocalMinMaxScaler()],
+    "log1p": [GlobalSklearnTransformer(LOG1P)],
+    "Yeo-Johnson": [GlobalSklearnTransformer(PowerTransformer())],
+}
+TRANSFORMED = {name: demo["y"].to_numpy() if tt is None else transformed(tt) for name, tt in DEMO.items()}
+rows = [
+    {"transform": name, "rows": len(v), "mean": v.mean(), "std": v.std(), "min": v.min(), "max": v.max(),
+     "skew": float(pd.Series(v).skew())}
+    for name, v in TRANSFORMED.items()
+]
+N["demo_rows"] = len(demo)
+```
+
+```{python}
+#| label: tbl-demo
+#| tbl-cap: "The training target (last 10 weeks) after each transform. Differencing removes rows, scalers change mean and spread, log1p and Yeo-Johnson change the skew."
+print(pd.DataFrame(rows).to_markdown(index=False, floatfmt=".3f"))
+```
+
+```{python}
+#| label: fig-transforms
+#| fig-cap: "One week (336 half hours) of the target under four transforms. Look at the repeating daily shape in the raw series, which the lag 48 difference removes, and at how log1p lifts the low readings relative to the peaks."
+week = demo.tail(336)
+x = week["ds"].to_numpy()
+panels = [
+    ("Raw (kWh)", "raw (kWh)"),
+    ("Differences([48])", "Differences([48])"),
+    ("LocalStandardScaler", "LocalStandardScaler"),
+    ("log1p", "log1p"),
+]
+fig = make_subplots(rows=4, cols=1, shared_xaxes=True, subplot_titles=[p[0] for p in panels], vertical_spacing=0.07)
+for i, (_, key) in enumerate(panels, start=1):
+    values = TRANSFORMED[key][-336:]
+    fig.add_scatter(x=x, y=values, mode="lines", line=dict(width=1), showlegend=False, row=i, col=1)
+fig.update_layout(height=620, margin=dict(l=40, r=10, t=30, b=30))
+fig
+```
+
+```{python}
+#| label: fig-hist
+#| fig-cap: "Distribution of the half-hourly target in kWh (left) and after log1p (right), last 10 weeks. Both histograms are computed in numpy and drawn as bars. Look at whether the long right tail is shortened."
+fig = make_subplots(rows=1, cols=2, subplot_titles=["raw (kWh)", "log1p"])
+for col, key in [(1, "raw (kWh)"), (2, "log1p")]:
+    counts, edges = np.histogram(TRANSFORMED[key], bins=40)
+    fig.add_bar(x=(edges[:-1] + edges[1:]) / 2, y=counts, showlegend=False, row=1, col=col)
+fig.update_yaxes(title_text="Half hours", row=1, col=1)
+fig.update_layout(height=320, margin=dict(l=40, r=10, t=30, b=30))
+fig
+```
+
+## What does the data say about seasonality and trend?
+
+"Remove the seasonality first or let the model learn it?" and "detrend or model the trend?" are questions for data, not for habit. Three cheap measurements on the same 10 weeks:
+
+```{python}
+#| label: seasonality-trend
+yv = demo["y"].to_numpy()
+var = yv.var()
+N["var_ratio_d1"] = np.var(yv[1:] - yv[:-1]) / var
+N["var_ratio_d48"] = np.var(yv[48:] - yv[:-48]) / var
+N["var_ratio_d336"] = np.var(yv[336:] - yv[:-336]) / var
+
+prof = (
+    demo.with_columns(
+        slot=pl.col("ds").dt.hour() * 2 + pl.col("ds").dt.minute() // 30,
+        dow=pl.col("ds").dt.weekday(),
+    )
+    .with_columns(pl.col("y").mean().over("slot", "dow").alias("profile"))
+)
+N["r2_profile"] = 1 - ((prof["y"] - prof["profile"]) ** 2).sum() / ((prof["y"] - prof["y"].mean()) ** 2).sum()
+N["r2_day_only"] = 1 - ((prof["y"] - prof.with_columns(pl.col("y").mean().over("slot").alias("p"))["p"]) ** 2).sum() / (
+    (prof["y"] - prof["y"].mean()) ** 2
+).sum()
+
+daily_mean = demo.group_by_dynamic("ds", every="1d").agg(pl.col("y").mean()).drop_nulls()
+dm = daily_mean["y"].to_numpy()
+slope, intercept = np.polyfit(np.arange(len(dm)), dm, 1)
+N["trend_per_week"] = slope * 7
+N["trend_total_pct"] = 100 * slope * (len(dm) - 1) / dm.mean()
+N["daily_sd_pct"] = 100 * dm.std() / dm.mean()
+N["n_days_demo"] = len(dm)
+
+# Jensen's gap on the target itself: back-transformed mean of the log1p values against the mean of y.
+N["gm"] = float(np.expm1(np.log1p(yv).mean()))
+N["am"] = float(yv.mean())
+N["jensen_pct"] = 100 * (N["gm"] / N["am"] - 1)
+
+# Diff-then-log1p: how many differenced values are outside the domain of log1p (y <= -1) or negative?
+d48 = yv[48:] - yv[:-48]
+N["neg_diff_pct"] = 100 * (d48 < 0).mean()
+N["lt_m1_pct"] = 100 * (d48 <= -1).mean()
+assert N["lt_m1_pct"] > 0  # some differences fall outside the domain of log1p
+assert N["gm"] < N["am"]  # Jensen: the back-transformed log mean is below the arithmetic mean
+```
+
+- **Variance left after differencing** (variance of the differenced series divided by the variance of $y$): lag 1 `{python} f"{N['var_ratio_d1']:.2f}"`, lag 48 `{python} f"{N['var_ratio_d48']:.2f}"`, lag 336 `{python} f"{N['var_ratio_d336']:.2f}"`. A ratio below 1 means differencing at that lag removed variance; above 1 means it **added** noise.
+- **Seasonality:** the average profile by half hour of day alone explains `{python} f"{100 * N['r2_day_only']:.0f}"`% of the variance, and by half hour and weekday `{python} f"{100 * N['r2_profile']:.0f}"`% (in-sample, same 10 weeks).
+- **Trend:** the daily mean use changes by `{python} f"{N['trend_per_week']:+.4f}"` kWh per half hour per week (`{python} f"{N['trend_total_pct']:+.1f}"`% over the `{python} N['n_days_demo']` days), against a day-to-day standard deviation of `{python} f"{N['daily_sd_pct']:.0f}"`% of the mean.
+- **Zero domain issues:** `{python} f"{N['neg_diff_pct']:.0f}"`% of the lag 48 differences are negative and `{python} f"{N['lt_m1_pct']:.1f}"`% are at or below $-1$, outside the domain of log1p. So difference-then-log1p is not a valid order; log1p-then-difference is.
+- **Jensen on the data:** $e^{\text{mean}(\log(1+y))} - 1$ is `{python} f"{N['gm']:.3f}"` kWh, the arithmetic mean is `{python} f"{N['am']:.3f}"` kWh (`{python} f"{N['jensen_pct']:.0f}"`%). A model that learns the centre of the log scale returns something nearer the first number than the second.
+
+## Fit on London data
+
+Seven variants, one model. Each is an iteration logged under `single-h48` and `single-h48-cv10`.
+
+```{python}
+#| label: variants
+H, FEATURES = config.H, "lags [1, 2, 48, 336], half hour of day, day of week"
+LGBM_PARAMS = dict(n_estimators=200, learning_rate=0.05, num_leaves=31, random_state=config.SEED, verbose=-1, n_jobs=4)
+
+
+def half_hour(index):
+    return index.dt.hour() * 2 + index.dt.minute() // 30
+
+
+def weekday(index):
+    return index.dt.weekday()
+
+
+def make_cv(column, transforms):
+    def run(cfg):
+        span = WEEKS * 336 + cfg["h"] + (cfg["n_windows"] - 1) * cfg["step_size"]
+        mf = MLForecast(
+            models={column: LGBMRegressor(**LGBM_PARAMS)},
+            freq=config.FREQ,
+            lags=[1, 2, 48, 336],
+            date_features=[half_hour, weekday],
+            target_transforms=transforms() if transforms else None,
+        )
+        return mf.cross_validation(df=series.tail(span), h=cfg["h"], n_windows=cfg["n_windows"], step_size=cfg["step_size"])
+    return run
+
+
+SPECS = [
+    ("LGBM_none", "v1-none", None, "none"),
+    ("LGBM_diff48", "v2-diff48", lambda: [Differences([48])], "Differences([48])"),
+    ("LGBM_std", "v3-local-standard-scaler", lambda: [LocalStandardScaler()], "LocalStandardScaler"),
+    ("LGBM_log1p", "v4-log1p", lambda: [GlobalSklearnTransformer(FunctionTransformer(np.log1p, np.expm1))], "log1p"),
+    ("LGBM_diff48_std", "v5-diff48-then-scaler", lambda: [Differences([48]), LocalStandardScaler()],
+     "Differences([48]), LocalStandardScaler"),
+    ("LGBM_log1p_diff48", "v6-log1p-then-diff48",
+     lambda: [GlobalSklearnTransformer(FunctionTransformer(np.log1p, np.expm1)), Differences([48])],
+     "log1p, Differences([48])"),
+    ("LGBM_yeojohnson", "v7-yeo-johnson", lambda: [GlobalSklearnTransformer(PowerTransformer())], "Yeo-Johnson"),
+]
+VARIANTS = [
+    CVVariant(
+        col, "LightGBM", it, make_cv(col, tt),
+        {"target_transforms": desc, "features": FEATURES, "train_window_weeks": WEEKS, **LGBM_PARAMS},
+    )
+    for col, it, tt, desc in SPECS
+]
+run_single = run_variants(series, VARIANTS, protocol="single-h48", chapter=CHAPTER, family="ml-boosting", log=LOG)
+run_cv10 = run_variants(series, VARIANTS, protocol="single-h48-cv10", chapter=CHAPTER, family="ml-boosting", log=LOG)
+assert not run_cv10.failures, run_cv10.failures
+N["fit_total"] = f"{sum(run_cv10.seconds.values()):.0f}"
+```
+
+- Every variant trains on the **last `{python} WEEKS` weeks** before its forecast origin (cost choice, made before looking at scores). The ten-window run for all seven variants took about `{python} N['fit_total']` seconds.
+- v1 is the reference: the same model with no transform. v2 to v4 change one thing each. v5 and v6 combine two transforms in the two possible orders of interest. v7 is the data-driven alternative to log1p.
+- mlforecast returns forecasts already inverse transformed, so every score below is in kWh.
+
+## Results
+
+Read back from MLflow, next to the seasonal naive baselines and the best ETS.
+
+```{python}
+#| label: results
+def results(protocol):
+    runs = tracking.latest_runs(protocol)
+    keep = (
+        (pl.col("chapter") == CHAPTER)
+        | ((pl.col("chapter") == "03-baselines") & (pl.col("model") == "SeasonalNaive"))
+        | ((pl.col("chapter") == "04-exponential-smoothing") & (pl.col("iteration") == "v4-ana-s48"))
+    )
+    cols = ["chapter", "model", "iteration", "mae", "rmse", "mase", "fit_seconds"]
+    return runs.filter(keep).select(cols).sort("mae").to_pandas()
+
+
+res_single, res_cv10 = results("single-h48"), results("single-h48-cv10")
+```
+
+```{python}
+#| label: tbl-results-single
+#| tbl-cap: "Target-transform variants of one LightGBM model, the seasonal naive baselines and the best ETS on the single test day (single-h48), sorted by MAE."
+print(res_single.drop(columns=["chapter"]).to_markdown(index=False, floatfmt=".3f"))
+```
+
+```{python}
+#| label: tbl-results-cv10
+#| tbl-cap: "The same runs averaged over 10 daily windows (single-h48-cv10), sorted by MAE. This is the table to trust."
+print(res_cv10.drop(columns=["chapter"]).to_markdown(index=False, floatfmt=".3f"))
+```
+
+### Bias after the inverse transform
+
+```{python}
+#| label: tbl-bias
+#| tbl-cap: "Mean error (actual minus forecast, kWh per half hour), MAE and the mean error as a share of the mean actual value, per variant over the 10 windows. A negative mean error means the forecasts are on average too high."
+cv = run_cv10.cv
+bias_rows = []
+for col, it, _, _ in SPECS:
+    err = cv["y"] - cv[col]
+    bias_rows.append(
+        {"iteration": it, "mean_error": err.mean(), "mae": err.abs().mean(), "bias_pct_of_mean_y": 100 * err.mean() / cv["y"].mean()}
+    )
+bias = pd.DataFrame(bias_rows)
+print(bias.to_markdown(index=False, floatfmt=".4f"))
+```
+
+```{python}
+#| label: numbers
+def get(df, iteration, col, chapter=CHAPTER):
+    return float(df.loc[(df["chapter"] == chapter) & (df["iteration"] == iteration), col].iloc[0])
+
+
+ITS = [it for _, it, _, _ in SPECS]
+for tag, df in [("s", res_single), ("c", res_cv10)]:
+    for i, it in enumerate(ITS, start=1):
+        N[f"{tag}{i}_mae"] = get(df, it, "mae")
+        N[f"{tag}{i}_rmse"] = get(df, it, "rmse")
+    N[f"{tag}_sn"] = get(df, "v2-weekly-s336", "mae", "03-baselines")
+    N[f"{tag}_sn_day"] = get(df, "v1-daily-s48", "mae", "03-baselines")
+    N[f"{tag}_ets"] = get(df, "v4-ana-s48", "mae", "04-exponential-smoothing")
+cmae = {it: N[f"c{i}_mae"] for i, it in enumerate(ITS, start=1)}
+N["c_best_it"] = min(cmae, key=cmae.get)
+N["c_worst_it"] = max(cmae, key=cmae.get)
+N["c_best_mae"] = cmae[N["c_best_it"]]
+N["c_worst_mae"] = cmae[N["c_worst_it"]]
+smae = {it: N[f"s{i}_mae"] for i, it in enumerate(ITS, start=1)}
+N["s_best_it"] = min(smae, key=smae.get)
+N["n_beat_sn_cv"] = sum(v < N["c_sn"] for v in cmae.values())
+pct = lambda a, b: 100 * (a / b - 1)  # a relative to b, positive = a is larger (worse)
+for i, it in enumerate(ITS, start=1):
+    N[f"c{i}_vs_v1"] = pct(N[f"c{i}_mae"], N["c1_mae"])
+bias_by_it = bias.set_index("iteration")
+N["bias_log1p"] = float(bias_by_it.loc["v4-log1p", "mean_error"])
+N["bias_none"] = float(bias_by_it.loc["v1-none", "mean_error"])
+N["bias_yj"] = float(bias_by_it.loc["v7-yeo-johnson", "mean_error"])
+N["bias_diff48"] = float(bias_by_it.loc["v2-diff48", "mean_error"])
+N["bias_std"] = float(bias_by_it.loc["v3-local-standard-scaler", "mean_error"])
+N["bias_max_abs_it"] = str(bias_by_it["mean_error"].abs().idxmax())
+```
+
+- **Best and worst on 10 windows.** `{python} N['c_best_it']` has the lowest MAE (`{python} f"{N['c_best_mae']:.3f}"`) and `{python} N['c_worst_it']` the highest (`{python} f"{N['c_worst_mae']:.3f}"`). The untransformed v1 scores `{python} f"{N['c1_mae']:.3f}"`. `{python} N['n_beat_sn_cv']` of the 7 variants beat the weekly seasonal naive (`{python} f"{N['c_sn']:.3f}"`) on 10 windows.
+- **Change in 10-window MAE against v1:** v2 `{python} f"{N['c2_vs_v1']:+.1f}"`%, v3 `{python} f"{N['c3_vs_v1']:+.1f}"`%, v4 `{python} f"{N['c4_vs_v1']:+.1f}"`%, v5 `{python} f"{N['c5_vs_v1']:+.1f}"`%, v6 `{python} f"{N['c6_vs_v1']:+.1f}"`%, v7 `{python} f"{N['c7_vs_v1']:+.1f}"`%.
+- **Single day versus ten windows.** The best variant on the single test day is `{python} N['s_best_it']`; on ten windows it is `{python} N['c_best_it']`. Use the ten-window numbers.
+- **Mean error** (actual minus forecast, kWh per half hour): v1 `{python} f"{N['bias_none']:+.4f}"`, v2 `{python} f"{N['bias_diff48']:+.4f}"`, v3 `{python} f"{N['bias_std']:+.4f}"`, v4 (log1p) `{python} f"{N['bias_log1p']:+.4f}"`, v7 (Yeo-Johnson) `{python} f"{N['bias_yj']:+.4f}"`. The largest absolute mean error is `{python} N['bias_max_abs_it']`.
+
+```{python}
+#| label: fig-iterations
+#| fig-cap: "MAE over 10 daily windows for each target transform, with the weekly seasonal naive as a dashed line. Lower is better. The model and features are identical in every bar."
+fig = go.Figure(go.Bar(x=ITS, y=[cmae[i] for i in ITS]))
+fig.add_hline(y=N["c_sn"], line_dash="dash", annotation_text="weekly seasonal naive")
+fig.update_layout(height=380, yaxis_title="MAE (kWh per half hour)", xaxis_title="Iteration", margin=dict(l=40, r=10, t=10, b=40))
+fig
+```
+
+```{python}
+#| label: fig-forecasts
+#| fig-cap: "Actual use and the forecasts of four variants for the single test day (2014-02-27), with the three days before it. Compare the evening peak and the overnight level."
+last_day = run_single.cv
+history = series.filter(pl.col("ds") >= series["ds"].max() - pl.duration(days=3))
+fig = go.Figure()
+fig.add_scatter(x=history["ds"], y=history["y"], name="Actual", line=dict(color="black", width=1.5))
+for column in ["LGBM_none", "LGBM_diff48", "LGBM_log1p", "LGBM_diff48_std"]:
+    fig.add_scatter(x=last_day["ds"], y=last_day[column], name=column, line=dict(width=1.5))
+fig.update_layout(height=420, xaxis_title="Time", yaxis_title="Energy (kWh per half hour)", margin=dict(l=40, r=10, t=10, b=40))
+fig
+```
+
+```{python}
+#| label: fig-error-by-level
+#| fig-cap: "Mean error by size of the actual reading (quintiles of the actual value, 10 windows) for v1 (no transform) and v4 (log1p). Look at whether the log transform shifts errors at the high end."
+q = cv.with_columns(
+    bucket=pl.col("y").qcut(5, labels=["Q1 low", "Q2", "Q3", "Q4", "Q5 high"], allow_duplicates=True)
+).group_by("bucket").agg(
+    (pl.col("y") - pl.col("LGBM_none")).mean().alias("v1-none"),
+    (pl.col("y") - pl.col("LGBM_log1p")).mean().alias("v4-log1p"),
+    pl.col("y").mean().alias("mean_y"),
+).sort("mean_y")
+fig = go.Figure()
+for name in ["v1-none", "v4-log1p"]:
+    fig.add_bar(x=q["bucket"].cast(str), y=q[name], name=name)
+fig.update_layout(barmode="group", height=340, xaxis_title="Quintile of actual value", yaxis_title="Mean error (kWh)", margin=dict(l=40, r=10, t=10, b=40))
+fig
+```
+
+## Diagnostics
+
+- The diagnostic that matters for a transform is the **mean error and its pattern across levels**: the table and the quintile figure above.
+- Residual autocorrelation is not repeated here: all variants share one model and one set of lags, so the interesting differences are in level and bias, not in the correlation structure.
+
+## Exercises
+
+1. Add `Differences([1])` and `Differences([336])` as variants. Which lag leaves the least variance, as in the variance ratio list, and does that predict the forecast ranking?
+2. Replace log1p by `log(y + c)` with $c = 0.01$ and $c = 1$ kWh. How sensitive is MAE to the constant?
+3. Add the smearing correction: multiply the back-transformed log1p forecast by the mean ratio of actual to forecast on the training window. Does the mean error move toward zero, and does MAE improve?
+4. Re-run v1 and v2 with 4 and 26 weeks of training. Does the answer to "difference or not" depend on how much history the model has?
+5. Train one model on the 34 block 7 households with `LocalStandardScaler` and without. This is where local scaling is meant to help.
+
+## Further reading
+
+- Hyndman & Athanasopoulos, [*Forecasting: Principles and Practice* (3rd ed.), Transformations and adjustments](https://otexts.com/fpp3/transformations.html) and [Bias adjustments](https://otexts.com/fpp3/transformations.html#bias-adjustments)
+- [mlforecast target transforms guide](https://nixtlaverse.nixtla.io/mlforecast/docs/how-to-guides/target_transforms_guide.html)
+- Box & Cox (1964), *An analysis of transformations*; Yeo & Johnson (2000), *A new family of power transformations to improve normality or symmetry*.
+- [scikit-learn `PowerTransformer`](https://scikit-learn.org/stable/modules/generated/sklearn.preprocessing.PowerTransformer.html)

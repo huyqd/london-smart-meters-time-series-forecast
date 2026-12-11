@@ -1,0 +1,569 @@
+---
+title: "Machine learning on lag features"
+---
+
+## Why this chapter
+
+- The earlier models are built around a specific structure: trend and seasonal states (ETS), autoregressive and moving average terms (ARIMA), smooth seasonal curves (regression).
+- A machine learning regressor makes no such assumption. We turn forecasting into an ordinary **tabular supervised problem**: each half hour becomes a row, the columns are features known at forecast time (recent values, calendar, temperature) and the target is the energy use.
+- This chapter asks two questions on the same series, split and metrics as before: **which learner** is best (linear, tree, forest, boosting), and **which features** help (lags, rolling means, calendar, temperature).
+- Feature design is covered in depth in the feature engineering chapter (chapter 09). Here we use four small, named feature sets and focus on the learners.
+
+```{python}
+#| label: setup
+import numpy as np
+import pandas as pd
+import plotly.express as px
+import plotly.graph_objects as go
+import polars as pl
+import shap
+from lightgbm import LGBMRegressor
+from mlforecast import MLForecast
+from mlforecast.lag_transforms import RollingMean
+from sklearn.ensemble import RandomForestRegressor
+from sklearn.linear_model import LinearRegression
+from sklearn.tree import DecisionTreeRegressor
+from statsmodels.stats.diagnostic import acorr_ljungbox
+from statsmodels.tsa.stattools import acf
+from xgboost import XGBRegressor
+
+from tsf import config, tracking
+from tsf.cvrun import CVVariant, run_variants
+from tsf.data import load_series
+from tsf.plotting import plot_residuals_diagnostic, setup_plotly
+
+setup_plotly()
+CHAPTER = "11-machine-learning"
+N = {}  # numbers quoted in the text
+raw = load_series(with_exog=["temperature"])
+N["temp_nulls"] = int(raw["temperature"].null_count())
+series = raw.with_columns(pl.col("temperature").forward_fill().backward_fill())
+```
+
+## Intuition
+
+- **From a series to a table.** Take one half hour $t$. Write down the energy use one half hour ago, one day ago and one week ago, plus the hour of the day and the temperature. That is one row. Slide $t$ along the series and you have a table a standard regressor can learn from.
+- **The learner decides the shape of the relation.** A linear model adds up the features with fixed weights. A tree asks a sequence of yes/no questions ("is the use one day ago above 0.4 kWh?") and answers with an average. Forests and boosting combine many trees.
+- **Recursive forecasting.** The features for step $t+2$ need the value at $t+1$, which we do not know yet. The model therefore predicts one step, feeds that prediction back in as a lag, and repeats until the end of the 48-step horizon. Errors can compound along the way. The longer lags (48, 336) refer to observed values for the whole day, so they do not suffer from this.
+- **Trees cannot extrapolate.** A tree predicts an average of training targets, so it can never predict outside the range it saw. A linear model continues a line forever. This matters when the level of the series shifts (a household that suddenly uses more).
+
+## The model in depth
+
+### Setup shared by all learners
+
+For a horizon of one step the model learns
+
+$$\hat y_t = f\big(y_{t-1},\, y_{t-2},\, y_{t-48},\, y_{t-336},\, c_t,\, x_t\big)$$
+
+- $\hat y_t$ is the forecast for half hour $t$, $y_{t-k}$ is the value $k$ half hours earlier (lag $k$), $c_t$ are calendar features and $x_t$ is the temperature.
+- $f$ is the learner. All five models below differ only in how they build $f$.
+- Lags 1 and 2 carry short-term momentum, lag 48 is "the same time yesterday", lag 336 is "the same time last week".
+
+### Linear regression
+
+$$f(\mathbf z_t) = \beta_0 + \sum_{j=1}^{p}\beta_j z_{j,t}$$
+
+- $\mathbf z_t$ is the feature vector of row $t$ and $\beta_j$ are weights chosen to minimise squared error.
+- **Learns:** one global slope per feature. Low variance, high bias: it cannot represent an interaction such as "the weekly lag matters on Saturdays only" unless we build that feature by hand.
+- **Hyperparameters:** none (add regularisation, Ridge or Lasso, if features are many and correlated).
+- **Extrapolation:** continues the fitted plane outside the training range.
+- Calendar numbers need care: "hour 23 and hour 0 are neighbours" is not something a linear weight on the number 0 to 47 can express. This is a reason the linear model benefits less from calendar features than trees do.
+
+### Decision tree
+
+- A tree splits the rows into regions by repeated questions $z_j \le s$. For each region $R$ the prediction is the mean target $\bar y_R$.
+- A split is chosen to minimise the squared error left in the two children:
+
+$$\min_{j,s}\left[\sum_{t\in R_L}(y_t-\bar y_{R_L})^2+\sum_{t\in R_R}(y_t-\bar y_{R_R})^2\right]$$
+
+- $R_L$ and $R_R$ are the rows that go left and right of the split, and $\bar y_{R_L},\bar y_{R_R}$ their means.
+- **Bias/variance:** a deep tree has low bias and very high variance (it memorises the training rows). A shallow tree is stable but coarse.
+- **Key hyperparameters:** `max_depth`, `min_samples_leaf`. We use `max_depth=8` and `min_samples_leaf=10`.
+- **Extrapolation:** none. Outside the training range the prediction is the value of the nearest leaf, a constant.
+
+### Random forest
+
+- Train $B$ trees, each on a **bootstrap sample** of the rows and with a random subset of features at each split, and average their predictions: $\hat y=\frac1B\sum_{b=1}^{B}T_b(\mathbf z)$.
+- Averaging many different, individually noisy trees **reduces variance** while keeping the low bias of deep trees. This is the main reason a forest is rarely worse than a single tree.
+- **Key hyperparameters:** `n_estimators` (more is safer, slower), `max_depth`, `min_samples_leaf`, `max_features`. We use 100 trees, `max_depth=10`, `min_samples_leaf=5`, `max_features=0.5`.
+- **Extrapolation:** none, for the same reason as a single tree (an average of constants).
+
+### Gradient boosting (XGBoost and LightGBM)
+
+- Train trees **one after another**. Each new tree $h_m$ is fitted to the current errors (the negative gradient of the loss) and added with a small step $\eta$:
+
+$$F_m(\mathbf z)=F_{m-1}(\mathbf z)+\eta\,h_m(\mathbf z)$$
+
+- $F_m$ is the ensemble after $m$ trees, $\eta$ is the learning rate and $h_m$ a shallow tree.
+- **Bias/variance:** boosting mainly **reduces bias** (each tree fixes what is left), so too many trees or too deep trees overfit. The learning rate and the number of trees trade off against each other.
+- **Key hyperparameters:** `n_estimators`, `learning_rate`, `max_depth` (or `num_leaves`), `subsample`. We use 200 trees, learning rate 0.05 and depth 6.
+- XGBoost grows trees level by level, LightGBM grows the leaf with the largest gain first (leaf-wise) and bins feature values into histograms, which makes it fast.
+- **Extrapolation:** none in the sense that matters: the sum of many step functions is a step function, so it does not continue a trend.
+
+### Why trees cannot extrapolate, and why it matters here
+
+- A tree prediction is a mean of training targets, so $\min_t y_t \le \hat y \le \max_t y_t$ for every tree, forest or boosted ensemble fitted on a window (boosted sums can step slightly outside, but they do not continue a trend).
+- Households change: a new appliance, someone working from home, a holiday. If the level of use **shifts above the training range**, a tree-based model keeps predicting values from the old range, while a linear model on lag features follows the new level.
+- The figure below shows the mechanism on a toy ramp, not on our data.
+
+```{python}
+#| label: fig-extrapolation
+#| fig-cap: "Toy example, not London data. All three models are trained on x from 0 to 10 (y = 2x) and asked to predict x from 10 to 15. The linear model continues the line, the tree and the forest stay flat at the largest value they saw."
+rng = np.random.default_rng(config.SEED)
+x_train = np.linspace(0, 10, 200)
+y_train = 2 * x_train + rng.normal(0, 0.5, x_train.size)
+x_test = np.linspace(0, 15, 300)
+toy = {
+    "Linear": LinearRegression(),
+    "Decision tree": DecisionTreeRegressor(max_depth=6, random_state=config.SEED),
+    "Random forest": RandomForestRegressor(n_estimators=50, max_depth=6, random_state=config.SEED),
+}
+fig = go.Figure()
+fig.add_scatter(x=x_train, y=y_train, mode="markers", name="Training data", marker=dict(color="gray", size=4))
+for name, m in toy.items():
+    m.fit(x_train.reshape(-1, 1), y_train)
+    fig.add_scatter(x=x_test, y=m.predict(x_test.reshape(-1, 1)), name=name, mode="lines")
+fig.add_vline(x=10, line_dash="dot", annotation_text="end of training range")
+fig.update_layout(height=380, xaxis_title="x", yaxis_title="y", margin=dict(l=40, r=10, t=10, b=40))
+fig
+```
+
+## Assumptions and failure modes
+
+- **Rows are treated as exchangeable.** The learner does not know time order, only the features we give it. If a pattern is not in the features, it cannot be learned. All temporal structure comes from the lags, rolling means and calendar columns.
+- **Recursive error compounding.** Predictions are fed back as lags, so an error early in the day affects later steps through lag 1, lag 2 and the rolling means.
+- **Level shifts and trends** are handled poorly by trees (above) and by any model trained on a window that does not contain the new level.
+- **Training window.** Chapter 06 found that how much history to train on changed the result more than any other choice. Here we train on a short recent window (see below) and treat that as part of the setup, not as a tuned result.
+- **Future temperature.** Temperature is only usable if its value is known over the forecast horizon. We assume a **weather forecast is available and perfect**: we feed the observed temperature of the forecast window. The temperature results are therefore a best case, as in chapter 06.
+- **Leakage through rolling means.** A rolling mean must be computed on lagged values only. `mlforecast` does this by construction (the transform is applied to a lag).
+
+## Implementation
+
+- [`mlforecast.MLForecast`](https://nixtlaverse.nixtla.io/mlforecast/) wraps any scikit-learn style regressor. Given `lags`, `lag_transforms` and `date_features` it builds the table, trains the models, and **forecasts recursively**.
+- What it does automatically in `cross_validation`: for every window it cuts the data at the cutoff, **refits** each model on the data before the cutoff, forecasts 48 steps recursively and returns the predictions next to the actuals.
+- **Dynamic exogenous columns** (temperature): every column of the input frame that is not `unique_id`, `ds` or `y` becomes a feature, as long as we pass `static_features=[]` (otherwise it is treated as constant per series). Inside `cross_validation` the future values are read from the same frame, which is the "weather forecast is available" assumption.
+- Outside cross-validation, `MLForecast.predict(h, X_df=...)` needs a frame `X_df` with `unique_id`, `ds` and the exogenous columns for the $h$ future timestamps. We show it once below.
+- Date features: `weekday` and `month` are built-in names; the half hour of the day (0 to 47) is a small function, because the built-in `hour` would merge the two half hours of an hour.
+- Library docs: [scikit-learn trees](https://scikit-learn.org/stable/modules/tree.html), [XGBoost](https://xgboost.readthedocs.io/), [LightGBM](https://lightgbm.readthedocs.io/).
+
+## Feature sets
+
+Four cumulative sets. Chapter 09 explains how to design and select features in more depth.
+
+| Iteration | Added | Columns |
+|---|---|---|
+| `v1-lags` | lags 1, 2, 48, 336 | `lag1`, `lag2`, `lag48`, `lag336` |
+| `v2-lags-rolling` | rolling means (on lagged values) | means of lag 1 over windows of 6 and 48, mean of lag 48 over a window of 336 |
+| `v3-lags-rolling-calendar` | calendar | half hour of day (0 to 47), weekday, month |
+| `v4-lags-rolling-calendar-temp` | temperature at $t$ | `temperature` (dynamic, known at forecast time by assumption) |
+
+```{python}
+#| label: features
+WEEKS = 10  # training window, in weeks of half-hourly data
+
+
+def half_hour(dates):
+    """Half hour of the day, 0 to 47 (polars expression, as mlforecast expects)."""
+    return dates.dt.hour() * 2 + dates.dt.minute() // 30
+
+
+LAGS = [1, 2, 48, 336]
+ROLLING = {1: [RollingMean(window_size=6), RollingMean(window_size=48)], 48: [RollingMean(window_size=336)]}
+FEATURE_SETS = {
+    "v1-lags": dict(rolling=False, calendar=False, temperature=False),
+    "v2-lags-rolling": dict(rolling=True, calendar=False, temperature=False),
+    "v3-lags-rolling-calendar": dict(rolling=True, calendar=True, temperature=False),
+    "v4-lags-rolling-calendar-temp": dict(rolling=True, calendar=True, temperature=True),
+}
+BEST_SET = "v4-lags-rolling-calendar-temp"
+
+
+def training_window(df, cfg):
+    """Last WEEKS of data before the first cutoff, plus the test span (the CV frame stops at the end)."""
+    span = WEEKS * config.WEEK_LENGTH + cfg["h"] + (cfg["n_windows"] - 1) * cfg["step_size"]
+    return df.tail(span)
+
+
+def make_mlf(models, feature_set):
+    f = FEATURE_SETS[feature_set]
+    return MLForecast(
+        models=models,
+        freq=config.FREQ,
+        lags=LAGS,
+        lag_transforms=ROLLING if f["rolling"] else {},
+        date_features=[half_hour, "weekday", "month"] if f["calendar"] else [],
+    )
+
+
+def frame_for(feature_set):
+    base = series.select("unique_id", "ds", "y", "temperature")
+    return base if FEATURE_SETS[feature_set]["temperature"] else base.drop("temperature")
+
+
+probe = make_mlf({}, BEST_SET).preprocess(frame_for(BEST_SET).tail(1000), static_features=[])
+N["feature_cols"] = [c for c in probe.columns if c not in ("unique_id", "ds", "y")]
+N["n_features"] = len(N["feature_cols"])
+```
+
+- The richest set has `{python} N['n_features']` columns: `{python} ", ".join(N['feature_cols'])`.
+- `{python} N['temp_nulls']` missing temperature values are filled from neighbouring hours.
+- Every model is trained on the **last `{python} WEEKS` weeks** before each forecast origin (plus the 48-step test span). A short window keeps the chapter cheap, and chapter 06 showed that recent history can beat the full history. The window length was chosen for cost, not tuned on test scores.
+
+### Temperature at forecast time, explicitly
+
+```{python}
+#| label: xdf-demo
+#| echo: true
+# Fit on everything before the last day, then forecast that day with a future temperature table X_df.
+train = training_window(frame_for(BEST_SET), config.PROTOCOLS["single-h48"]).head(-config.H)
+future = series.select("unique_id", "ds", "temperature").tail(config.H)  # the forecast-window weather
+mf = make_mlf({"LR": LinearRegression()}, BEST_SET)
+mf.fit(train, static_features=[])
+manual = mf.predict(h=config.H, X_df=future)
+cv_check = make_mlf({"LR": LinearRegression()}, BEST_SET).cross_validation(
+    training_window(frame_for(BEST_SET), config.PROTOCOLS["single-h48"]),
+    h=config.H, n_windows=1, step_size=config.STEP_SIZE, static_features=[],
+)
+N["xdf_diff"] = float(np.abs(manual["LR"].to_numpy() - cv_check["LR"].to_numpy()).max())
+```
+
+- `X_df` holds the temperature for the 48 timestamps being forecast. In production this would be a weather forecast; here it is the observed value.
+- The manual `fit` and `predict(X_df=...)` route and `cross_validation` give the same forecast (largest absolute difference `{python} f"{N['xdf_diff']:.1e}"` kWh).
+
+## Fit on London data
+
+Eleven variants. Each runs under both protocols (`single-h48` and `single-h48-cv10`), so 22 logged runs.
+
+- **Feature-set progression** for the two models that show it best: `LinearRegression` and `LightGBM`, each on all four sets (`v1` to `v4`).
+- **Other learners** (decision tree, random forest, XGBoost) only on the richest set (`v4`). This is a cost decision made before seeing results: it means the learner comparison at `v4` is fair, but we cannot say whether `v4` is the best set for the decision tree, the forest or XGBoost.
+- Fixed seeds (`config.SEED`) everywhere.
+
+```{python}
+#| label: variants
+MODELS = {  # short column prefix -> (MLflow model name, family, factory, hyperparameters)
+    "LR": ("LinearRegression", "ml-linear", lambda: LinearRegression(), {}),
+    "DT": ("DecisionTree", "ml-tree",
+           lambda: DecisionTreeRegressor(max_depth=8, min_samples_leaf=10, random_state=config.SEED),
+           dict(max_depth=8, min_samples_leaf=10)),
+    "RF": ("RandomForest", "ml-tree",
+           lambda: RandomForestRegressor(n_estimators=100, max_depth=10, min_samples_leaf=5, max_features=0.5,
+                                         n_jobs=-1, random_state=config.SEED),
+           dict(n_estimators=100, max_depth=10, min_samples_leaf=5, max_features=0.5)),
+    "XGB": ("XGBoost", "ml-boosting",
+            lambda: XGBRegressor(n_estimators=200, learning_rate=0.05, max_depth=6, subsample=0.8, tree_method="hist",
+                                 n_jobs=-1, random_state=config.SEED),
+            dict(n_estimators=200, learning_rate=0.05, max_depth=6, subsample=0.8)),
+    "LGBM": ("LightGBM", "ml-boosting",
+             lambda: LGBMRegressor(n_estimators=200, learning_rate=0.05, num_leaves=31, max_depth=6, subsample=0.8,
+                                   subsample_freq=1, n_jobs=-1, random_state=config.SEED, verbose=-1),
+             dict(n_estimators=200, learning_rate=0.05, num_leaves=31, max_depth=6, subsample=0.8)),
+}
+PLAN = (
+    [("LR", s) for s in FEATURE_SETS]
+    + [("DT", BEST_SET), ("RF", BEST_SET)]
+    + [("LGBM", s) for s in FEATURE_SETS]
+    + [("XGB", BEST_SET)]
+)
+
+
+def column(prefix, feature_set):
+    return f"{prefix}_{feature_set.split('-')[0]}"  # for example LGBM_v3
+
+
+def ml_cv(prefix, feature_set):
+    def run(cfg):
+        df = training_window(frame_for(feature_set), cfg)
+        mf = make_mlf({column(prefix, feature_set): MODELS[prefix][2]()}, feature_set)
+        return mf.cross_validation(
+            df, h=cfg["h"], n_windows=cfg["n_windows"], step_size=cfg["step_size"], static_features=[]
+        )
+    return run
+
+
+def variant(prefix, feature_set):
+    name, _, _, hyper = MODELS[prefix]
+    f = FEATURE_SETS[feature_set]
+    params = dict(
+        lags=LAGS, rolling_means=("lag1: 6, 48; lag48: 336" if f["rolling"] else "none"),
+        date_features=("half_hour, weekday, month" if f["calendar"] else "none"),
+        exogenous=("temperature (known at forecast time)" if f["temperature"] else "none"),
+        train_window_weeks=WEEKS, recursive=True, **hyper,
+    )
+    return CVVariant(column(prefix, feature_set), name, feature_set, ml_cv(prefix, feature_set), params)
+
+
+def run_all(protocol, log=True):
+    """One run_variants call per family; returns the joined forecasts, scores and fit seconds."""
+    cv, scores, seconds = None, [], {}
+    for fam in ("ml-linear", "ml-tree", "ml-boosting"):
+        vs = [variant(p, s) for p, s in PLAN if MODELS[p][1] == fam]
+        res = run_variants(series, vs, protocol=protocol, chapter=CHAPTER, family=fam, log=log)
+        cv = res.cv if cv is None else cv.join(res.cv.drop("y"), on=["unique_id", "ds", "cutoff"])
+        scores.append(res.scores)
+        seconds |= res.seconds
+        assert not res.failures, res.failures
+    return cv, pl.concat(scores), seconds
+
+
+cv_single, scores_single, secs_single = run_all("single-h48")
+cv_cv10, scores_cv10, secs_cv10 = run_all("single-h48-cv10")
+N["total_seconds"] = sum(secs_cv10.values())
+N["slowest"] = max(secs_cv10, key=secs_cv10.get)
+N["slowest_seconds"] = secs_cv10[N["slowest"]]
+```
+
+- Each fit is `n_windows` refits plus recursive forecasts. All 11 variants took `{python} f"{N['total_seconds']:.0f}"` seconds over 10 windows; the slowest was `{python} N['slowest']` (`{python} f"{N['slowest_seconds']:.0f}"` s).
+
+## Results
+
+Read back from MLflow, next to the reference rows from earlier chapters: weekly and daily seasonal naive, the best ETS from chapter 04, and the best run of chapters 05 (ARIMA) and 06 (regression) on each protocol.
+
+```{python}
+#| label: results
+def best_of(runs, chapter):
+    """Row with the lowest MAE of one chapter (empty frame if the chapter has no runs)."""
+    sub = runs.filter(pl.col("chapter") == chapter)
+    return sub.sort("mae").head(1) if sub.height else sub
+
+
+def results(protocol):
+    runs = tracking.latest_runs(protocol)
+    keep = (
+        (pl.col("chapter") == CHAPTER)
+        | ((pl.col("chapter") == "03-baselines") & pl.col("iteration").is_in(["v1-daily-s48", "v2-weekly-s336"]))
+        | ((pl.col("chapter") == "04-exponential-smoothing") & (pl.col("iteration") == "v4-ana-s48"))
+    )
+    parts = [runs.filter(keep)] + [best_of(runs, c) for c in ("05-arima", "06-regression")]
+    cols = ["chapter", "model", "iteration", "mae", "rmse", "mase", "fit_seconds"]
+    return pl.concat([p.select(cols) for p in parts if p.height]).sort("mae").to_pandas()
+
+
+res_single, res_cv10 = results("single-h48"), results("single-h48-cv10")
+```
+
+```{python}
+#| label: tbl-results-single
+#| tbl-cap: "Machine learning variants and reference models on the single test day (single-h48), sorted by MAE. Noisy: one day only."
+print(res_single.to_markdown(index=False, floatfmt=".3f", missingval="-"))
+```
+
+```{python}
+#| label: tbl-results-cv10
+#| tbl-cap: "The same models averaged over 10 daily windows (single-h48-cv10), sorted by MAE. Trust this table over the single-day one."
+print(res_cv10.to_markdown(index=False, floatfmt=".3f", missingval="-"))
+```
+
+```{python}
+#| label: numbers
+def get(df, chapter, iteration, model=None, col="mae"):
+    m = (df["chapter"] == chapter) & (df["iteration"] == iteration)
+    if model is not None:
+        m &= df["model"] == model
+    return float(df.loc[m, col].iloc[0])
+
+
+pct = lambda a, b: 100 * (a / b - 1)  # a relative to b; positive = a is larger = worse
+ml_cv10 = res_cv10[res_cv10["chapter"] == CHAPTER].copy()
+ml_single = res_single[res_single["chapter"] == CHAPTER].copy()
+for tag, df in [("s", res_single), ("c", res_cv10)]:
+    N[f"{tag}_sn"] = get(df, "03-baselines", "v2-weekly-s336")
+    N[f"{tag}_daily"] = get(df, "03-baselines", "v1-daily-s48")
+    N[f"{tag}_ets"] = get(df, "04-exponential-smoothing", "v4-ana-s48")
+    for prefix in MODELS:
+        for fs in FEATURE_SETS:
+            if (prefix, fs) in PLAN:
+                N[f"{tag}_{column(prefix, fs)}"] = get(df, CHAPTER, fs, MODELS[prefix][0])
+
+best_row = ml_cv10.sort_values("mae").iloc[0]
+N["best_model"], N["best_iter"], N["best_mae"] = best_row["model"], best_row["iteration"], float(best_row["mae"])
+best_prefix = next(p for p, v in MODELS.items() if v[0] == N["best_model"])
+BEST_COL = column(best_prefix, N["best_iter"])
+N["best_vs_sn"] = pct(N["best_mae"], N["c_sn"])
+N["n_beat_sn"] = int((ml_cv10["mae"] < N["c_sn"]).sum())
+N["n_runs"] = len(ml_cv10)
+N["best_single_mae"] = float(ml_single["mae"].min())
+N["best_single_model"] = ml_single.sort_values("mae").iloc[0]["model"]
+N["best_single_iter"] = ml_single.sort_values("mae").iloc[0]["iteration"]
+
+# feature-set progression (cv10) for the two models that ran every set
+for prefix in ("LR", "LGBM"):
+    maes = [N[f"c_{column(prefix, s)}"] for s in FEATURE_SETS]
+    N[f"{prefix}_steps"] = [pct(b, a) for a, b in zip(maes[:-1], maes[1:])]
+    N[f"{prefix}_total"] = pct(maes[-1], maes[0])
+    N[f"{prefix}_best_set"] = list(FEATURE_SETS)[int(np.argmin(maes))]
+
+# learners on the richest feature set (cv10)
+top = {p: N[f"c_{column(p, BEST_SET)}"] for p in MODELS}
+N["learner_order"] = sorted(top, key=top.get)
+N["top"] = top
+N["secs"] = {p: secs_cv10[column(p, BEST_SET)] for p in MODELS}
+N["tree_vs_lr"] = pct(top["DT"], top["LR"])
+N["rf_vs_dt"] = pct(top["RF"], top["DT"])
+N["lgbm_vs_rf"] = pct(top["LGBM"], top["RF"])
+N["xgb_vs_lgbm"] = pct(top["XGB"], top["LGBM"])
+N["s_vs_c_rank_same"] = (
+    ml_single.sort_values("mae")["model"].tolist()[:1] == ml_cv10.sort_values("mae")["model"].tolist()[:1]
+)
+```
+
+- On 10 windows, `{python} N['n_beat_sn']` of the `{python} N['n_runs']` machine learning runs have a lower MAE than the weekly seasonal naive (`{python} f"{N['c_sn']:.3f}"`).
+- The lowest 10-window MAE in this chapter is **`{python} N['best_model']`, `{python} N['best_iter']`**: `{python} f"{N['best_mae']:.3f}"`, which is `{python} f"{N['best_vs_sn']:+.1f}"`% relative to the weekly seasonal naive (negative is better) and `{python} f"{pct(N['best_mae'], N['c_ets']):+.1f}"`% relative to the best ETS (`{python} f"{N['c_ets']:.3f}"`).
+- On the single test day the lowest MAE is `{python} f"{N['best_single_mae']:.3f}"` (`{python} N['best_single_model']`, `{python} N['best_single_iter']`); the weekly seasonal naive scores `{python} f"{N['s_sn']:.3f}"`. The single-day and 10-window winners are the same model: `{python} N['s_vs_c_rank_same']`.
+
+### Feature sets
+
+```{python}
+#| label: tbl-feature-progression
+#| tbl-cap: "10-window MAE as features are added, for the two models that ran all four sets. 'change' is the percent change from the previous set (negative is better)."
+rows = []
+for prefix in ("LR", "LGBM"):
+    prev = None
+    for fs in FEATURE_SETS:
+        mae = N[f"c_{column(prefix, fs)}"]
+        rows.append({"model": MODELS[prefix][0], "feature set": fs, "mae": mae,
+                     "change %": "-" if prev is None else f"{pct(mae, prev):+.1f}"})
+        prev = mae
+print(pd.DataFrame(rows).to_markdown(index=False, floatfmt=".3f", missingval="-"))
+```
+
+- **Linear regression:** the four sets change MAE by `{python} ", ".join(f"{v:+.1f}%" for v in N['LR_steps'])` (v1 to v2, v2 to v3, v3 to v4). Over all steps: `{python} f"{N['LR_total']:+.1f}"`%. Lowest of the four: `{python} N['LR_best_set']`.
+- **LightGBM:** the same steps change MAE by `{python} ", ".join(f"{v:+.1f}%" for v in N['LGBM_steps'])`, `{python} f"{N['LGBM_total']:+.1f}"`% overall. Lowest of the four: `{python} N['LGBM_best_set']`.
+
+### Learners on the richest feature set
+
+```{python}
+#| label: tbl-learners
+#| tbl-cap: "All five learners on the same features (v4), 10 windows. fit_seconds is the total for 10 windows."
+rows = [{"model": MODELS[p][0], "mae": top[p], "fit_seconds": N["secs"][p]} for p in sorted(top, key=top.get)]
+print(pd.DataFrame(rows).to_markdown(index=False, floatfmt=".3f"))
+```
+
+- Order by MAE on `{python} BEST_SET`: `{python} " < ".join(MODELS[p][0] for p in N['learner_order'])`.
+- Decision tree against linear regression: `{python} f"{N['tree_vs_lr']:+.1f}"`%. Forest against tree: `{python} f"{N['rf_vs_dt']:+.1f}"`%. LightGBM against forest: `{python} f"{N['lgbm_vs_rf']:+.1f}"`%. XGBoost against LightGBM: `{python} f"{N['xgb_vs_lgbm']:+.1f}"`%.
+
+```{python}
+#| label: fig-progression
+#| fig-cap: "10-window MAE for every variant of this chapter, grouped by feature set. The dashed lines are the weekly seasonal naive and the best ETS. Look at which points are below the naive line."
+plot_df = ml_cv10.rename(columns={"iteration": "feature set"})
+fig = px.bar(plot_df, x="feature set", y="mae", color="model", barmode="group",
+             labels={"mae": "MAE (kWh per half hour), 10 windows"},
+             category_orders={"feature set": list(FEATURE_SETS)})
+fig.add_hline(y=N["c_sn"], line_dash="dash", annotation_text="weekly seasonal naive")
+fig.add_hline(y=N["c_ets"], line_dash="dot", annotation_text="best ETS")
+fig.update_layout(height=420, margin=dict(l=40, r=10, t=10, b=40))
+fig
+```
+
+## Diagnostics for the best variant
+
+```{python}
+#| label: fig-forecast-day
+#| fig-cap: "The test day (last day of the series) with the three days before it. Actual use, the best machine learning variant, the best linear variant on the richest features, and the weekly seasonal naive. Look at the evening peak and the overnight level."
+day = cv_single
+history = series.filter(pl.col("ds") >= series["ds"].max() - pl.duration(days=3))
+sn = series.with_columns(sn=pl.col("y").shift(config.WEEK_LENGTH)).filter(pl.col("ds").is_in(day["ds"].implode()))
+fig = go.Figure()
+fig.add_scatter(x=history["ds"], y=history["y"], name="Actual", line=dict(color="black", width=1.5))
+fig.add_scatter(x=day["ds"], y=day[BEST_COL], name=f"Best: {N['best_model']} {N['best_iter']}", line=dict(width=1.5))
+if BEST_COL != column("LR", BEST_SET):
+    fig.add_scatter(x=day["ds"], y=day[column("LR", BEST_SET)], name="LinearRegression v4", line=dict(width=1.5))
+fig.add_scatter(x=sn["ds"], y=sn["sn"], name="Weekly seasonal naive", line=dict(width=1.5, dash="dot"))
+fig.update_layout(height=420, xaxis_title="Time", yaxis_title="Energy (kWh per half hour)", margin=dict(l=40, r=10, t=10, b=40))
+fig
+```
+
+### What the best tree model uses (SHAP)
+
+- A SHAP value is one feature's contribution to one prediction, measured as the average change in the prediction when the feature is added to every possible subset of the others. The contributions of all features plus a base value add up to the prediction.
+- [`shap.TreeExplainer`](https://shap.readthedocs.io/en/latest/generated/shap.TreeExplainer.html) computes them exactly for tree models, quickly. We take the best tree-based variant of this chapter (a tree, forest or boosting model, whichever has the lowest 10-window MAE), refit it on the training window before the test day and explain 2,000 randomly sampled training rows.
+- The linear model is left out because its contributions are simply the coefficients times the feature values.
+
+```{python}
+#| label: shap-fit
+tree_rows = ml_cv10[ml_cv10["model"] != "LinearRegression"].sort_values("mae")
+shap_row = tree_rows.iloc[0]
+shap_prefix = next(p for p, v in MODELS.items() if v[0] == shap_row["model"])
+shap_set = shap_row["iteration"]
+shap_col = column(shap_prefix, shap_set)
+N["shap_model"], N["shap_set"] = shap_row["model"], shap_set
+
+train_df = training_window(frame_for(shap_set), config.PROTOCOLS["single-h48"]).head(-config.H)
+mf_shap = make_mlf({shap_col: MODELS[shap_prefix][2]()}, shap_set)
+mf_shap.fit(train_df, static_features=[])
+prep = mf_shap.preprocess(train_df, static_features=[])
+feature_names = list(mf_shap.ts.features_order_)
+X_all = prep.select(feature_names).to_pandas()
+X_s = X_all.sample(n=min(2000, len(X_all)), random_state=config.SEED)
+sv = shap.TreeExplainer(mf_shap.models_[shap_col]).shap_values(X_s)
+mean_abs = pd.Series(np.abs(sv).mean(axis=0), index=feature_names).sort_values(ascending=False)
+N["shap_top"] = list(mean_abs.index[:3])
+N["shap_top_share"] = float(mean_abs.iloc[:3].sum() / mean_abs.sum())
+```
+
+```{python}
+#| label: fig-shap
+#| fig-cap: "SHAP values of the best tree-based variant, 2,000 sampled training rows, features sorted by mean absolute SHAP (top 12). Each dot is one row: horizontal position is the feature's contribution to that prediction in kWh, colour is the feature value (blue low, red high within the column). Dots to the right push the forecast up."
+order = list(mean_abs.index[:12])[::-1]
+rng = np.random.default_rng(config.SEED)
+fig = go.Figure()
+for i, name in enumerate(order):
+    v = X_s[name].to_numpy(dtype=float)
+    rank = (pd.Series(v).rank(pct=True)).to_numpy()  # colour by within-column rank so skewed features stay readable
+    j = list(X_s.columns).index(name)
+    fig.add_scatter(
+        x=sv[:, j], y=i + rng.uniform(-0.3, 0.3, len(v)), mode="markers", showlegend=False,
+        marker=dict(size=4, color=rank, colorscale="RdBu_r", cmin=0, cmax=1, opacity=0.7),
+        customdata=v, hovertemplate=f"{name}<br>value=%{{customdata:.3g}}<br>SHAP=%{{x:.3f}}<extra></extra>",
+    )
+fig.update_yaxes(tickmode="array", tickvals=list(range(len(order))), ticktext=order)
+fig.add_vline(x=0, line_width=1, line_color="gray")
+fig.update_layout(height=480, xaxis_title="SHAP value (kWh per half hour)", margin=dict(l=40, r=10, t=10, b=40))
+fig
+```
+
+- **How to read it.** Rows are features, most important at the top. A wide spread means the feature moves predictions a lot. Colour shows the feature value: if red dots sit on the right, a high value raises the forecast.
+- The model explained is `{python} N['shap_model']` (`{python} N['shap_set']`). The three features with the largest mean absolute SHAP are `{python} ", ".join(N['shap_top'])`; together they carry `{python} f"{100 * N['shap_top_share']:.0f}"`% of the total.
+- SHAP describes what the model **uses**, not what causes the load. Correlated features (the rolling means and the lags) share credit between them.
+
+### Residuals of the best variant
+
+The residuals are the out-of-sample forecast errors of the 10 daily windows, joined in time order (10 consecutive days, 480 half hours). They are recursive 48-step errors, not one-step errors.
+
+```{python}
+#| label: fig-residuals
+#| fig-cap: "Forecast errors of the best variant over the 10 test days (480 half hours), with their autocorrelation. Look at the autocorrelation panel: bars outside the band at lags 1 to 5 mean the errors persist from one half hour to the next; a bump at lag 48 means a daily pattern is left over."
+res_df = cv_cv10.sort("ds").select("ds", "y", BEST_COL)
+resid = (res_df["y"] - res_df[BEST_COL]).to_numpy()
+plot_residuals_diagnostic(residuals=resid, time=res_df["ds"].to_numpy(), nlags=100, width=1000, height=600)
+```
+
+```{python}
+#| label: tbl-ljungbox
+#| tbl-cap: "Ljung-Box test on the best variant's out-of-sample errors (p-values; below 0.05 means autocorrelation remains). With only 480 points the test at lag 96 has little power."
+lags_lb = [10, 48, 96]
+lb = acorr_ljungbox(resid, lags=lags_lb)
+print(pd.DataFrame({"lag": lags_lb, "p-value": lb["lb_pvalue"].to_numpy()}).to_markdown(index=False, floatfmt=".3g"))
+a = acf(resid, nlags=48)
+N["resid_mean"], N["resid_std"] = float(resid.mean()), float(resid.std())
+N["resid_acf1"], N["resid_acf48"] = float(a[1]), float(a[48])
+N["lb_fail"] = ", ".join(str(l) for l, p in zip(lags_lb, lb["lb_pvalue"]) if p < 0.05) or "none"
+```
+
+- Mean error `{python} f"{N['resid_mean']:+.3f}"` kWh, standard deviation `{python} f"{N['resid_std']:.3f}"` kWh. Autocorrelation `{python} f"{N['resid_acf1']:.2f}"` at lag 1 and `{python} f"{N['resid_acf48']:.2f}"` at lag 48.
+- Ljung-Box rejects white noise at lags: `{python} N['lb_fail']`.
+
+## Exercises
+
+1. Add `Ridge` or `Lasso` to the linear model on `v4`. Do the weights on the correlated lags and rolling means change? Does MAE?
+2. Train the LightGBM `v4` model on 4, 10 and 26 weeks. How does the answer relate to the level-shift argument for trees?
+3. Replace the recursive strategy by a **direct** one: `MLForecast.fit(..., max_horizon=48)` trains one model per step. Compare MAE by forecast step.
+4. Drop the observed temperature and feed a naive "yesterday's temperature" instead. How much of the temperature gain (if any) survives?
+5. Add `lag 96` and `lag 672` (two days and two weeks). Do they enter the SHAP ranking, and which existing features lose importance?
+
+## Further reading
+
+- Hyndman & Athanasopoulos, [*Forecasting: Principles and Practice* (3rd ed.)](https://otexts.com/fpp3/), chapter on neural networks and the discussion of lagged predictors.
+- Friedman (2001), *Greedy function approximation: a gradient boosting machine*.
+- Breiman (2001), *Random forests*.
+- Lundberg & Lee (2017), *A unified approach to interpreting model predictions* (SHAP).
+- [MLForecast documentation](https://nixtlaverse.nixtla.io/mlforecast/), including exogenous variables and `X_df`.

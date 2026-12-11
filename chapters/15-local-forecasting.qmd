@@ -1,0 +1,472 @@
+---
+title: "Local forecasting: one model per household"
+---
+
+## Why this chapter
+
+- Until now we forecast one household. A utility has thousands. The first way to scale is the obvious one: **fit the same kind of model to every household separately**. This is **local forecasting**.
+- We use the 34 households of block 7 that report up to the common last day (`tsf.data.load_panel()`) and the `block7-h48` protocol: one forecast origin, the next 48 half hours, every household scored.
+- The new question is not "which model is best on average" but **"how much does the answer change from household to household"**. Households differ in scale by a large factor, so the choice of metric decides what the average means.
+- The next chapter fits one **global** model on all households and compares it with this one. Here we build the local reference.
+
+```{python}
+#| label: setup
+import time
+from functools import partial
+
+import numpy as np
+import pandas as pd
+import plotly.express as px
+import plotly.graph_objects as go
+import polars as pl
+from mlforecast import MLForecast
+from mlforecast.lag_transforms import RollingMean
+from plotly.subplots import make_subplots
+from statsforecast.models import MSTL, AutoETS, SeasonalNaive
+from utilsforecast.evaluation import evaluate
+from utilsforecast.losses import mae, mase
+from xgboost import XGBRegressor
+
+from tsf import config, tracking
+from tsf.cvrun import CVVariant, run_variants
+from tsf.data import load_panel
+from tsf.plotting import setup_plotly
+from tsf.runner import Variant, run_statsforecast
+
+setup_plotly()
+CHAPTER = "15-local-forecasting"
+PROTOCOL = "block7-h48"
+N = {}  # numbers quoted in the text
+panel = load_panel()
+IDS = sorted(panel["unique_id"].unique().to_list())
+N["n_series"] = len(IDS)
+N["n_obs"] = f"{panel.height:,}"
+```
+
+## Intuition
+
+- **Local** means one model per series, each fitted only on that series. Think of a tailor who cuts a suit for each customer from that customer's measurements.
+- A local model needs nothing from the other households. A household that cooks at 06:00 and one that cooks at 20:00 each get their own daily shape.
+- The price is that every model learns from one household's history alone. A household with a short or noisy history gets a poor model, and nothing is borrowed from similar households.
+- There is no extra algorithm here. "Local" is a **training strategy** applied to models we already know (seasonal naive, ETS, a tree model on lags). The only thing that changes is how many times we fit.
+
+## The model in depth
+
+### Local versus global
+
+For series $i = 1, \dots, n$ with history $y_{i,1}, \dots, y_{i,t}$, a **local** forecast is
+
+$$\hat y_{i,t+h} = f_i\!\left(y_{i,\le t};\ \theta_i\right), \qquad \hat\theta_i = \arg\min_{\theta} \sum_{s \le t} \ell\!\left(y_{i,s},\ f(y_{i,<s};\ \theta)\right)$$
+
+- $i$ is the household, $t$ the forecast origin, $h$ the step ahead (1 to 48), $f_i$ the forecasting function of household $i$, $\theta_i$ its parameters and $\ell$ the loss.
+- The parameters $\theta_i$ are estimated **from series $i$ only**. A global model would use one $\theta$ shared by all $n$ series.
+- Fit cost grows linearly with $n$: $n$ models to fit, store, monitor and refit.
+
+### The local models in this chapter
+
+- **Seasonal naive**, no parameters: $\hat y_{i,t+h} = y_{i,t+h-m\lceil h/m\rceil}$ with $m = 48$ (same half hour yesterday) or $m = 336$ (same half hour last week).
+- **ETS with a daily season**: additive error, no trend, additive seasonality (`ANA`, $m = 48$). With level $\ell_t$ and seasonal states $s_t$:
+$$y_t = \ell_{t-1} + s_{t-m} + \varepsilon_t,\quad \ell_t = \ell_{t-1} + \alpha\varepsilon_t,\quad s_t = s_{t-m} + \gamma\varepsilon_t$$
+  The smoothing parameters $\alpha, \gamma$ and the 48 initial seasonal states are estimated **per household** by maximum likelihood.
+- **MSTL** with periods 48 and 336: split the series into trend, a daily and a weekly seasonal component and a remainder,
+$$y_t = T_t + S^{(48)}_t + S^{(336)}_t + R_t$$
+  then forecast the trend with a simple model (here an ETS with no trend and no season) and repeat each seasonal component with a seasonal naive rule. Each household has its own decomposition.
+- **Local XGBoost**: one gradient boosted tree model per household on lagged values (1, 2, 48 and 336 half hours back), two rolling means and calendar features. The 48 steps are produced recursively: each prediction is fed back as the next lag.
+
+### Metrics when series differ in scale
+
+- **MAE** is in kWh per half hour, so a household that uses 50 times more energy contributes about 50 times larger errors. An average of MAE over households is dominated by the largest households.
+- **MASE** divides each household's MAE by the in-sample MAE of the daily seasonal naive. It has no unit, so households of any size count equally. A MASE below 1 means better than yesterday's copy.
+- Rule used here: **compare models across households with MASE** (mean, median and the full distribution), and report the pooled MAE only as a check on large consumers. The logged `mae` and `mase` are plain means over households, as in every other chapter.
+
+## Assumptions and failure modes
+
+- **Enough history per series.** ETS with a daily season has 48 seasonal states per household. Here every household has 8 weeks of data in the fit, about 56 values per state.
+- **No information sharing.** A new household with a few days of data cannot be forecast well locally. A global model can borrow from other households.
+- **Maintenance.** $n$ households means $n$ fitted models. At a scale of thousands, refit time and monitoring become the main cost.
+- **Noisy parameter estimates.** $\hat\theta_i$ has sampling error. For a short or irregular household this can be larger than the gain from tailoring.
+- **Gaps.** We forward-fill the few missing readings (fewer than 100 per household), as in the earlier chapters.
+
+## Implementation
+
+- `StatsForecast` fits every model **separately for each `unique_id`** when given a panel. `tsf.runner.run_statsforecast` calls `cross_validation` on the whole panel, so the 34 households are 34 local fits per model. Its `input_size` argument trains each fit on the last observations only.
+- `AutoETS(model="ANA", damped=False, season_length=48)`: the `model` string is Error, Trend, Seasonal. `damped` defaults to `None`, which lets the fit choose, so we set it explicitly even for a model without trend. See the [AutoETS docs](https://nixtlaverse.nixtla.io/statsforecast/src/core/models.html#autoets).
+- `MSTL(season_length=[48, 336], trend_forecaster=...)` runs a [statsmodels MSTL](https://www.statsmodels.org/dev/generated/statsmodels.tsa.seasonal.MSTL.html) decomposition and forecasts the trend with the given model. The seasonal parts are forecast with a seasonal naive rule.
+- **Local XGBoost** uses [`MLForecast`](https://nixtlaverse.nixtla.io/mlforecast/) once per household. A plain loop over households builds the lag features and fits one `XGBRegressor` each. We wrap it in a `CVVariant` so `tsf.cvrun.run_variants` times, scores and logs it exactly like the StatsForecast models.
+- `MLForecast` with polars frames needs calendar features as functions of the datetime column, so we pass the minute of the day as a small function and the built-in `weekday`.
+
+## Data: 34 households, very different sizes
+
+```{python}
+#| label: scale
+scale = (
+    panel.group_by("unique_id")
+    .agg(
+        mean_kwh=pl.col("y").mean(),
+        zero_share=(pl.col("y") == 0).mean(),
+        n=pl.len(),
+    )
+    .sort("unique_id")
+)
+N["scale_min"] = float(scale["mean_kwh"].min())
+N["scale_max"] = float(scale["mean_kwh"].max())
+N["scale_ratio"] = N["scale_max"] / N["scale_min"]
+N["n_days_min"] = int(scale["n"].min() // 48)
+N["n_days_max"] = int(scale["n"].max() // 48)
+N["last_day"] = str(panel["ds"].max().date())
+big5 = scale.sort("mean_kwh", descending=True).head(5)["unique_id"].to_list()
+N["big5_share"] = float(
+    scale.filter(pl.col("unique_id").is_in(big5))["mean_kwh"].sum() / scale["mean_kwh"].sum()
+)
+```
+
+- `{python} N['n_series']` households, `{python} N['n_obs']` half-hourly readings in total, history of `{python} N['n_days_min']` to `{python} N['n_days_max']` days per household, all ending on `{python} N['last_day']`, which is the test day.
+- Mean use per half hour ranges from `{python} f"{N['scale_min']:.3f}"` to `{python} f"{N['scale_max']:.3f}"` kWh, a factor of `{python} f"{N['scale_ratio']:.0f}"`. The five largest households carry `{python} f"{100 * N['big5_share']:.0f}"`% of the summed mean use, so a plain average of MAE mostly measures them.
+
+```{python}
+#| label: fig-scale
+#| fig-cap: "Mean energy use per half hour for each household, sorted, on a log axis because the households span more than an order of magnitude. Look at how few households sit at the top."
+s = scale.sort("mean_kwh").to_pandas()
+fig = px.bar(s, x="unique_id", y="mean_kwh", log_y=True,
+             labels={"unique_id": "Household", "mean_kwh": "Mean use (kWh per half hour, log axis)"})
+fig.update_layout(height=380, margin=dict(l=40, r=10, t=10, b=90), xaxis_tickangle=-60)
+fig
+```
+
+## Fit on London data
+
+- **Training window.** Every local model is fitted on the **last 8 weeks** before the forecast origin (`input_size` = 2,688 half hours), not on the whole history. 34 households times several models would otherwise be slow, and a short window can be more accurate as well as cheaper (chapter 06 treated the amount of history as a tuning choice). The window was set for cost before seeing any score.
+- **Protocol.** One forecast origin (the end of the last day minus 48 half hours), horizon 48, scored per household. This is a single day, so rankings are noisy: treat differences between close models with caution.
+- **MASE scale.** `tsf.evaluation.score` computes the MASE scale from each household's data before the cutoff (the full history, not only the 8-week window).
+
+```{python}
+#| label: variants-statsforecast
+WEEKS = 8
+INPUT_SIZE = WEEKS * config.WEEK_LENGTH
+cols_sn = {"DailySN": "v1-daily-s48", "WeeklySN": "v2-weekly-s336"}
+
+variants_sn = [
+    Variant("DailySN", SeasonalNaive(season_length=config.SEASON_LENGTH, alias="DailySN"),
+            "SeasonalNaive", "v1-daily-s48", {"season_length": config.SEASON_LENGTH, "train_window_weeks": WEEKS},
+            input_size=INPUT_SIZE),
+    Variant("WeeklySN", SeasonalNaive(season_length=config.WEEK_LENGTH, alias="WeeklySN"),
+            "SeasonalNaive", "v2-weekly-s336", {"season_length": config.WEEK_LENGTH, "train_window_weeks": WEEKS},
+            input_size=INPUT_SIZE),
+]
+variants_ets = [
+    Variant("ETS_ANA", AutoETS(model="ANA", damped=False, season_length=config.SEASON_LENGTH, alias="ETS_ANA"),
+            "ETS", "v1-ana-s48",
+            {"model": "ANA", "damped": False, "season_length": config.SEASON_LENGTH, "train_window_weeks": WEEKS},
+            input_size=INPUT_SIZE),
+    Variant("ETS_AAA", AutoETS(model="AAA", damped=False, season_length=config.SEASON_LENGTH, alias="ETS_AAA"),
+            "ETS", "v2-aaa-s48",
+            {"model": "AAA", "damped": False, "season_length": config.SEASON_LENGTH, "train_window_weeks": WEEKS},
+            input_size=INPUT_SIZE),
+]
+variants_mstl = [
+    Variant("MSTL", MSTL(season_length=[config.SEASON_LENGTH, config.WEEK_LENGTH],
+                         trend_forecaster=AutoETS(model="ANN", damped=False, season_length=1), alias="MSTL"),
+            "MSTL", "v1-mstl-48-336",
+            {"season_length": [config.SEASON_LENGTH, config.WEEK_LENGTH], "trend_forecaster": "ETS(A,N,N)",
+             "train_window_weeks": WEEKS},
+            input_size=INPUT_SIZE),
+]
+run_sn = run_statsforecast(panel, variants_sn, protocol=PROTOCOL, chapter=CHAPTER, family="baseline")
+run_ets = run_statsforecast(panel, variants_ets, protocol=PROTOCOL, chapter=CHAPTER, family="ets")
+run_mstl = run_statsforecast(panel, variants_mstl, protocol=PROTOCOL, chapter=CHAPTER, family="mstl")
+```
+
+- The baselines are the daily and weekly `SeasonalNaive` fitted on each household's last 8 weeks. They are the reference every other row must beat.
+- `ETS_ANA` is the fixed daily-season model of chapter 04 (`damped=False`), refitted per household. `ETS_AAA` adds an additive trend as a hand-specified alternative.
+- `MSTL` uses periods 48 and 336 and a trend forecaster with no trend and no season.
+
+### Local XGBoost: one model per household
+
+```{python}
+#| label: variants-xgb
+def minute_of_day(dates):
+    """Half-hour slot of the day, 0 to 47 (a calendar feature for polars datetimes)."""
+    return dates.dt.hour() * 2 + dates.dt.minute() // 30
+
+
+XGB_PARAMS = dict(n_estimators=100, max_depth=6, learning_rate=0.1, tree_method="hist", n_jobs=1,
+                  random_state=config.SEED)
+LAGS = [1, 2, 48, 336]
+
+
+def local_xgb_cv(cfg):
+    """One MLForecast model per household, each fitted on its own last WEEKS weeks before the cutoff."""
+    span = INPUT_SIZE + cfg["h"] + (cfg["n_windows"] - 1) * cfg["step_size"]
+    parts = []
+    for uid in IDS:
+        df = panel.filter(pl.col("unique_id") == uid).tail(span)
+        mlf = MLForecast(
+            models={"LocalXGB": XGBRegressor(**XGB_PARAMS)},
+            freq=config.FREQ,
+            lags=LAGS,
+            lag_transforms={1: [RollingMean(window_size=48)], 48: [RollingMean(window_size=7)]},
+            date_features=[minute_of_day, "weekday"],
+        )
+        parts.append(mlf.cross_validation(df=df, h=cfg["h"], n_windows=cfg["n_windows"], step_size=cfg["step_size"]))
+    return pl.concat(parts)
+
+
+variants_xgb = [
+    CVVariant("LocalXGB", "XGBoost", "v1-local-lags-rolling", local_xgb_cv,
+              {"lags": LAGS, "rolling_means": "48 (lag 1), 7 days (lag 48)", "date_features": "minute of day, weekday",
+               "train_window_weeks": WEEKS, "scope": "one model per household", **XGB_PARAMS})
+]
+run_xgb = run_variants(panel, variants_xgb, protocol=PROTOCOL, chapter=CHAPTER, family="ml-boosting")
+```
+
+- Each household gets its own `XGBRegressor` (`{python} XGB_PARAMS['n_estimators']` trees, depth `{python} XGB_PARAMS['max_depth']`) trained on about `{python} INPUT_SIZE` rows with lags of 1, 2, 48 and 336 half hours, two rolling means, the half-hour slot and the weekday.
+- With 8 weeks, a household has about `{python} WEEKS * 7` days to learn a daily and weekly shape. The tree model has no explicit seasonal state: it must learn the shape from the lag-48 and lag-336 values and the slot feature.
+
+```{python}
+#| label: fit-seconds
+runs = [run_sn, run_ets, run_mstl, run_xgb]
+SECONDS = {k: v for r in runs for k, v in r.seconds.items()}
+FAILURES = {k: v for r in runs for k, v in r.failures.items()}
+N["failures"] = len(FAILURES)
+N["fit_total"] = sum(SECONDS.values())
+N["fit_per_series_mstl"] = SECONDS["MSTL"] / N["n_series"]
+N["fit_per_series_xgb"] = SECONDS["LocalXGB"] / N["n_series"]
+N["fit_per_series_ets"] = SECONDS["ETS_ANA"] / N["n_series"]
+fit_table = pd.DataFrame(
+    {"model": list(SECONDS), "fit_seconds_total": list(SECONDS.values()),
+     "seconds_per_household": [v / N["n_series"] for v in SECONDS.values()]}
+)
+```
+
+```{python}
+#| label: tbl-fit-seconds
+#| tbl-cap: "Wall-clock time to fit and forecast all households, and per household (one fit each, 8-week window, one forecast origin)."
+print(fit_table.to_markdown(index=False, floatfmt=".2f"))
+```
+
+- Fits that failed: `{python} N['failures']`. All models together took `{python} f"{N['fit_total']:.0f}"` seconds for `{python} N['n_series']` households.
+- Per household: ETS `{python} f"{N['fit_per_series_ets']:.2f}"` s, MSTL `{python} f"{N['fit_per_series_mstl']:.2f}"` s, local XGBoost `{python} f"{N['fit_per_series_xgb']:.2f}"` s. Multiply by the number of households you have to see what a local strategy costs.
+
+## Results
+
+### Averages over households (what MLflow stores)
+
+```{python}
+#| label: results
+runs_mlflow = tracking.latest_runs(PROTOCOL, chapter=CHAPTER)
+res = (
+    runs_mlflow.select("family", "model", "iteration", "mae", "rmse", "mase", "smape", "coverage_80", "fit_seconds")
+    .sort("mase")
+    .to_pandas()
+)
+```
+
+```{python}
+#| label: tbl-results
+#| tbl-cap: "Local models on the 34 block 7 households (block7-h48, one test day), read from MLflow and sorted by mean MASE. mae and rmse are in kWh per half hour and are plain means over households; mase has no unit. coverage_80 is empty for models without prediction intervals."
+print(res.astype(object).where(res.notna(), None).to_markdown(index=False, floatfmt=".3f", missingval="-"))
+```
+
+### Per household
+
+`tsf.evaluation.score` averages over households. For the per-household numbers we call `utilsforecast.evaluation.evaluate` directly on the combined forecast frame and keep one row per household.
+
+```{python}
+#| label: per-household
+MODELS = ["DailySN", "WeeklySN", "ETS_ANA", "ETS_AAA", "MSTL", "LocalXGB"]
+keys = ["unique_id", "ds", "cutoff"]
+cv_all = run_sn.cv.select(keys + ["y", "DailySN", "WeeklySN"])
+for r, names in [(run_ets, ["ETS_ANA", "ETS_AAA"]), (run_mstl, ["MSTL"]), (run_xgb, ["LocalXGB"])]:
+    cv_all = cv_all.join(r.cv.select(keys + names), on=keys, how="inner")
+N["cv_rows"] = cv_all.height
+N["cv_rows_expected"] = N["n_series"] * config.H
+
+per = evaluate(
+    cv_all, metrics=[mae, partial(mase, seasonality=config.SEASON_LENGTH)], models=MODELS, train_df=panel
+)
+mase_wide = (
+    per.filter(pl.col("metric") == "mase").drop("metric", "cutoff", strict=False).sort("unique_id")
+)
+mae_wide = per.filter(pl.col("metric") == "mae").drop("metric", "cutoff", strict=False).sort("unique_id")
+assert mase_wide.height == N["n_series"]
+# the mean over households of the per-household numbers must equal the logged means
+N["check_mean_mase_weekly"] = float(mase_wide["WeeklySN"].mean())
+N["logged_mean_mase_weekly"] = float(
+    runs_mlflow.filter(pl.col("iteration") == "v2-weekly-s336")["mase"][0]
+)
+assert abs(N["check_mean_mase_weekly"] - N["logged_mean_mase_weekly"]) < 1e-6
+```
+
+- The forecast frame has `{python} N['cv_rows']` rows (expected `{python} N['cv_rows_expected']`: households times 48 steps). The mean of the per-household weekly seasonal naive MASE (`{python} f"{N['check_mean_mase_weekly']:.4f}"`) equals the value in MLflow (`{python} f"{N['logged_mean_mase_weekly']:.4f}"`), which confirms that the logged metrics are plain means over households.
+
+```{python}
+#| label: tbl-mase-household
+#| tbl-cap: "MASE per household and model (block7-h48, one test day), sorted by household id. Mean use is kWh per half hour. A value below 1 beats the in-sample daily seasonal naive; the lowest value in each row is the best model for that household."
+tab = mase_wide.join(scale.select("unique_id", "mean_kwh"), on="unique_id").to_pandas()
+best = tab[MODELS].idxmin(axis=1)
+tab_show = tab[["unique_id", "mean_kwh"] + MODELS].copy()
+tab_show["best"] = best
+print(tab_show.to_markdown(index=False, floatfmt=".2f"))
+```
+
+```{python}
+#| label: fig-mase-box
+#| fig-cap: "Distribution of MASE over the 34 households for each model; every point is one household. Compare the medians and the spread, and look at the households far above the box."
+long = mase_wide.unpivot(index="unique_id", variable_name="model", value_name="mase").to_pandas()
+order = long.groupby("model")["mase"].median().sort_values().index.tolist()
+fig = px.box(long, x="model", y="mase", points="all", hover_data=["unique_id"],
+             category_orders={"model": order}, labels={"mase": "MASE (per household)", "model": ""})
+fig.add_hline(y=1.0, line_dash="dot", annotation_text="daily seasonal naive, in sample")
+fig.update_layout(height=450, margin=dict(l=40, r=10, t=10, b=40))
+fig
+```
+
+```{python}
+#| label: fig-scatter-weekly
+#| fig-cap: "Per-household MASE of each model (y) against the weekly seasonal naive (x). Points below the diagonal are households where the model beats the weekly seasonal naive; points above lose to it."
+tall = mase_wide.unpivot(index=["unique_id", "WeeklySN"], variable_name="model", value_name="mase").filter(
+    pl.col("model") != "WeeklySN"
+).to_pandas()
+lim = float(max(tall["mase"].max(), tall["WeeklySN"].max())) * 1.05
+fig = px.scatter(tall, x="WeeklySN", y="mase", facet_col="model", facet_col_wrap=3, hover_data=["unique_id"],
+                 labels={"WeeklySN": "Weekly seasonal naive MASE", "mase": "Model MASE"})
+fig.add_shape(type="line", x0=0, y0=0, x1=lim, y1=lim, line=dict(dash="dot", color="grey"), row="all", col="all")
+fig.update_xaxes(range=[0, lim])
+fig.update_yaxes(range=[0, lim])
+fig.for_each_annotation(lambda a: a.update(text=a.text.split("=")[-1]))
+fig.update_layout(height=620, margin=dict(l=40, r=10, t=30, b=40))
+fig
+```
+
+```{python}
+#| label: wins
+def wins(cols):
+    sub = mase_wide.select(["unique_id"] + cols)
+    winner = sub.select(pl.concat_list(cols).list.arg_min().alias("i"))["i"].to_list()
+    counts = pd.Series([cols[i] for i in winner]).value_counts()
+    return counts.reindex(cols, fill_value=0)
+
+
+wins_all = wins(MODELS)
+wins_stat = wins(["ETS_ANA", "ETS_AAA", "MSTL", "LocalXGB"])
+win_tab = pd.DataFrame({"households won (all six)": wins_all, "households won (four non-baseline models)": wins_stat}).astype("Int64")
+win_tab = win_tab.astype(object).where(win_tab.notna(), "-")
+N["wins_all"] = {k: int(v) for k, v in wins_all.items()}
+N["wins_stat"] = {k: int(v) for k, v in wins_stat.items()}
+assert sum(N["wins_all"].values()) == N["n_series"]
+N["top_all"] = max(N["wins_all"], key=N["wins_all"].get)
+N["top_all_n"] = N["wins_all"][N["top_all"]]
+N["top_stat"] = max(N["wins_stat"], key=N["wins_stat"].get)
+N["top_stat_n"] = N["wins_stat"][N["top_stat"]]
+```
+
+```{python}
+#| label: tbl-wins
+#| tbl-cap: "Number of households (out of 34) on which each model has the lowest MASE. The first column ranks all six models, the second only the four non-baseline models."
+print(win_tab.to_markdown())
+```
+
+- Lowest MASE over all six models: `{python} N['top_all']` in `{python} N['top_all_n']` of `{python} N['n_series']` households. Among the four non-baseline models: `{python} N['top_stat']` in `{python} N['top_stat_n']`. Counts for every model are in @tbl-wins. One test day per household means a win by a small margin is not strong evidence.
+
+```{python}
+#| label: tbl-pooled-vs-scale-free
+#| tbl-cap: "The same results summarised three ways. Pooled MAE is the mean of per-household MAE (kWh per half hour) and follows the large households. Mean and median MASE count every household equally. Ranks are 1 for the best model."
+summ = pd.DataFrame(
+    {
+        "model": MODELS,
+        "mean_mae": [float(mae_wide[m].mean()) for m in MODELS],
+        "mean_mase": [float(mase_wide[m].mean()) for m in MODELS],
+        "median_mase": [float(mase_wide[m].median()) for m in MODELS],
+    }
+)
+for c in ["mean_mae", "mean_mase", "median_mase"]:
+    summ[f"rank_{c}"] = summ[c].rank().astype(int)
+print(summ.to_markdown(index=False, floatfmt=".3f"))
+N["best_mae"] = summ.loc[summ["mean_mae"].idxmin(), "model"]
+N["best_mase"] = summ.loc[summ["mean_mase"].idxmin(), "model"]
+N["best_median"] = summ.loc[summ["median_mase"].idxmin(), "model"]
+N["ranks_agree"] = bool((summ["rank_mean_mae"] == summ["rank_mean_mase"]).all())
+N["n_rank_diff"] = int((summ["rank_mean_mae"] != summ["rank_mean_mase"]).sum())
+```
+
+- Best model by mean MAE: `{python} N['best_mae']`. By mean MASE: `{python} N['best_mase']`. By median MASE: `{python} N['best_median']`. The rank order of the six models is the same under mean MAE and mean MASE: `{python} N['ranks_agree']` (`{python} N['n_rank_diff']` models change rank).
+
+```{python}
+#| label: tbl-scale-vs-error
+#| tbl-cap: "Share of the summed per-household MAE that comes from the five largest households, by model. A share well above 5/34 means the pooled MAE is mostly the large households."
+big5_set = set(big5)
+share = {
+    m: float(mae_wide.filter(pl.col("unique_id").is_in(list(big5_set)))[m].sum() / mae_wide[m].sum())
+    for m in MODELS
+}
+print(pd.DataFrame({"model": list(share), "share_of_mae_from_top5": list(share.values())}).to_markdown(index=False, floatfmt=".2f"))
+N["share_min"] = min(share.values())
+N["share_max"] = max(share.values())
+N["share_equal"] = 5 / N["n_series"]
+```
+
+- The five largest households account for `{python} f"{100 * N['share_min']:.0f}"` to `{python} f"{100 * N['share_max']:.0f}"`% of the summed MAE depending on the model, against `{python} f"{100 * N['share_equal']:.0f}"`% if every household counted equally (5 of 34).
+
+### The tail of difficult households
+
+```{python}
+#| label: tail
+best_col = min(MODELS[2:], key=lambda m: float(mase_wide[m].mean()))
+N["best_nonbase"] = best_col
+tail = (
+    mase_wide.join(scale.select("unique_id", "mean_kwh", "zero_share"), on="unique_id")
+    .sort(best_col, descending=True)
+    .head(5)
+    .select("unique_id", "mean_kwh", "zero_share", "DailySN", "WeeklySN", best_col)
+    .to_pandas()
+)
+N["tail_best_n_above1"] = int((mase_wide[best_col] > 1).sum())
+N["tail_max_ratio"] = float(mase_wide[best_col].max() / mase_wide[best_col].median())
+N["tail_worst_id"] = tail["unique_id"].iloc[0]
+N["tail_worst_mase"] = float(tail[best_col].iloc[0])
+N["tail_worst_scale_rank"] = int(
+    scale.sort("mean_kwh", descending=True)["unique_id"].to_list().index(N["tail_worst_id"]) + 1
+)
+```
+
+```{python}
+#| label: tbl-tail
+#| tbl-cap: "The five households with the highest MASE for the best non-baseline model by mean MASE. zero_share is the fraction of exact zero readings over the full history."
+print(tail.to_markdown(index=False, floatfmt=".3f"))
+```
+
+- The best non-baseline model by mean MASE is `{python} N['best_nonbase']`. It has MASE above 1 on `{python} N['tail_best_n_above1']` of `{python} N['n_series']` households. The worst, `{python} N['tail_worst_id']`, has MASE `{python} f"{N['tail_worst_mase']:.2f}"`, `{python} f"{N['tail_max_ratio']:.1f}"` times the median over households. It is number `{python} N['tail_worst_scale_rank']` of 34 by mean use (1 is the largest).
+
+```{python}
+#| label: fig-forecasts
+#| fig-cap: "Test-day forecasts of four models for the household with the highest and the lowest mean use, with the three days before. The two panels have different y axes (kWh per half hour): the same model error looks very different at the two scales."
+ids_plot = [scale.sort("mean_kwh")["unique_id"][-1], scale.sort("mean_kwh")["unique_id"][0]]
+fig = make_subplots(rows=2, cols=1, subplot_titles=[f"{ids_plot[0]} (largest)", f"{ids_plot[1]} (smallest)"],
+                    vertical_spacing=0.12)
+show = ["WeeklySN", "ETS_ANA", "MSTL", "LocalXGB"]
+for row, uid in enumerate(ids_plot, start=1):
+    hist = panel.filter((pl.col("unique_id") == uid) & (pl.col("ds") >= panel["ds"].max() - pl.duration(days=3)))
+    fig.add_scatter(x=hist["ds"], y=hist["y"], name="Actual", line=dict(color="black", width=1.3),
+                    showlegend=(row == 1), legendgroup="Actual", row=row, col=1)
+    cvu = cv_all.filter(pl.col("unique_id") == uid)
+    for k, m in enumerate(show):
+        fig.add_scatter(x=cvu["ds"], y=cvu[m], name=m, line=dict(width=1.2), legendgroup=m,
+                        showlegend=(row == 1), marker_color=px.colors.qualitative.Set2[k], row=row, col=1)
+fig.update_yaxes(title_text="kWh per half hour")
+fig.update_layout(height=620, margin=dict(l=40, r=10, t=30, b=40))
+fig
+```
+
+## Exercises
+
+1. Change `WEEKS` to 4 and to 16. Which local model gains or loses the most from more history, and does the per-household cost change in proportion?
+2. Replace the per-household `XGBRegressor` loop with one `MLForecast` fitted on all 34 households at once. That is the global model of the next chapter. What changes in the code?
+3. Pick the three households with the worst MASE for the best model. Plot their last four weeks. What do they have in common (zeros, level shifts, a holiday week)?
+4. Re-run with `block7-h48` but a different test day (change `config.PROTOCOLS` in a scratch copy, not in the repo). How stable is the count of households won by each model?
+
+## Further reading
+
+- Hyndman & Athanasopoulos, [*Forecasting: Principles and Practice* (3rd ed.), Exponential smoothing](https://otexts.com/fpp3/expsmooth.html) and [Forecasting with multiple seasonality](https://otexts.com/fpp3/complexseasonality.html)
+- Bandara, Hyndman & Bergmeir (2021), *MSTL: A seasonal-trend decomposition algorithm for time series with multiple seasonal patterns*.
+- Montero-Manso & Hyndman (2021), *Principles and algorithms for forecasting groups of time series: locality and globality*, International Journal of Forecasting.
+- [StatsForecast models](https://nixtlaverse.nixtla.io/statsforecast/src/core/models.html), [MLForecast](https://nixtlaverse.nixtla.io/mlforecast/)

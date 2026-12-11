@@ -19,6 +19,19 @@ book:
         - chapters/04-exponential-smoothing.qmd
         - chapters/05-arima.qmd
         - chapters/06-regression.qmd
+        - chapters/07-statistical-models.qmd
+        - chapters/08-forecastability.qmd
+    - part: "Machine learning"
+      chapters:
+        - chapters/09-feature-engineering.qmd
+        - chapters/10-target-transforms.qmd
+        - chapters/11-machine-learning.qmd
+        - chapters/12-ml-strategies.qmd
+        - chapters/13-ensembles.qmd
+    - part: "Real-world data and many series"
+      chapters:
+        - chapters/14-missing-data.qmd
+        - chapters/15-local-forecasting.qmd
     # Parts below are added as chapters are migrated (see plans/quarto-migration-plan.md).
 
 format:

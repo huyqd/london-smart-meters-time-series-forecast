@@ -1,0 +1,20 @@
+# Review note: chapter 14, missing and abnormal data
+
+1. **Files written.** `chapters/14-missing-data.qmd`, this note. Replaces `13.time-series-handle-mising-data.ipynb` (not deleted). No sktime: all methods are numpy plus `statsmodels` STL.
+2. **Variants logged.** None, by design. The chapter is a masking benchmark, not a forecast evaluation. No MLflow calls, no `log_forecast_run`.
+3. **Render time.** About 1 minute. Smoke test (3 households, 2 positions) took about 2 s for the benchmark and 4 s for the real-gap table; full size (10 households, 6 positions, 4 gap lengths, 6 methods = 240 repaired gaps per method) extrapolates to about 20 s. Slowest chunks: `experiment` (STL fits) and `tbl-real-diff` (STL on every real gap of 6+ half hours, 54 gaps). STL uses `robust=False` (robust=True was about 6x slower).
+4. **Verified by running** (all python chunks extracted to `/tmp/14-missing-data/run.py`, run with `N_HH, N_REPS = 3, 2`): every chunk executes, all tables print, all N keys used inline exist before use. Not verified: Quarto inline rendering of the `{python}` expressions with nested quotes (`", ".join(...)` over dict items), plotly figure display, full-size benchmark (only extrapolated).
+5. **Claims awaiting results** (Takeaways section is a placeholder; check each with the keys):
+   - Best method per gap length (`N['best_by_length']`, `N['best_value_by_length']`, tbl-smae). Smoke test hinted linear wins at 1 and seasonal methods win at 4+, but this was 3 households only.
+   - Forward fill is worse than the best method at every length (`N['ffill_vs_best_ratio']`, all values above 1).
+   - Ranking changes with gap length (best method differs between 1 and 336).
+   - Whether STL beats seasonal_day at 48 (`N['stl_48']`, `N['sday_48']`, `N['se_max']`): differences below `se_max` must not be called a ranking.
+   - RMSE vs MAE ranking agreement (`N['best_rmse_by_length']` vs `best_by_length`).
+   - Paired win rates vs linear (`N['win_vs_linear']`), not yet quoted in text.
+   - Real gaps: longest `N['panel_longest_gap']` (smoke: 144, so no real week-long gap, `N['panel_week_runs']`), most gaps are single points (`N['panel_share_single_pct']`), 48+ runs `N['panel_long_runs']`; the forward fill differs from linear/seasonal/STL by `tbl-real-diff` amounts.
+   - Panel rule: `rule_many_nulls`, `rule_early_end`, `rule_kept` (smoke: 8, 8, 34); nulls held by dropped households `rule_nulls_in_dropped_many`.
+   - Detection: exact zeros are mostly single half hours (`zero_single_runs` vs `zero_points`), no zero run of a day or more (`zero_long_runs`), flat-lines (`flat_runs`), spikes (`spike_points` at z above 50, `spike_points_z10`).
+   - Gap start date shared by many households (`top_gap_day`, `top_gap_day_households`; smoke: 2012-10-18, 10 households).
+   - Takeaway ideas: use forward fill only for short runs; do not impute zeros blindly; benchmark is MCAR so real performance may be worse; mention that the 100-null rule is a convenience.
+6. **Shared changes not made.** None needed. Optional: a `tsf.imputation` module (the six functions) if later chapters want to reuse them; `load_panel(columns=[])` works but `columns=None` default would be clearer. Not done: the optional downstream SeasonalNaive-after-imputation check (left as exercise 4) and the model-based (ARIMA/ETS) imputer (exercise 1).
+7. **Risks.** (a) Inline expressions using `", ".join(f"...")` over dicts may need quoting fixes under Quarto. (b) `N['best_by_length']` keys are ints; fine in f-strings. (c) STL on windows clipped at series edges (short side) is still valid but less accurate; the benchmark avoids edges (positions at least 3 weeks from both ends), the real-gap table does not. (d) Spike threshold (z above 50) is arbitrary and stated as such; thresholds of 10 flag over 20,000 points. (e) The chapter says gaps of a week or more are "more severe than anything in this panel" which depends on `panel_week_runs` being 0; confirm after render. (f) The takeaways section is intentionally a placeholder line.

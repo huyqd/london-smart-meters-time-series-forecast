@@ -1,0 +1,626 @@
+---
+title: "Ensembles and forecast combination"
+---
+
+## Why this chapter
+
+- Earlier chapters each produced one forecast per window. Different models make **different mistakes**: a seasonal naive repeats last week, ETS and ARIMA smooth over many days, a regression follows a fixed calendar shape. Averaging their forecasts often beats picking one.
+- This chapter combines forecasts that **already exist**. Every run logged by chapters 03 to 12 stored its forecasts as an MLflow artifact, so we read them back and combine them. No model is refitted.
+- The hard part is not the averaging, it is **leakage**: any weight that is learned must be learned from windows *before* the window being scored. The chapter builds an expanding-window scheme that enforces this, and compares equal weights with learned weights on the same ten windows as every other chapter.
+
+```{python}
+#| label: setup
+import time
+import warnings
+
+import numpy as np
+import pandas as pd
+import plotly.graph_objects as go
+import polars as pl
+from plotly.subplots import make_subplots
+from scipy.optimize import nnls
+from scipy.stats import trim_mean
+
+from tsf import config, tracking
+from tsf.data import load_series
+from tsf.evaluation import metrics_dict, score
+from tsf.plotting import setup_plotly
+
+warnings.filterwarnings("ignore")
+setup_plotly()
+CHAPTER = "13-ensembles"
+LOG = True  # log the ensemble runs to MLflow
+CV10, SINGLE = "single-h48-cv10", "single-h48"
+KEYS = ["unique_id", "ds", "cutoff"]
+
+
+class Numbers(dict):
+    """Numbers quoted in the text. A missing key gives NaN, so a text line never crashes the render."""
+
+    def __missing__(self, key):
+        return float("nan")
+
+
+N = Numbers()
+series = load_series()
+```
+
+## Intuition
+
+- Think of five forecasters, each with an honest but different view of tomorrow. Their errors are partly the same (all miss a sudden party) and partly different (one overreacts to yesterday, one ignores it). **The shared part cannot be averaged away. The different part can.**
+- The average is therefore never worse than the typical member, and is better than the typical member by an amount that depends on how *different* the errors are. Two forecasts with identical errors give no gain. Two forecasts with unrelated errors give a large one.
+- Combining is also **insurance**. Which model is best on the next day is unknown, and the model that won the last ten days may not win the next ten. An average of reasonable models is rarely the best and rarely the worst.
+
+## The model in depth
+
+### Forecast combination
+
+Take $K$ forecasts $\hat y_{k,t}$ of the same target $y_t$. A combined forecast is a weighted sum
+
+$$\hat y_t = \sum_{k=1}^{K} w_k \, \hat y_{k,t}, \qquad w_k \ge 0, \qquad \sum_{k=1}^{K} w_k = 1 .$$
+
+- $\hat y_{k,t}$ is the forecast of member $k$ for time $t$, and $w_k$ is its weight.
+- Non-negative weights that sum to one keep the combination inside the range of the members. If every member is unbiased, so is the combination.
+- **Equal weights** are $w_k = 1/K$.
+
+### Why the average has lower variance
+
+Take two members with forecast errors $e_1 = y - \hat y_1$ and $e_2 = y - \hat y_2$. Assume both are unbiased (mean zero) with variances $\sigma_1^2$, $\sigma_2^2$ and correlation $\rho$. The error of the combination $w\hat y_1 + (1-w)\hat y_2$ is $w e_1 + (1-w) e_2$, with variance
+
+$$\operatorname{Var}\big(w e_1 + (1-w) e_2\big) = w^2 \sigma_1^2 + (1-w)^2 \sigma_2^2 + 2 w (1-w)\,\rho\,\sigma_1 \sigma_2 .$$
+
+- With equal variances $\sigma_1 = \sigma_2 = \sigma$ and $w = 1/2$ this is
+
+$$\operatorname{Var}\left(\tfrac{e_1 + e_2}{2}\right) = \frac{\sigma^2}{4}\,(2 + 2\rho) = \sigma^2\,\frac{1 + \rho}{2} .$$
+
+- For $\rho = 1$ the variance is $\sigma^2$: no gain. For $\rho = 0$ it is $\sigma^2/2$. For $\rho < 0$ it is smaller still.
+- With $K$ members of equal variance and equal pairwise correlation $\rho$ the same algebra gives
+
+$$\operatorname{Var}\left(\bar e\right) = \sigma^2\left(\frac{1}{K} + \frac{K-1}{K}\,\rho\right) .$$
+
+- As $K$ grows the first term vanishes and the variance approaches $\rho\,\sigma^2$. **More members only help until the correlation floor is reached.** What matters is *diversity*, not the count.
+- The weight that minimises the two-model variance is
+
+$$w^\star = \frac{\sigma_2^2 - \rho\,\sigma_1\sigma_2}{\sigma_1^2 + \sigma_2^2 - 2\rho\,\sigma_1\sigma_2} .$$
+
+  It gives more weight to the member with the smaller variance. It requires $\sigma_1$, $\sigma_2$ and $\rho$, which must be **estimated** from past errors. That estimation error is the subject of the next subsection.
+- A second, distribution-free fact: the absolute error is convex, so for any weights, $\text{MAE}(\hat y) \le \sum_k w_k\,\text{MAE}(\hat y_k)$. The equal-weight combination is **never worse than the average member**. It can be worse than the best member.
+
+The next chunk checks the variance formulas by simulation, for the correlations we see below.
+
+```{python}
+#| label: variance-demo
+#| tbl-cap: "Variance of the average error relative to one member's variance (sigma^2 = 1), from the formula and from 200,000 simulated draws."
+rng = np.random.default_rng(config.SEED)
+rows = []
+for rho in (0.0, 0.5, 0.8, 0.95, 1.0):
+    for K in (2, 5):
+        cov = np.full((K, K), rho) + (1 - rho) * np.eye(K)
+        draws = rng.multivariate_normal(np.zeros(K), cov, size=200_000)
+        rows.append(dict(rho=rho, K=K, formula=1 / K + (K - 1) / K * rho, simulated=draws.mean(axis=1).var()))
+var_demo = pd.DataFrame(rows)
+assert np.allclose(var_demo["formula"], var_demo["simulated"], atol=0.01)
+print(var_demo.to_markdown(index=False, floatfmt=".3f"))
+```
+
+### The forecast combination puzzle
+
+- Many studies find that the **simple average is hard to beat** by weights that are estimated from data. This is the *forecast combination puzzle*.
+- The reason is estimation error. The optimal weights depend on variances and correlations of past errors. With a short error history those estimates are noisy, and noisy weights add variance that can cancel the gain from being "optimal". Equal weights have no estimation error and a small, known bias if members really differ in quality.
+- The practical reading: start with equal weights, and let weights learn only when there is a long error history or the members differ a lot in quality.
+
+### Mean, median and trimmed mean
+
+- **Mean**: uses every member. Optimal for squared error. A single very wrong member pulls it.
+- **Median**: ignores the size of outliers. More robust when one member occasionally fails badly, but throws away information when all members are reasonable. With an even $K$ it is the mean of the two middle values.
+- **Trimmed mean** with trim fraction $\alpha$: drop the $\lfloor \alpha K \rfloor$ lowest and highest forecasts at each time step and average the rest. It sits between the mean ($\alpha = 0$) and the median ($\alpha \to 0.5$). With $\alpha = 0.2$ and fewer than five members nothing is trimmed, so it equals the mean.
+- All three combine **per time step**, so the chosen member can differ at every half hour.
+
+### Weights from past error
+
+Let $\text{MAE}_k^{(<i)}$ be member $k$'s mean absolute error over all windows before window $i$. Three ways to turn past error into weights:
+
+- **Inverse error**: $w_k \propto 1 / \text{MAE}_k^{(<i)}$. Good members get more weight, but every member keeps some. This is the Bates and Granger idea, here with absolute instead of squared error to match our headline metric.
+- **Best-$k$**: equal weights on the $k$ members with the lowest past error, zero on the rest. It is a hard version of the same idea.
+- **Stacking**: treat the member forecasts as regressors and fit
+
+$$\min_{w \ge 0} \sum_{t \in \text{past}} \Big(y_t - \sum_k w_k \hat y_{k,t}\Big)^2 ,$$
+
+  non-negative least squares (NNLS). We rescale the result to sum to one. Non-negativity is a regulariser: without it, regression on highly correlated forecasts returns large offsetting weights (one positive, one negative) that fit noise.
+
+### Doing it without leakage
+
+- A weight is a **parameter**. If it is chosen by looking at the window it will be scored on, the score is optimistic, exactly like fitting a model on the test day.
+- **Expanding window rule.** For window $i$ (cutoff $c_i$) the weights use only windows $1, \dots, i-1$. Window 1 has no history and uses equal weights. Windows here are 48 half-hours long and start where the previous one ends, so window $i-1$ is fully observed by cutoff $c_i$. No future information is used.
+- Do not use random $k$-fold cross validation to pick stacking weights: it mixes future into past.
+- The **members themselves** are already clean: each member was fit on data before its cutoff, as logged by its own chapter.
+- One leak remains and we state it. We pick the best run per family by its average MAE over **all ten** windows. That selection has seen the evaluation windows, which flatters every member and the ensemble alike. It does not change the comparison between combination rules, which all use the same members.
+
+## Assumptions and failure modes
+
+- **Members must be reasonable.** A combination of one good model and several bad ones is dragged toward the bad ones, unless weights or trimming remove them. This is why we pick the best run per family and not every run.
+- **Diversity is needed.** Members from the same family (for example several ETS variants) have highly correlated errors, so the gain is small. The members here come from different families.
+- **Weights are stationary only if the ranking of models is.** With a handful of windows the weights are noisy and may chase the last window.
+- **Cost adds up.** An ensemble costs the sum of its members, at fit time and at prediction time. We log this in `fit_seconds`.
+- **Prediction intervals do not combine by averaging the bounds.** The average of interval bounds is not an interval with the same coverage. We combine point forecasts only and log no intervals.
+
+## Implementation
+
+- No library does this for us. The combination is a few lines of `numpy` and `polars`:
+  - `tsf.tracking.latest_runs` lists the logged runs, `tsf.tracking.load_forecasts` reads one run's `forecasts.parquet` (`unique_id, ds, cutoff, y, y_hat`).
+  - [`scipy.optimize.nnls`](https://docs.scipy.org/doc/scipy/reference/generated/scipy.optimize.nnls.html) solves the stacking problem.
+  - [`scipy.stats.trim_mean`](https://docs.scipy.org/doc/scipy/reference/generated/scipy.stats.trim_mean.html) is the trimmed mean.
+  - `tsf.evaluation.score` scores each combination with the same metrics as every model, and `tsf.tracking.log_forecast_run` logs it with family `ensemble`.
+- **The members are chosen by code.** For each model family we take the logged run with the lowest MAE on `single-h48-cv10`, among chapters before this one. Families that have not logged anything are skipped, and the text below says which members were found.
+
+```{python}
+#| label: select-members
+POOL = [f for f in tracking.FAMILIES if f not in ("ensemble", "probabilistic", "conformal", "bayesian")]
+
+
+def select_members(protocol):
+    """Best run (lowest MAE) per family among chapters before this one."""
+    runs = tracking.latest_runs(protocol)
+    if runs.is_empty():
+        return runs
+    runs = runs.filter(
+        pl.col("family").is_in(POOL) & (pl.col("chapter") < CHAPTER) & pl.col("mae").is_not_null() & pl.col("mae").is_not_nan()
+    )
+    best = runs.sort("mae").group_by("family", maintain_order=True).first().sort("mae")
+    labels = best["model"].to_list()
+    best = best.with_columns(
+        pl.Series("label", [m if labels.count(m) == 1 else f"{m} ({f})" for m, f in zip(labels, best["family"])])
+    )
+    return best
+
+
+def single_day_members(members):
+    """The same (chapter, model, iteration) runs under the single-day protocol."""
+    runs = tracking.latest_runs(SINGLE)
+    if runs.is_empty():
+        return runs
+    keys = members.select("chapter", "model", "iteration", "label")
+    return runs.join(keys, on=["chapter", "model", "iteration"], how="inner")
+
+
+members_cv = select_members(CV10)
+members_single = single_day_members(members_cv) if members_cv.height else members_cv
+READY = members_cv.height >= 3 and members_single.height == members_cv.height
+families_found = members_cv["family"].to_list() if members_cv.height else []
+ml_found = any(f.startswith("ml-") for f in families_found)
+N["n_members"] = members_cv.height
+if not READY:
+    print(f"Not enough forecasts in MLflow to build an ensemble ({members_cv.height} family winners found, "
+          "need at least 3 with matching single-day runs). Render chapters 03 to 12 first. The rest of this chapter is skipped.")
+elif not ml_found:
+    print("No machine learning run (family ml-linear, ml-tree or ml-boosting) is logged yet. "
+          "The ensemble below uses the other families only; render chapter 11 and re-render this chapter to add it.")
+else:
+    print(f"{members_cv.height} members selected, including a machine learning model.")
+```
+
+```{python}
+#| label: tbl-members
+#| tbl-cap: "Ensemble members: the lowest-MAE run of each family on single-h48-cv10, among chapters before this one. fit_seconds is the total for 10 windows."
+if READY:
+    shown = members_cv.select("family", "chapter", "model", "iteration", "mae", "rmse", "fit_seconds").to_pandas()
+    print(shown.to_markdown(index=False, floatfmt=".3f"))
+```
+
+## Fit on London data
+
+### Loading the forecasts
+
+```{python}
+#| label: load-forecasts
+def load_wide(members):
+    """Join member forecasts on (unique_id, ds, cutoff). One column per member label, plus y."""
+    wide, y_ref = None, None
+    for row in members.iter_rows(named=True):
+        f = tracking.load_forecasts(row["run_id"]).select(KEYS + ["y", "y_hat"])
+        f = f.rename({"y_hat": row["label"]}).sort(KEYS)
+        if wide is None:
+            wide, y_ref = f, f["y"].to_numpy()
+            continue
+        merged = wide.join(f.rename({"y": "_y"}), on=KEYS, how="inner")
+        assert np.allclose(merged["y"].to_numpy(), merged["_y"].to_numpy()), f"target differs for {row['label']}"
+        wide = merged.drop("_y")
+    return wide.sort("cutoff", "ds")
+
+
+if READY:
+    wide_cv, wide_single = load_wide(members_cv), load_wide(members_single)
+    COLS = members_cv["label"].to_list()
+    N["n_windows"] = wide_cv["cutoff"].n_unique()
+    N["n_rows"] = wide_cv.height
+    N["rows_single"] = wide_single.height
+    assert wide_cv["cutoff"].n_unique() == config.PROTOCOLS[CV10]["n_windows"], "members disagree on the cutoffs"
+    print(wide_cv.head(3))
+```
+
+- The join keeps only the rows every member forecast. The check above stops the render if the members disagree on the target or on the number of windows, so all scores below use the same `{python} f"{N['n_rows']:,.0f}"` observations (`{python} f"{N['n_windows']:.0f}"` windows of 48 half hours).
+
+### How different are the members' errors?
+
+```{python}
+#| label: diversity
+def error_matrix(wide, cols):
+    return wide["y"].to_numpy()[:, None] - wide.select(cols).to_numpy()
+
+
+if READY:
+    E = error_matrix(wide_cv, COLS)
+    corr = np.corrcoef(E, rowvar=False)
+    off = corr[~np.eye(len(COLS), dtype=bool)]
+    N["rho_mean"], N["rho_min"], N["rho_max"] = off.mean(), off.min(), off.max()
+    # identity check: variance of the average error from the covariance matrix
+    cov = np.cov(E, rowvar=False, bias=True)
+    K = len(COLS)
+    assert np.isclose(E.mean(axis=1).var(), np.ones(K) @ cov @ np.ones(K) / K**2)
+    N["var_ratio"] = E.mean(axis=1).var() / np.diag(cov).mean()
+    stats = pd.DataFrame(
+        {"bias": E.mean(axis=0), "error_sd": E.std(axis=0), "mae": np.abs(E).mean(axis=0)}, index=COLS
+    )
+```
+
+```{python}
+#| label: fig-error-corr
+#| fig-cap: "Correlation of forecast errors between members, pooled over the 10 windows. Look for pairs near 1 (they make the same mistakes, combining them adds little) and for the lowest values (the most useful partners)."
+if READY:
+    fig = go.Figure(go.Heatmap(z=corr, x=COLS, y=COLS, zmin=0, zmax=1, colorscale="Blues", text=np.round(corr, 2),
+                               texttemplate="%{text}", colorbar=dict(title="correlation")))
+    fig.update_layout(height=480, margin=dict(l=40, r=10, t=30, b=40), yaxis=dict(autorange="reversed"))
+    fig
+```
+
+```{python}
+#| label: tbl-error-stats
+#| tbl-cap: "Error bias (mean of y minus forecast, kWh), error standard deviation (kWh) and MAE of each member over the 10 windows."
+if READY:
+    print(stats.reset_index(names="member").to_markdown(index=False, floatfmt=".3f"))
+```
+
+- The mean pairwise error correlation is `{python} f"{N['rho_mean']:.2f}"` (lowest `{python} f"{N['rho_min']:.2f}"`, highest `{python} f"{N['rho_max']:.2f}"`).
+- The variance of the equal-weight average error is `{python} f"{N['var_ratio']:.2f}"` times the average member error variance. The identity $\operatorname{Var}(\bar e) = K^{-2}\,\mathbf 1^\top \Sigma\, \mathbf 1$, with $\Sigma$ the error covariance matrix, is checked in the code. The variance formula assumes unbiased members of equal variance, which these are not exactly: look at the bias column.
+
+### Combination rules with expanding-window weights
+
+```{python}
+#| label: combine
+def weights(scheme, P_past, y_past, K, k=3):
+    """Weights for one window from past windows only. No history gives equal weights."""
+    equal = np.full(K, 1 / K)
+    if scheme == "equal" or len(y_past) == 0:
+        return equal
+    err = np.abs(P_past - y_past[:, None]).mean(axis=0)
+    if scheme == "inverse":
+        w = 1 / np.maximum(err, 1e-9)
+    elif scheme == "best-k":
+        w = np.zeros(K)
+        w[np.argsort(err)[: min(k, K)]] = 1
+    elif scheme == "nnls":
+        w, _ = nnls(P_past, y_past)
+        if w.sum() <= 0:
+            return equal
+    else:
+        raise ValueError(scheme)
+    return w / w.sum()
+
+
+def walk_forward(wide, cols, scheme, k=3):
+    """Combined forecast where each window is weighted with weights fitted on earlier windows only."""
+    P, y, cut = wide.select(cols).to_numpy(), wide["y"].to_numpy(), wide["cutoff"].to_numpy()
+    cutoffs = np.unique(cut)
+    out, W = np.empty(len(y)), []
+    for c in cutoffs:
+        now, past = cut == c, cut < c
+        w = weights(scheme, P[past], y[past], len(cols), k)
+        out[now] = P[now] @ w
+        W.append(w)
+    return out, pl.DataFrame(np.array(W), schema=cols).with_columns(cutoff=pl.Series(cutoffs))
+
+
+def combine(wide, cols, name):
+    """Return (forecast array, weights frame or None) for one combination rule."""
+    P = wide.select(cols).to_numpy()
+    if name == "Mean":
+        return P.mean(axis=1), None
+    if name == "Median":
+        return np.median(P, axis=1), None
+    if name == "TrimmedMean":
+        return trim_mean(P, 0.2, axis=1), None
+    scheme = {"InverseErrorWeights": "inverse", "BestK": "best-k", "StackingNNLS": "nnls"}[name]
+    return walk_forward(wide, cols, scheme, k=3)
+
+
+# name, iteration, needs past windows, parameters
+SPECS = [
+    ("Mean", "v1-mean", False, {"rule": "arithmetic mean"}),
+    ("Median", "v2-median", False, {"rule": "median"}),
+    ("InverseErrorWeights", "v3-inverse-error-weights", True, {"rule": "weights proportional to 1/MAE of earlier windows"}),
+    ("TrimmedMean", "v4-trimmed-mean", False, {"rule": "trimmed mean", "trim_fraction": 0.2}),
+    ("BestK", "v5-best-k", True, {"rule": "equal weights on the k lowest past MAE", "k": 3}),
+    ("StackingNNLS", "v6-stacking-nnls", True, {"rule": "non-negative least squares on earlier windows, rescaled to sum 1"}),
+]
+```
+
+```{python}
+#| label: leakage-test
+# The weights of window i must not change when later windows are altered.
+if READY:
+    cuts = np.sort(wide_cv["cutoff"].unique().to_numpy())
+    tampered = wide_cv.with_columns(
+        pl.when(pl.col("cutoff") >= pl.lit(cuts[5])).then(pl.col("y") + 10.0).otherwise(pl.col("y")).alias("y")
+    )
+    for scheme in ("inverse", "best-k", "nnls"):
+        _, w_a = walk_forward(wide_cv, COLS, scheme)
+        _, w_b = walk_forward(tampered, COLS, scheme)
+        assert np.allclose(w_a.drop("cutoff").to_numpy()[:6], w_b.drop("cutoff").to_numpy()[:6]), scheme
+    print("Weights for windows 1 to 6 are unchanged when y is altered from window 6 on: no look-ahead.")
+```
+
+- The test above changes the target from window 6 onward and checks that the weights used for windows 1 to 6 stay the same. Window 6 itself is only scored with weights from windows 1 to 5.
+
+```{python}
+#| label: build-ensembles
+def build(wide, cols, specs):
+    cv = wide
+    weights_by = {}
+    seconds = {}
+    for name, _, _, _ in specs:
+        start = time.perf_counter()
+        values, w = combine(wide, cols, name)
+        seconds[name] = time.perf_counter() - start
+        cv = cv.with_columns(pl.Series(name, values))
+        if w is not None:
+            weights_by[name] = w
+    return cv, weights_by, seconds
+
+
+if READY:
+    cv_ens, W_by, secs_cv = build(wide_cv, COLS, SPECS)
+    single_specs = [s for s in SPECS if not s[2]]
+    single_ens, _, secs_single = build(wide_single, COLS, single_specs)
+```
+
+Every combined forecast is scored with the same function as the members, on the same rows.
+
+```{python}
+#| label: score-ensembles
+if READY:
+    ENS = [s[0] for s in SPECS]
+    sc_all = score(cv_ens, COLS + ENS, series)
+    first = cv_ens["cutoff"].min()
+    sc_late = score(cv_ens.filter(pl.col("cutoff") > first), COLS + ENS, series)
+    sc_single = score(single_ens, COLS + [s[0] for s in single_specs], series)
+```
+
+### Logging to MLflow
+
+- Each rule is one run per protocol, family `ensemble`, with the member list and rule in `params`.
+- `fit_seconds` is the **sum of the members' fit seconds** plus the seconds spent combining, because an ensemble cannot be cheaper than its members.
+- On `single-h48` there is one window, so there is no history to learn weights from. Only the unweighted rules (mean, median, trimmed mean) are logged there.
+
+```{python}
+#| label: log-runs
+def log_all(cv, sc, specs, members, secs, protocol):
+    member_seconds = float(members["fit_seconds"].fill_null(0).sum())
+    member_text = ", ".join(f"{r['chapter']}/{r['model']}/{r['iteration']}" for r in members.iter_rows(named=True))
+    for name, iteration, _, extra in specs:
+        tracking.log_forecast_run(
+            protocol=protocol,
+            chapter=CHAPTER,
+            model=name,
+            family="ensemble",
+            iteration=iteration,
+            metrics=metrics_dict(sc, name),
+            params={"members": member_text, "n_members": members.height,
+                    "selection": "lowest MAE per family on single-h48-cv10", **extra},
+            fit_seconds=member_seconds + secs[name],
+            forecasts=tracking.forecast_frame(cv.select(KEYS + ["y", name]), name),
+        )
+
+
+if READY and LOG:
+    log_all(cv_ens, sc_all, SPECS, members_cv, secs_cv, CV10)
+    log_all(single_ens, sc_single, single_specs, members_single, secs_single, SINGLE)
+    print(f"Logged {len(SPECS)} runs to {CV10} and {len(single_specs)} runs to {SINGLE}.")
+```
+
+### The weights the rules chose
+
+```{python}
+#| label: fig-weights
+#| fig-cap: "Weight given to each member in each window (cutoff on the x axis). Window 1 always uses equal weights because there is no history. Look at how quickly weights concentrate on a few members, and how much they move from window to window."
+if READY:
+    names = ["InverseErrorWeights", "BestK", "StackingNNLS"]
+    fig = make_subplots(rows=3, cols=1, shared_xaxes=True, vertical_spacing=0.07, subplot_titles=names)
+    for r, nm in enumerate(names, start=1):
+        wdf = W_by[nm]
+        for j, col in enumerate(COLS):
+            fig.add_bar(x=wdf["cutoff"].to_list(), y=wdf[col].to_list(), name=col, legendgroup=col,
+                        showlegend=(r == 1), marker_color=f"hsl({int(360 * j / len(COLS))},55%,50%)", row=r, col=1)
+    fig.update_layout(barmode="stack", height=620, margin=dict(l=40, r=10, t=40, b=40))
+    fig.update_yaxes(title_text="weight")
+    fig
+```
+
+## Results
+
+### Per-window errors
+
+```{python}
+#| label: fig-window-mae
+#| fig-cap: "MAE of each window (kWh) for the members (thin lines) and four combination rules (thick lines). Look for windows where one member is far above the rest and whether the combinations stay in the lower group."
+if READY:
+    per_window = (
+        cv_ens.with_columns([(pl.col(c) - pl.col("y")).abs().alias(c) for c in COLS + ENS])
+        .group_by("cutoff").agg([pl.col(c).mean() for c in COLS + ENS]).sort("cutoff")
+    )
+    fig = go.Figure()
+    for c in COLS:
+        fig.add_scatter(x=per_window["cutoff"].to_list(), y=per_window[c].to_list(), name=c, mode="lines+markers", line=dict(width=1))
+    for c, dash in zip(["Mean", "Median", "InverseErrorWeights", "StackingNNLS"], ["solid", "dot", "dash", "dashdot"]):
+        fig.add_scatter(x=per_window["cutoff"].to_list(), y=per_window[c].to_list(), name=c, mode="lines", line=dict(width=3, dash=dash))
+    fig.update_layout(height=430, xaxis_title="window cutoff", yaxis_title="MAE (kWh)", margin=dict(l=40, r=10, t=30, b=40))
+    fig
+```
+
+```{python}
+#| label: fig-overlay
+#| fig-cap: "Actual use, the best member and the equal-weight mean over the 10 test days (480 half hours, full resolution). Look at the peaks: where the members disagree, the mean lies between them."
+if READY:
+    best_member = COLS[int(np.argmin([stats.loc[c, "mae"] for c in COLS]))]
+    d = cv_ens.sort("ds")
+    fig = go.Figure()
+    fig.add_scatter(x=d["ds"].to_list(), y=d["y"].to_list(), name="actual", line=dict(width=1.5, color="black"))
+    fig.add_scatter(x=d["ds"].to_list(), y=d[best_member].to_list(), name=f"best member ({best_member})", line=dict(width=1))
+    fig.add_scatter(x=d["ds"].to_list(), y=d["Mean"].to_list(), name="Mean", line=dict(width=1.5))
+    fig.update_layout(height=380, xaxis_title="time", yaxis_title="kWh per half hour", margin=dict(l=40, r=10, t=30, b=40))
+    fig
+```
+
+### Tables read from MLflow
+
+```{python}
+#| label: results
+def results(protocol, members):
+    runs = tracking.latest_runs(protocol)
+    ref = (pl.col("chapter") == "03-baselines") & (pl.col("iteration") == "v2-weekly-s336")
+    keep = (pl.col("chapter") == CHAPTER) | pl.col("run_id").is_in(members["run_id"].to_list()) | ref
+    cols = ["chapter", "family", "model", "iteration", "mae", "rmse", "mase", "smape", "fit_seconds"]
+    return runs.filter(keep).select(cols).sort("mae").to_pandas()
+
+
+if READY:
+    res_single, res_cv10 = results(SINGLE, members_single), results(CV10, members_cv)
+```
+
+```{python}
+#| label: tbl-results-cv10
+#| tbl-cap: "Ensembles (chapter 13) next to their members and the weekly seasonal naive on 10 daily windows (single-h48-cv10), sorted by MAE. For ensembles fit_seconds is the sum over the members plus the combination."
+if READY:
+    print(res_cv10.to_markdown(index=False, floatfmt=".3f", missingval="-"))
+```
+
+```{python}
+#| label: tbl-results-single
+#| tbl-cap: "The same on the single test day (single-h48). Only the rules without learned weights are available here: weights need earlier windows."
+if READY:
+    print(res_single.to_markdown(index=False, floatfmt=".3f", missingval="-"))
+```
+
+For a fair comparison of learned weights, which cannot be learned for window 1, the next table scores the members and all rules on **windows 2 to 10 only**.
+
+```{python}
+#| label: tbl-results-late
+#| tbl-cap: "MAE and RMSE on windows 2 to 10 of single-h48-cv10 (the windows for which the weighted rules have history), members and ensembles, sorted by MAE. Computed from the logged forecasts, not logged separately."
+if READY:
+    late = (
+        sc_late.filter(pl.col("metric").is_in(["mae", "rmse"])).pivot(on="metric", index="model", values="value").sort("mae")
+    )
+    late = late.with_columns(kind=pl.when(pl.col("model").is_in(ENS)).then(pl.lit("ensemble")).otherwise(pl.lit("member")))
+    print(late.select("kind", "model", "mae", "rmse").to_pandas().to_markdown(index=False, floatfmt=".3f"))
+```
+
+### Numbers for the text
+
+```{python}
+#| label: numbers
+if READY:
+    mae_all = {r["model"]: r["value"] for r in sc_all.filter(pl.col("metric") == "mae").iter_rows(named=True)}
+    mae_late = {r["model"]: r["value"] for r in sc_late.filter(pl.col("metric") == "mae").iter_rows(named=True)}
+    mem_mae = {c: mae_all[c] for c in COLS}
+    best_member = min(mem_mae, key=mem_mae.get)
+    worst_member = max(mem_mae, key=mem_mae.get)
+    ens_mae = {e: mae_all[e] for e in ENS}
+    best_ens = min(ens_mae, key=ens_mae.get)
+    pct = lambda a, b: 100 * (1 - a / b)  # positive when a is lower than b
+    N["best_member"], N["best_member_mae"] = best_member, mem_mae[best_member]
+    N["worst_member"], N["worst_member_mae"] = worst_member, mem_mae[worst_member]
+    N["avg_member_mae"] = float(np.mean(list(mem_mae.values())))
+    N["best_ens"], N["best_ens_mae"] = best_ens, ens_mae[best_ens]
+    N["gain_best_ens"] = pct(ens_mae[best_ens], mem_mae[best_member])
+    N["mean_mae"], N["median_mae"] = ens_mae["Mean"], ens_mae["Median"]
+    N["gain_mean"] = pct(ens_mae["Mean"], mem_mae[best_member])
+    N["gain_mean_vs_avg"] = pct(ens_mae["Mean"], N["avg_member_mae"])
+    assert ens_mae["Mean"] <= N["avg_member_mae"] + 1e-12  # convexity of the absolute error
+    for nm, key in [("InverseErrorWeights", "inv"), ("TrimmedMean", "trim"), ("BestK", "bestk"), ("StackingNNLS", "nnls")]:
+        N[f"{key}_mae"] = ens_mae[nm]
+        N[f"{key}_late"] = mae_late[nm]
+    N["mean_late"], N["median_late"] = mae_late["Mean"], mae_late["Median"]
+    best_late = min(COLS, key=lambda c: mae_late[c])
+    N["best_member_late"], N["best_member_late_mae"] = best_late, mae_late[best_late]
+    late_ens = {e: mae_late[e] for e in ENS}
+    N["best_ens_late"] = min(late_ens, key=late_ens.get)
+    N["best_ens_late_mae"] = late_ens[N["best_ens_late"]]
+    N["n_ens_beat_best"] = sum(v < mem_mae[best_member] for v in ens_mae.values())
+    N["n_ens_beat_best_late"] = sum(v < mae_late[best_late] for v in late_ens.values())
+    N["n_rules"] = len(ENS)
+    # window by window: how often does Mean beat the best member?
+    wins = (per_window["Mean"].to_numpy() < per_window[best_member].to_numpy()).sum()
+    N["mean_wins"] = int(wins)
+    N["mean_worst_ratio"] = float((per_window["Mean"].to_numpy() / per_window.select(COLS).to_numpy().min(axis=1)).max())
+    # single day
+    single_mae = {r["model"]: r["value"] for r in sc_single.filter(pl.col("metric") == "mae").iter_rows(named=True)}
+    N["single_mean_mae"] = single_mae["Mean"]
+    N["single_best_member"] = min(COLS, key=lambda c: single_mae[c])
+    N["single_best_member_mae"] = single_mae[N["single_best_member"]]
+    ref = res_cv10.loc[(res_cv10.chapter == "03-baselines") & (res_cv10.iteration == "v2-weekly-s336"), "mae"]
+    N["sn_mae"] = float(ref.iloc[0]) if len(ref) else float("nan")
+    N["weights_nnls_last"] = ", ".join(
+        f"{c} {W_by['StackingNNLS'][c][-1]:.2f}" for c in COLS if W_by["StackingNNLS"][c][-1] > 0.005
+    )
+```
+
+- Best member over 10 windows: **`{python} N['best_member']`**, MAE `{python} f"{N['best_member_mae']:.3f}"`. Worst member: `{python} N['worst_member']` (`{python} f"{N['worst_member_mae']:.3f}"`). Average member MAE: `{python} f"{N['avg_member_mae']:.3f}"`.
+- **Equal-weight mean:** MAE `{python} f"{N['mean_mae']:.3f}"`. Relative to the best member this is `{python} f"{N['gain_mean']:+.1f}"`% (positive means the ensemble has lower MAE), and relative to the average member `{python} f"{N['gain_mean_vs_avg']:+.1f}"`%. The mean has a lower MAE than the best member in `{python} N['mean_wins']` of `{python} f"{N['n_windows']:.0f}"` windows.
+- **Median:** `{python} f"{N['median_mae']:.3f}"`. **Trimmed mean:** `{python} f"{N['trim_mae']:.3f}"`.
+- **Learned weights**, with window 1 on equal weights: inverse error `{python} f"{N['inv_mae']:.3f}"`, best-3 `{python} f"{N['bestk_mae']:.3f}"`, stacking `{python} f"{N['nnls_mae']:.3f}"`.
+- **Best combination rule:** `{python} N['best_ens']` with MAE `{python} f"{N['best_ens_mae']:.3f}"`, `{python} f"{N['gain_best_ens']:+.1f}"`% against the best member. `{python} N['n_ens_beat_best']` of the `{python} N['n_rules']` rules have a lower MAE than the best member.
+- **Windows 2 to 10 only** (where learned weights have history): best member is `{python} N['best_member_late']` (`{python} f"{N['best_member_late_mae']:.3f}"`), best rule is `{python} N['best_ens_late']` (`{python} f"{N['best_ens_late_mae']:.3f}"`); mean `{python} f"{N['mean_late']:.3f}"`, inverse error `{python} f"{N['inv_late']:.3f}"`, best-3 `{python} f"{N['bestk_late']:.3f}"`, stacking `{python} f"{N['nnls_late']:.3f}"`.
+- **Single test day:** the mean has MAE `{python} f"{N['single_mean_mae']:.3f}"` against `{python} f"{N['single_best_member_mae']:.3f}"` for the best member on that day (`{python} N['single_best_member']`). As in earlier chapters, decide on the 10 windows.
+- Weekly seasonal naive reference on the 10 windows: `{python} f"{N['sn_mae']:.3f}"`.
+- Last-window stacking weights: `{python} N['weights_nnls_last']`.
+
+### Combining variants inside one family
+
+A cheap side experiment: the exponential smoothing chapter logged eight iterations. Does averaging the good ones help? The rule is programmatic: keep ETS iterations whose MAE is below the weekly seasonal naive's on `single-h48-cv10`.
+
+```{python}
+#| label: within-family
+#| tbl-cap: "Equal-weight mean of the ETS iterations from chapter 04 that beat the weekly seasonal naive, against each of them (single-h48-cv10). Not logged to MLflow."
+if READY:
+    ets = tracking.latest_runs(CV10, "04-exponential-smoothing")
+    sn = float(N["sn_mae"])
+    pick = ets.filter(pl.col("mae") < sn).sort("mae") if ets.height and sn == sn else ets.head(0)
+    if pick.height >= 2:
+        pick = pick.with_columns(pl.col("iteration").alias("label"))
+        w_ets = load_wide(pick)
+        w_ets = w_ets.with_columns(pl.Series("ETS mean", w_ets.select(pick["label"].to_list()).to_numpy().mean(axis=1)))
+        sc_ets = score(w_ets, pick["label"].to_list() + ["ETS mean"], series)
+        ets_mae = {r["model"]: r["value"] for r in sc_ets.filter(pl.col("metric") == "mae").iter_rows(named=True)}
+        print(pd.DataFrame({"model": list(ets_mae), "mae": list(ets_mae.values())}).sort_values("mae").to_markdown(index=False, floatfmt=".3f"))
+        N["ets_n"], N["ets_mean_mae"] = pick.height, ets_mae["ETS mean"]
+        N["ets_best_mae"] = min(v for k, v in ets_mae.items() if k != "ETS mean")
+    else:
+        print("Fewer than two ETS iterations beat the weekly seasonal naive; nothing to combine.")
+```
+
+- The mean of `{python} f"{N['ets_n']:.0f}"` ETS iterations has MAE `{python} f"{N['ets_mean_mae']:.3f}"`, against `{python} f"{N['ets_best_mae']:.3f}"` for the best single iteration. These variants share one model family, so their errors are expected to be highly correlated (see the correlation figure for cross-family values).
+
+## Exercises
+
+1. Replace the inverse-error weights with inverse **squared** error (the original Bates and Granger weights). Does the ranking of rules change?
+2. Add a **rolling** history (the last 3 windows only) instead of the expanding one. When would this help?
+3. Remove the best member from the pool and recompute the mean. How much of the ensemble's accuracy depended on that one member?
+4. Add a deliberately bad member (for example the daily seasonal naive from chapter 03). Compare the mean, the median and the trimmed mean.
+5. Run the same combination on the `block7-h48` runs of a later chapter. Do weights learned on one household generalise to the others?
+
+## Further reading
+
+- Hyndman & Athanasopoulos, [*Forecasting: Principles and Practice* (3rd ed.), Section 13.8 on combining forecasts](https://otexts.com/fpp3/combinations.html)
+- Bates & Granger (1969), *The combination of forecasts*, Operational Research Quarterly.
+- Smith & Wallis (2009), *A simple explanation of the forecast combination puzzle*, Oxford Bulletin of Economics and Statistics.
+- Timmermann (2006), *Forecast combinations*, Handbook of Economic Forecasting.
+- Makridakis et al., *The M4 competition: results, findings, conclusion and way forward*: most top entries were combinations.
