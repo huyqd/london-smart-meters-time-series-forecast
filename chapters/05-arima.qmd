@@ -38,6 +38,11 @@ series = load_series()
 y = series["y"].to_numpy()
 M = config.SEASON_LENGTH
 WINDOW = 8 * config.WEEK_LENGTH  # training window used for every ARIMA fit, see Implementation
+
+
+def md(df, **kw):
+    """Markdown table with NaN shown as a dash (tabulate only treats None as missing)."""
+    return df.astype(object).where(df.notna(), None).to_markdown(missingval="-", **kw)
 ```
 
 ## Intuition
@@ -203,7 +208,7 @@ N["win16_s"], N["win8_s"] = win.loc[win.weeks == 16, "fit_seconds"].iloc[0], win
 
 ## Fit on London data
 
-Seven variants, in the order a modeller would try them: plain AR, a differenced ARMA, three hand-specified seasonal models, and two automatic searches. Each is an iteration in MLflow.
+Six variants, in the order a modeller would try them: plain AR, a differenced ARMA, two hand-specified seasonal models and two automatic searches. Each is an iteration in MLflow.
 
 ```{python}
 #| label: variants
@@ -225,36 +230,227 @@ VARIANTS = [
     arima("ARIMA212", "v2-arima-212", (2, 1, 2)),
     arima("SARIMA201_111", "v3-sarima-201-111-s48", (2, 0, 1), (1, 1, 1), M),
     arima("SARIMA200_011", "v4-sarima-200-011-s48", (2, 0, 0), (0, 1, 1), M),
-    arima("SARIMA103_111", "v5-sarima-103-111-s48", (1, 0, 3), (1, 1, 1), M),
-    auto("AutoARIMA", "v6-auto-s48"),
-    auto("AutoARIMA_D1", "v7-auto-d1-s48", D=1),
+    auto("AutoARIMA", "v5-auto-s48"),
+    auto("AutoARIMA_D1", "v6-auto-d1-s48", D=1),
 ]
 run_single = run_statsforecast(series, VARIANTS, protocol="single-h48", chapter=CHAPTER, family="arima")
 run_cv10 = run_statsforecast(series, VARIANTS, protocol="single-h48-cv10", chapter=CHAPTER, family="arima")
 N["fit_cv10"] = f"{sum(run_cv10.seconds.values()):.0f}"
-N["failures"] = {**run_single.failures, **run_cv10.failures}
+N["n_failures"] = len(run_single.failures) + len(run_cv10.failures)
 ```
 
-- Fitting all seven variants on ten windows took `{python} N['fit_cv10']` seconds in total.
+- Fitting all six variants on ten windows took `{python} N['fit_cv10']` seconds in total, with `{python} N['n_failures']` failed fits.
 
-### What the best hand-specified model learned
+### What the simplest seasonal model learned
 
 ```{python}
 #| label: coefficients
-#| tbl-cap: "Estimated coefficients of ARIMA(2,0,1)(1,1,1)[48] fitted on the latest 8 weeks."
-fit_sf = StatsForecast(models=[ARIMA(order=(2, 0, 1), seasonal_order=(1, 1, 1), season_length=M, alias="m")], freq=config.FREQ)
-fit_sf.fit(df=series.tail(WINDOW))
-mdl = fit_sf.fitted_[0, 0].model_
+#| tbl-cap: "Estimated coefficients of ARIMA(2,0,1)(1,1,1)[48] (variant v3) fitted on the latest 8 weeks."
+def fit_model(estimator, data=None):
+    sf = StatsForecast(models=[estimator], freq=config.FREQ)
+    sf.fit(df=series.tail(WINDOW) if data is None else data)
+    return sf.fitted_[0, 0].model_
+
+
+mdl = fit_model(ARIMA(order=(2, 0, 1), seasonal_order=(1, 1, 1), season_length=M, alias="m"))
 coef = pd.DataFrame({"term": list(mdl["coef"].keys()), "estimate": list(mdl["coef"].values())})
 coef["std_error"] = np.sqrt(np.diag(mdl["var_coef"]))
 coef["z"] = coef["estimate"] / coef["std_error"]
 print(coef.to_markdown(index=False, floatfmt=".3f"))
-N["sma1"] = float(mdl["coef"]["sma1"])
-N["ar1"], N["ar2"], N["ma1"] = (float(mdl["coef"][k]) for k in ("ar1", "ar2", "ma1"))
+N["sma1"], N["sar1"] = float(mdl["coef"]["sma1"]), float(mdl["coef"]["sar1"])
+N["sar1_z"] = float(coef.loc[coef.term == "sar1", "z"].iloc[0])
 N["gamma_equiv"] = 1 + N["sma1"]
 ```
 
-::: {.callout-warning}
-## Work in progress
-This chapter stops here. Still to come: the results tables (read from MLflow, next to the baselines and ETS), residual diagnostics, takeaways, exercises and further reading. The variants above are already fitted and logged.
-:::
+- The seasonal MA coefficient is $\Theta_1 =$ `{python} f"{N['sma1']:.2f}"`, very close to $-1$ (z-score of about `{python} f"{abs(coef.loc[coef.term == 'sma1', 'z'].iloc[0]):.0f}"`). As in the model section, this means the seasonal pattern is an **exponentially weighted average of many past days**, with weight about $1 + \Theta_1 =$ `{python} f"{N['gamma_equiv']:.2f}"` on the newest day. This is the same idea as the small seasonal smoothing parameter of the Holt-Winters models in the ETS chapter.
+- The seasonal AR coefficient is small (`{python} f"{N['sar1']:.3f}"`, z-score `{python} f"{N['sar1_z']:.1f}"`): it adds little. That is why the simpler variant v4 drops it.
+
+### Two fits that go wrong
+
+```{python}
+#| label: failure-demo
+#| tbl-cap: "Two specifications that look reasonable but misbehave on this data. Neither is logged to MLflow."
+bad = ARIMA(order=(1, 0, 3), seasonal_order=(1, 1, 1), season_length=M, alias="bad")
+m_bad = fit_model(bad)
+cv_bad = StatsForecast(models=[bad], freq=config.FREQ).cross_validation(
+    df=series, h=config.H, n_windows=1, step_size=config.STEP_SIZE, input_size=WINDOW
+)
+mae_bad = float(score_wide(score(cv_bad, ["bad"], series)).row(0, named=True)["mae"])
+
+weekly = []
+for weeks in (8, 16):
+    start = time.perf_counter()
+    cv_w = StatsForecast(
+        models=[ARIMA(order=(2, 0, 1), seasonal_order=(1, 1, 1), season_length=config.WEEK_LENGTH, alias="w")], freq=config.FREQ
+    ).cross_validation(df=series, h=config.H, n_windows=1, step_size=config.STEP_SIZE, input_size=weeks * config.WEEK_LENGTH)
+    weekly.append(dict(case=f"SARIMA(2,0,1)(1,1,1)[336], {weeks} weeks", fit_seconds=time.perf_counter() - start,
+                       mae=float(score_wide(score(cv_w, ["w"], series)).row(0, named=True)["mae"]), loglik=np.nan))
+failed = pd.DataFrame(
+    [dict(case="SARIMA(1,0,3)(1,1,1)[48], 8 weeks", fit_seconds=np.nan, mae=mae_bad, loglik=float(m_bad["loglik"]))] + weekly
+)
+print(md(failed, index=False, floatfmt=".3f"))
+N["bad_nan"] = bool(np.isnan(m_bad["loglik"]))
+N["bad_mae"] = mae_bad
+N["w8_mae"], N["w16_mae"] = weekly[0]["mae"], weekly[1]["mae"]
+N["w8_s"], N["w16_s"] = weekly[0]["fit_seconds"], weekly[1]["fit_seconds"]
+_single = tracking.latest_runs("single-h48", chapter=CHAPTER)
+N["s_best_daily"] = float(_single["mae"].min())  # best logged ARIMA variant on the single test day
+```
+
+- **A forecast can look fine while the fit failed.** The specification $(1,0,3)(1,1,1)_{48}$ (the second model of the earlier version of this chapter) returns a likelihood of `{python} "NaN" if N['bad_nan'] else "a finite value"` on the 8-week window, so its parameters are not a proper maximum likelihood fit. Its single-day MAE is still `{python} f"{N['bad_mae']:.3f}"`, in line with working models. Always check that the likelihood and information criteria are finite before trusting a fit, and do not rank models on a single day.
+- **A weekly seasonal period is expensive, and one day cannot tell whether it pays off.** With period 336 the same model scores MAE `{python} f"{N['w8_mae']:.3f}"` (8-week window) and `{python} f"{N['w16_mae']:.3f}"` (16-week window) on the test day, close to the daily-period variants on that day (best: `{python} f"{N['s_best_daily']:.3f}"`). But each fit takes `{python} f"{N['w8_s']:.0f}"` to `{python} f"{N['w16_s']:.0f}"` seconds, about `{python} f"{N['w8_s'] / N['win8_s']:.0f}"` times the daily model, so ten windows would take about `{python} f"{10 * N['w8_s'] / 60:.0f}"` minutes for this one variant. We keep the daily period to stay within the time budget, and we do not claim that weekly ARIMA is worse.
+
+### Which orders did the automatic search choose?
+
+```{python}
+#| label: auto-orders
+rows = []
+for name, est in [("AutoARIMA (v5)", AutoARIMA(season_length=M, approximation=True, alias="a")),
+                  ("AutoARIMA, D=1 (v6)", AutoARIMA(season_length=M, approximation=True, D=1, alias="a"))]:
+    start = time.perf_counter()
+    m_auto = fit_model(est)
+    p, q, P, Q, _, d, D = m_auto["arma"]
+    rows.append(dict(search=name, selected=f"({p},{d},{q})({P},{D},{Q})[{M}]", d=d, D=D, aicc=float(m_auto["aicc"]),
+                     fit_seconds=time.perf_counter() - start))
+m_hand = fit_model(ARIMA(order=(2, 0, 0), seasonal_order=(0, 1, 1), season_length=M, alias="h"))
+rows.append(dict(search="Hand-picked v4", selected=f"(2,0,0)(0,1,1)[{M}]", d=0, D=1, aicc=float(m_hand["aicc"]), fit_seconds=np.nan))
+orders = pd.DataFrame(rows)
+N["auto_default"], N["auto_d1"] = orders.selected.iloc[0], orders.selected.iloc[1]
+N["auto_D"] = int(orders.D.iloc[0])
+```
+
+```{python}
+#| label: tbl-auto-orders
+#| tbl-cap: "Orders chosen by the two AutoARIMA searches on the latest 8 weeks, and their AICc. AICc is only comparable between models with the same d and D."
+print(md(orders, index=False, floatfmt=".1f"))
+```
+
+- The default search picked `{python} N['auto_default']`, with seasonal differencing $D =$ `{python} N['auto_D']`. This follows the `nsdiffs` advice from earlier. Forcing $D=1$ gives `{python} N['auto_d1']`.
+- **AICc cannot choose between these.** Differencing changes the data the likelihood is computed on, so the AICc of a $D=0$ model and a $D=1$ model are not comparable. The search can only compare models within one $D$, and $D$ itself comes from a test.
+
+## Results
+
+Read back from MLflow, next to the best baseline and ETS models from the earlier chapters.
+
+```{python}
+#| label: results
+def results(protocol):
+    runs = tracking.latest_runs(protocol)
+    ref = (
+        ((pl.col("chapter") == "03-baselines") & (pl.col("model") == "SeasonalNaive"))
+        | ((pl.col("chapter") == "04-exponential-smoothing") & (pl.col("iteration") == "v4-ana-s48"))
+    )
+    runs = runs.filter((pl.col("chapter") == CHAPTER) | ref)
+    cols = ["chapter", "model", "iteration", "mae", "rmse", "mase", "smape", "coverage_80", "fit_seconds"]
+    return runs.select(cols).sort("mae").to_pandas()
+
+
+res_single, res_cv10 = results("single-h48"), results("single-h48-cv10")
+res_cv10_all = tracking.latest_runs("single-h48-cv10").select("chapter", "iteration", "mae").to_pandas()
+```
+
+```{python}
+#| label: tbl-results-single
+#| tbl-cap: "ARIMA variants with reference models on the single test day (single-h48), sorted by MAE."
+print(res_single.to_markdown(index=False, floatfmt=".3f"))
+```
+
+```{python}
+#| label: tbl-results-cv10
+#| tbl-cap: "The same models averaged over 10 daily windows (single-h48-cv10), sorted by MAE. fit_seconds is the total for 10 windows."
+print(res_cv10.to_markdown(index=False, floatfmt=".3f"))
+```
+
+```{python}
+#| label: numbers
+def get(df, chapter, iteration, col):
+    return float(df.loc[(df.chapter == chapter) & (df.iteration == iteration), col].iloc[0])
+
+
+A, B, E = CHAPTER, "03-baselines", "04-exponential-smoothing"
+arima_rows = res_cv10[res_cv10.chapter == A]
+best = arima_rows.loc[arima_rows["mae"].idxmin()]
+N["best_it"], N["best_mae"], N["best_rmse"] = best["iteration"], best["mae"], best["rmse"]
+N["best_cov"] = best["coverage_80"]
+N["sn_mae"], N["sn_rmse"] = get(res_cv10, B, "v2-weekly-s336", "mae"), get(res_cv10, B, "v2-weekly-s336", "rmse")
+N["ets_mae"], N["ets_rmse"] = get(res_cv10, E, "v4-ana-s48", "mae"), get(res_cv10, E, "v4-ana-s48", "rmse")
+pct = lambda a, b: 100 * (1 - a / b)
+N["gain_sn"], N["gain_ets"], N["gain_ets_rmse"] = pct(N["best_mae"], N["sn_mae"]), pct(N["best_mae"], N["ets_mae"]), pct(N["best_rmse"], N["ets_rmse"])
+N["v1_mae"], N["v2_mae"] = get(res_cv10, A, "v1-ar2", "mae"), get(res_cv10, A, "v2-arima-212", "mae")
+N["v3_mae"], N["v4_mae"] = get(res_cv10, A, "v3-sarima-201-111-s48", "mae"), get(res_cv10, A, "v4-sarima-200-011-s48", "mae")
+N["v5_mae"], N["v6_mae"] = get(res_cv10, A, "v5-auto-s48", "mae"), get(res_cv10, A, "v6-auto-d1-s48", "mae")
+N["v5_s"], N["v6_s"] = get(res_cv10, A, "v5-auto-s48", "fit_seconds"), get(res_cv10, A, "v6-auto-d1-s48", "fit_seconds")
+N["v3_s"], N["v4_s"] = get(res_cv10, A, "v3-sarima-201-111-s48", "fit_seconds"), get(res_cv10, A, "v4-sarima-200-011-s48", "fit_seconds")
+N["extra_terms"] = 100 * (N["v3_mae"] / N["v4_mae"] - 1)  # how much worse (+) v3 is than v4 in MAE
+N["ha_mae"] = float(tracking.latest_runs("single-h48-cv10", chapter=B).filter(pl.col("model") == "HistoricAverage")["mae"][0])
+N["ets_flat_mae"] = get(res_cv10_all, E, "v1-ses", "mae")
+N["sn_daily_mae"] = get(res_cv10_all, B, "v1-daily-s48", "mae")
+N["s_best_mae"] = float(res_single[res_single.chapter == A]["mae"].min())
+N["s_sn_mae"] = get(res_single, B, "v2-weekly-s336", "mae")
+N["s_loss"] = 100 * (N["s_best_mae"] / N["s_sn_mae"] - 1)
+```
+
+- **Seasonal differencing is what matters.** Without it, AR(2) and ARIMA(2,1,2) reach MAE `{python} f"{N['v1_mae']:.3f}"` and `{python} f"{N['v2_mae']:.3f}"` over 10 windows: better than the flat-forecast ETS models (`{python} f"{N['ets_flat_mae']:.3f}"`) but worse than the historic average from the baselines chapter (`{python} f"{N['ha_mae']:.3f}"`). The seasonal models in the ARIMA family score `{python} f"{N['v4_mae']:.3f}"` (v4) to `{python} f"{N['v3_mae']:.3f}"` (v3), about `{python} f"{100 * N['v4_mae'] / N['v1_mae']:.0f}"`% of the non-seasonal error.
+- **The best variant is `{python} N['best_it']`**: MAE `{python} f"{N['best_mae']:.3f}"`, RMSE `{python} f"{N['best_rmse']:.3f}"`. That is `{python} f"{N['gain_sn']:.0f}"`% lower MAE than the weekly seasonal naive (`{python} f"{N['sn_mae']:.3f}"`).
+- **ARIMA edges out ETS, narrowly.** Against the best ETS model (MAE `{python} f"{N['ets_mae']:.3f}"`) the gain is `{python} f"{N['gain_ets']:.0f}"`% in MAE and `{python} f"{N['gain_ets_rmse']:.0f}"`% in RMSE. Both are seasonal smoothing models in disguise (see the coefficient section), so a small gap is expected.
+- **Extra terms did not help.** The richer model v3 (two more terms) has MAE `{python} f"{N['extra_terms']:.1f}"`% higher than the simple v4. Its total fit time was `{python} f"{N['v3_s']:.0f}"` s against `{python} f"{N['v4_s']:.0f}"` s for v4, so more terms did not mean a slower fit here: optimiser iterations, not term count, drove the cost. Start with the simplest seasonal specification.
+- **Automatic search lost, and cost more.** Default AutoARIMA (v5, MAE `{python} f"{N['v5_mae']:.3f}"`) chose no seasonal differencing and scores worse than the daily seasonal naive (`{python} f"{N['sn_daily_mae']:.3f}"`). With $D=1$ forced (v6, `{python} f"{N['v6_mae']:.3f}"`) it still trails the hand-picked models, and takes `{python} f"{N['v6_s']:.0f}"` s against `{python} f"{N['v4_s']:.0f}"` s for v4.
+- **The single-day ranking differs again.** On the one test day the best ARIMA (MAE `{python} f"{N['s_best_mae']:.3f}"`) is `{python} f"{N['s_loss']:.0f}"`% worse than the weekly seasonal naive (`{python} f"{N['s_sn_mae']:.3f}"`); over 10 windows it is better. Another reminder to decide on `single-h48-cv10`.
+- **Intervals:** the best variant's nominal 80% intervals covered `{python} f"{100 * N['best_cov']:.0f}"`% of points over 10 windows, close to nominal.
+
+## Diagnostics
+
+Residuals of the simplest seasonal model (v4) on the latest 8 weeks. The first 48 residuals are dropped because the seasonal difference has no earlier day to subtract.
+
+```{python}
+#| label: diagnostics
+m4 = fit_model(ARIMA(order=(2, 0, 0), seasonal_order=(0, 1, 1), season_length=M, alias="v4"))
+resid = np.asarray(m4["residuals"])[M:]
+a = acf(resid, nlags=M, fft=True)
+n_params = 3  # ar1, ar2, sma1
+lb = acorr_ljungbox(resid, lags=[10, M], model_df=n_params)
+lb.index.name = "lags"
+N["res_n"], N["res_std"] = f"{len(resid):,}", f"{resid.std():.3f}"
+N["acf1"], N["acf48"] = f"{a[1]:.2f}", f"{a[M]:.2f}"
+N["lb10"], N["lb48"] = float(lb.loc[10, "lb_pvalue"]), float(lb.loc[M, "lb_pvalue"])
+sn_resid_acf1 = 0.48  # lag 1 autocorrelation of the baseline residuals, from the baselines chapter
+```
+
+```{python}
+#| label: fig-residuals
+#| fig-cap: "Residual diagnostics of SARIMA(2,0,0)(0,1,1)[48] over its 8-week training window. Compare the autocorrelation panel with the baseline and ETS chapters: the bars at the early lags are now inside the band."
+plot_residuals_diagnostic(residuals=resid, time=series["ds"].to_numpy()[-len(resid):], nlags=100, width=1000, height=600)
+```
+
+```{python}
+#| label: tbl-ljungbox
+#| tbl-cap: "Ljung-Box test on the residuals of v4, with degrees of freedom reduced by the 3 estimated ARMA parameters."
+print(lb.reset_index().to_markdown(index=False, floatfmt=".4g"))
+```
+
+- **The short-term autocorrelation is gone.** Lag 1 autocorrelation of the residuals is `{python} N['acf1']`, against 0.48 for the seasonal naive and ETS residuals. Lag 48 is `{python} N['acf48']`. This is the improvement ARIMA was meant to deliver.
+- **The test is mostly satisfied.** Ljung-Box p-values are `{python} f"{N['lb10']:.3f}"` at 10 lags (a mild rejection) and `{python} f"{N['lb48']:.2f}"` at 48 lags (no rejection). With `{python} N['res_n']` residuals even small leftover structure is detectable, and the 10-lag result is not large.
+- **What is left:** the errors are not explained by temperature, holidays or the weekly cycle. The regression chapter adds temperature, and dynamic regression combines it with ARIMA errors.
+- **Caveat:** these residuals are in-sample, one step ahead, on the training window. The forecast errors in the table above are 1 to 48 steps ahead on unseen days.
+
+## Takeaways
+
+- ARIMA fixes what ETS and the baselines left behind: short-term autocorrelation. Lag 1 autocorrelation of the residuals falls from 0.48 to `{python} N['acf1']`.
+- **The seasonal difference does the heavy lifting.** Non-seasonal ARIMA scores MAE about `{python} f"{N['v1_mae']:.2f}"`; seasonal variants score `{python} f"{N['v4_mae']:.2f}"` to `{python} f"{N['v3_mae']:.2f}"`.
+- The best ARIMA beats the best ETS by only `{python} f"{N['gain_ets']:.0f}"`% in MAE. Seasonal ARIMA with $\Theta_1 \approx -1$ is a close relative of seasonal exponential smoothing.
+- **Do not trust automation here.** `nsdiffs` advised no seasonal difference, AutoARIMA followed it and lost, and AICc cannot compare models with different differencing. Choose $D$ from the forecast results, not from the test.
+- **Check the fit, not just the forecast.** One specification returned a NaN likelihood and still produced a competitive-looking MAE.
+- Keep the seasonal period at 48 and the training window short (8 weeks). Fit cost rises quickly with the period and the window length (66 to 80 seconds per fit at period 336, against about 5 seconds at period 48).
+- In practice: start from $(2,0,0)(0,1,1)_{m}$ for strongly seasonal series with one cycle, look at the residual ACF, and add terms only if it shows structure.
+
+## Exercises
+
+1. Fit $(0,0,0)(0,1,1)_{48}$ with no non-seasonal terms. How much of the gain over the seasonal naive does it keep?
+2. Add temperature as an external regressor to v4 (`StatsForecast` supports `X_df`). How does the lag 1 autocorrelation of the residuals change?
+3. Re-run v4 with 4, 8 and 16 weeks on the `single-h48-cv10` protocol. Is the best window the same as on the single test day?
+
+## Further reading
+
+- Hyndman & Athanasopoulos, [*Forecasting: Principles and Practice* (3rd ed.), ARIMA models](https://otexts.com/fpp3/arima.html)
+- Box, Jenkins, Reinsel & Ljung, *Time Series Analysis: Forecasting and Control* (5th ed.).
+- [StatsForecast `ARIMA` and `AutoARIMA`](https://nixtlaverse.nixtla.io/statsforecast/src/core/models.html#arima)

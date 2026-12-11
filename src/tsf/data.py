@@ -152,3 +152,31 @@ def load_series(
     elif fill is not None:
         raise ValueError(f"Unsupported fill: {fill!r}")
     return df
+
+
+def load_panel(
+    block: str = config.DEFAULT_BLOCK,
+    max_nulls: int = 100,
+    common_end: bool = True,
+    columns: list[str] | None = None,
+    fill: str | None = "forward",
+) -> pl.DataFrame:
+    """Many households of one block as ``unique_id, ds, y`` (plus ``columns``), the panel used by multi-series chapters.
+
+    Households are kept if they have fewer than ``max_nulls`` missing readings and, when ``common_end`` is true,
+    their series ends on the last day of the data. The second rule gives every household the same test day under
+    the ``block7-h48`` protocol (8 of the 50 block 7 households stop reporting earlier). With the defaults this
+    returns 34 households. ``fill="forward"`` forward-fills gaps per household, ``fill=None`` keeps the nulls.
+    """
+    cols = ["unique_id", "ds", "y"] + [c for c in (columns or []) if c not in ("unique_id", "ds", "y")]
+    lf = pl.scan_parquet(config.PROCESSED_FILE).filter(pl.col("file") == block).select(cols)
+    stats = lf.group_by("unique_id").agg(nulls=pl.col("y").is_null().sum(), end=pl.col("ds").max())
+    keep = stats.filter(pl.col("nulls") < max_nulls)
+    if common_end:
+        keep = keep.filter(pl.col("end") == pl.col("end").max())
+    df = lf.join(keep.select("unique_id"), on="unique_id", how="inner").sort("unique_id", "ds").collect()
+    if fill == "forward":
+        df = df.with_columns(pl.col("y").forward_fill().over("unique_id"))
+    elif fill is not None:
+        raise ValueError(f"Unsupported fill: {fill!r}")
+    return df
