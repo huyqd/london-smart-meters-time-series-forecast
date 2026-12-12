@@ -55,3 +55,7 @@ PROTOCOLS = {
     "single-h48-cv10": dict(ids=[DEFAULT_ID], h=H, n_windows=10, step_size=STEP_SIZE),
     "block7-h48": dict(ids=DEFAULT_BLOCK, h=H, n_windows=1, step_size=STEP_SIZE),
 }
+
+# Deep learning chapters fix the PyTorch thread count: results of multi-threaded training depend slightly on it,
+# so a fixed value keeps numbers repeatable between renders and machines with enough cores.
+TORCH_THREADS = 2

@@ -169,6 +169,7 @@ N["fit_cv10"] = f"{sum(run_cv10.seconds.values()):.0f}"
 ```{python}
 #| label: fitted-params
 #| tbl-cap: "Fitted smoothing parameters of selected variants on the full series (alpha: level, beta: trend, gamma: seasonal, phi: damping)."
+#| output: asis
 def fit_full(estimator):
     sf = StatsForecast(models=[estimator], freq=config.FREQ).fit(df=series)
     return sf.fitted_[0, 0].model_
@@ -216,7 +217,7 @@ plot_ets_components(
 
 ## Results
 
-Read back from MLflow, next to the two seasonal naive baselines from chapter 3.
+Read back from MLflow, next to the two seasonal naive baselines from the baselines chapter.
 
 ```{python}
 #| label: results
@@ -236,12 +237,14 @@ res_single, res_cv10 = results("single-h48"), results("single-h48-cv10")
 ```{python}
 #| label: tbl-results-single
 #| tbl-cap: "ETS variants and seasonal naive baselines on the single test day (single-h48), sorted by MAE."
+#| output: asis
 print(res_single.drop(columns="chapter").to_markdown(index=False, floatfmt=".3f"))
 ```
 
 ```{python}
 #| label: tbl-results-cv10
 #| tbl-cap: "The same models averaged over 10 daily windows (single-h48-cv10), sorted by MAE."
+#| output: asis
 print(res_cv10.drop(columns="chapter").to_markdown(index=False, floatfmt=".3f"))
 ```
 
@@ -266,15 +269,54 @@ N["c_ha_mae"] = float(ha["mae"][0])
 pct = lambda better, worse: 100 * (1 - better / worse)
 N["gain_mae"] = pct(N["c_v4_mae"], N["c_sn_mae"])
 N["gain_rmse"] = pct(N["c_v4_rmse"], N["c_sn_rmse"])
-N["single_loss"] = 100 * (N["s_v6_mae"] / N["s_sn_mae"] - 1)
+N["s_best_mae"] = min(N[f"s_v{i}_mae"] for i in range(1, 9))  # best ETS on the single test day
+N["single_loss"] = 100 * (N["s_best_mae"] / N["s_sn_mae"] - 1)
+assert N["single_loss"] > 0  # the text says every ETS loses to the weekly seasonal naive on the single day
+assert N["c_v4_mae"] == min(N[f"c_v{i}_mae"] for i in range(1, 9))  # the text calls v4 the best ETS over 10 windows
 N["flat_spread"] = max(N[f"c_v{i}_mae"] for i in (1, 2, 3, 8)) - min(N[f"c_v{i}_mae"] for i in (1, 2, 3, 8))
 N["auto_slow"] = N["c_v8_sec"] / N["c_v1_sec"]
 ```
 
-- **The ranking flips between protocols.** On the single test day the best ETS (MAE `{python} f"{N['s_v6_mae']:.3f}"`) is `{python} f"{N['single_loss']:.0f}"`% *worse* than the weekly seasonal naive (`{python} f"{N['s_sn_mae']:.3f}"`). Over 10 windows the best ETS, the trendless daily-seasonal model (`v4`), is better: MAE `{python} f"{N['c_v4_mae']:.3f}"` vs `{python} f"{N['c_sn_mae']:.3f}"` (`{python} f"{N['gain_mae']:.0f}"`% lower) and RMSE `{python} f"{N['c_v4_rmse']:.3f}"` vs `{python} f"{N['c_sn_rmse']:.3f}"` (`{python} f"{N['gain_rmse']:.0f}"`% lower). Trust the 10-window result.
+```{python}
+#| label: tbl-noise
+#| tbl-cap: "Paired check over the 10 windows: mean per-window difference (first minus second, negative means the first is better), its standard error, and how many windows the first wins."
+#| output: asis
+def window_err(chapter, iteration, metric="mae", protocol="single-h48-cv10"):
+    """Per-window MAE or RMSE of one logged run, ordered by cutoff."""
+    run = tracking.latest_runs(protocol, chapter=chapter).filter(pl.col("iteration") == iteration)
+    fc = tracking.load_forecasts(run["run_id"][0])
+    e = pl.col("y") - pl.col("y_hat")
+    agg = e.abs().mean() if metric == "mae" else (e**2).mean().sqrt()
+    return fc.group_by("cutoff").agg(v=agg).sort("cutoff")["v"].to_numpy()
+
+
+PAIRS = {  # key: (first, second, metric)
+    "sn": (("v4-ana-s48", CHAPTER), (WEEKLY, "03-baselines"), "mae"),
+    "sn_rmse": (("v4-ana-s48", CHAPTER), (WEEKLY, "03-baselines"), "rmse"),
+    "v6": (("v4-ana-s48", CHAPTER), ("v6-damped-hw-s48", CHAPTER), "mae"),
+    "v5": (("v4-ana-s48", CHAPTER), ("v5-holt-winters-s48", CHAPTER), "mae"),
+    "v7": (("v4-ana-s48", CHAPTER), ("v7-ana-s336", CHAPTER), "mae"),
+}
+noise = []
+for key, ((it_a, ch_a), (it_b, ch_b), metric) in PAIRS.items():
+    d = window_err(ch_a, it_a, metric) - window_err(ch_b, it_b, metric)
+    se = d.std(ddof=1) / np.sqrt(len(d))
+    N[f"t_{key}"], N[f"wins_{key}"] = abs(d.mean()) / se, int((d < 0).sum())
+    N[f"clear_{key}"] = N[f"t_{key}"] >= 2  # gap larger than two standard errors
+    noise.append(dict(first=it_a, second=it_b, metric=metric, mean_diff=d.mean(), std_error=se,
+                      t=d.mean() / se, first_wins=f"{int((d < 0).sum())} of {len(d)}"))
+N["n_win"] = len(d)
+verdict = lambda key: "larger than its noise" if N[f"clear_{key}"] else "within its noise (less than two standard errors)"
+for key in PAIRS:
+    N[f"verdict_{key}"] = verdict(key)
+print(pd.DataFrame(noise).to_markdown(index=False, floatfmt=".4f"))
+```
+
+- **The ranking flips between protocols.** On the single test day the best ETS (MAE `{python} f"{N['s_best_mae']:.3f}"`) is `{python} f"{N['single_loss']:.0f}"`% *worse* than the weekly seasonal naive (`{python} f"{N['s_sn_mae']:.3f}"`). Over 10 windows the best ETS, the trendless daily-seasonal model (`v4`), has lower errors: MAE `{python} f"{N['c_v4_mae']:.3f}"` vs `{python} f"{N['c_sn_mae']:.3f}"` (`{python} f"{N['gain_mae']:.0f}"`% lower) and RMSE `{python} f"{N['c_v4_rmse']:.3f}"` vs `{python} f"{N['c_sn_rmse']:.3f}"` (`{python} f"{N['gain_rmse']:.0f}"`% lower). Trust the 10-window result over the single day.
+- **How sure is the 10-window win?** The paired check in @tbl-noise puts the MAE gap `{python} N['verdict_sn']` (`{python} f"{N['t_sn']:.1f}"` standard errors, ETS wins `{python} N['wins_sn']` of `{python} N['n_win']` windows) and the RMSE gap `{python} N['verdict_sn_rmse']` (`{python} f"{N['t_sn_rmse']:.1f}"` standard errors). `v4` is also the best of eight variants scored on the same windows, which flatters it slightly.
 - **Seasonality is the component that matters.** The non-seasonal models (SES, Holt, damped Holt) all give MAE about `{python} f"{N['c_v1_mae']:.2f}"` over 10 windows, within `{python} f"{N['flat_spread']:.4f}"` kWh of each other. They forecast a flat line, so a trend term has nothing to add.
-- **Trend does not help, even with seasonality.** Adding a trend to the daily seasonal model raises MAE from `{python} f"{N['c_v4_mae']:.3f}"` (`v4`) to `{python} f"{N['c_v5_mae']:.3f}"` (`v5`). Damping it recovers most of the loss (`{python} f"{N['c_v6_mae']:.3f}"`, `v6`), which is consistent with damping shrinking a trend the data does not have (a hypothesis; the fitted slope is close to zero in both cases).
-- **Daily beats weekly seasonality in ETS.** The weekly model (`v7`) has MAE `{python} f"{N['c_v7_mae']:.3f}"` against `{python} f"{N['c_v4_mae']:.3f}"` for daily, and is about `{python} f"{N['c_v7_sec'] / N['c_v4_sec']:.0f}"` times slower. Its 336 seasonal states are learned from few repeats, so the weekly shape is noisier than the daily one.
+- **Trend does not help, even with seasonality.** Adding a trend to the daily seasonal model raises MAE from `{python} f"{N['c_v4_mae']:.3f}"` (`v4`) to `{python} f"{N['c_v5_mae']:.3f}"` (`v5`). The trend's loss is `{python} N['verdict_v5']` (`{python} f"{N['t_v5']:.1f}"` standard errors). Damping it recovers most of the loss (`{python} f"{N['c_v6_mae']:.3f}"`, `v6`, a gap to `v4` `{python} N['verdict_v6']`), which is consistent with damping shrinking a trend the data does not have (a hypothesis; the fitted slope is close to zero in both cases).
+- **Daily beats weekly seasonality in ETS.** The weekly model (`v7`) has MAE `{python} f"{N['c_v7_mae']:.3f}"` against `{python} f"{N['c_v4_mae']:.3f}"` for daily, and is about `{python} f"{N['c_v7_sec'] / N['c_v4_sec']:.0f}"` times slower. The gap is `{python} N['verdict_v7']` (daily wins `{python} N['wins_v7']` of `{python} N['n_win']` windows). A plausible reason, not tested here: each of the 336 weekly states is updated once a week, seven times less often than a daily state, so the weekly shape is noisier.
 - **Automatic selection chose the worst family.** `AutoETS` (`v8`) returned the non-seasonal model, matching SES exactly, and took `{python} f"{N['auto_slow']:.0f}"` times longer to fit. AICc scores one-step fit; our task is a 48-step forecast. When the horizon is far longer than one step, check what the selection criterion optimises.
 - **Intervals:** the seasonal models cover about `{python} f"{100 * N['c_v4_cov']:.0f}"`% of points with nominal 80% intervals. The flat models cover `{python} f"{100 * N['c_v1_cov']:.0f}"`%: their intervals are too wide because the level model treats the daily cycle as noise.
 
@@ -301,7 +343,7 @@ N["std_sn"] = f"{resid_sn.std():.3f}"
 
 ```{python}
 #| label: fig-residuals
-#| fig-cap: "Residual diagnostics of ETS(A,N,A) with a daily season, last 8 weeks. Look at the autocorrelation panel: bars outside the shaded band mean structure is left in the errors, as for the seasonal naive in chapter 3."
+#| fig-cap: "Residual diagnostics of ETS(A,N,A) with a daily season, last 8 weeks. Look at the autocorrelation panel: bars outside the shaded band mean structure is left in the errors, as for the seasonal naive in the baselines chapter."
 recent = slice(-8 * 336, None)
 plot_residuals_diagnostic(
     residuals=resid_best[recent], time=series["ds"].to_numpy()[recent], nlags=100, width=1000, height=600
@@ -311,6 +353,7 @@ plot_residuals_diagnostic(
 ```{python}
 #| label: tbl-ljungbox
 #| tbl-cap: "Ljung-Box test on ETS(A,N,A) residuals (all in-sample residuals)."
+#| output: asis
 lb = acorr_ljungbox(resid_best, lags=[1, 48, 336])
 lb.index.name = "lags"
 print(lb.reset_index().to_markdown(index=False, floatfmt=".4g"))
@@ -321,16 +364,16 @@ N["lb"] = "numerically zero" if p_max < 1e-12 else f"at most {p_max:.1e}"
 - Residual standard deviation is `{python} N['std_ets']` kWh for ETS against `{python} N['std_sn']` kWh for the weekly seasonal naive. ETS averages over many past days instead of copying one value, so its errors are smaller. (The two are not strictly like for like: ETS residuals are one step ahead, the seasonal naive's are one week ahead.)
 - **Lag 1 autocorrelation is not reduced:** `{python} N['acf1_ets']` for ETS against `{python} N['acf1_sn']` for the seasonal naive. An error in one half hour still predicts the next. Smoothing the level does not capture that; a model with autoregressive terms can.
 - The Ljung-Box p-values are `{python} N['lb']`: errors are still autocorrelated. ETS has one smoothing level and one seasonal shape; it cannot use the temperature, the previous few hours as separate inputs, or a weekly pattern on top of a daily one.
-- **Implication:** next, ARIMA models of the short-term dependence (the next chapter), then regression with temperature and calendar effects, then models that carry two seasonal cycles.
+- **Implication:** next, ARIMA models of the short-term dependence (the next chapter), then regression with Fourier terms and temperature (the regression chapter), then models that carry two seasonal cycles (MSTL and TBATS in the Theta, TBATS and MSTL chapter).
 
 ## Takeaways
 
 - ETS is a family of recursions with a likelihood behind them: level, optional trend, optional seasonality.
-- On this data **only seasonality matters**. Level-only and trend models forecast a flat line and score MAE about `{python} f"{N['c_v1_mae']:.2f}"`, worse than the historic average from chapter 3 (`{python} f"{N['c_ha_mae']:.2f}"`).
-- The best variant was the *simplest seasonal one* (`ETS(A,N,A)`, daily). More components (trend, weekly season) made it worse.
+- On this data **only seasonality matters**. Level-only and trend models forecast a flat line and score MAE about `{python} f"{N['c_v1_mae']:.2f}"`, worse than the historic average from the baselines chapter (`{python} f"{N['c_ha_mae']:.2f}"`).
+- The best variant was the *simplest seasonal one* (`ETS(A,N,A)`, daily). An undamped trend and a weekly season made it worse; the damped trend (`v6`) differs from it by a margin `{python} N['verdict_v6']`.
 - Do not trust automatic selection blindly. `AutoETS` picked the non-seasonal model here because AICc measures one-step fit.
 - Check the data before choosing: exact zeros ruled out the multiplicative forms.
-- In practice: use ETS for series with one clear seasonal cycle of moderate length and no external drivers. For half-hourly load, treat it as a strong baseline above the seasonal naive, not as the final answer.
+- In practice: use ETS for series with one clear seasonal cycle of moderate length and no external drivers. For half-hourly load, treat it as a strong baseline: over 10 windows it cuts RMSE by `{python} f"{N['gain_rmse']:.0f}"`% against the weekly seasonal naive, but its MAE gain is `{python} N['verdict_sn']`, so it is not the final answer.
 
 ## Exercises
 

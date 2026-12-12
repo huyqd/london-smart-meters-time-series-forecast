@@ -32,7 +32,24 @@ book:
       chapters:
         - chapters/14-missing-data.qmd
         - chapters/15-local-forecasting.qmd
-    # Parts below are added as chapters are migrated (see plans/quarto-migration-plan.md).
+        - chapters/16-global-vs-local.qmd
+    - part: "Probabilistic forecasting"
+      chapters:
+        - chapters/17-probabilistic-intervals.qmd
+        - chapters/18-conformal-prediction.qmd
+        - chapters/19-bayesian-forecasting.qmd
+    - part: "Deep learning"
+      chapters:
+        - chapters/20-deep-learning.qmd
+        - chapters/21-recurrent-networks.qmd
+        - chapters/22-attention.qmd
+        - chapters/23-global-deep-learning.qmd
+        - chapters/24-probabilistic-deep-learning.qmd
+  appendices:
+    - appendix/a-forecast-scoring.qmd
+    - appendix/b-conformal-prediction.qmd
+    - appendix/c-conformal-under-shift.qmd
+    - appendix/glossary.qmd
 
 format:
   html:

@@ -1,0 +1,640 @@
+---
+title: "Global forecasting: one model for all households"
+---
+
+## Why this chapter
+
+```{python}
+#| label: setup
+from functools import partial
+
+import numpy as np
+import pandas as pd
+import plotly.express as px
+import plotly.graph_objects as go
+import polars as pl
+from lightgbm import LGBMRegressor
+from mlforecast import MLForecast
+from mlforecast.lag_transforms import RollingMean
+from mlforecast.target_transforms import LocalStandardScaler
+from scipy.stats import binomtest, spearmanr
+from xgboost import XGBRegressor
+
+from tsf import config, tracking
+from tsf.cvrun import CVVariant, run_variants
+from tsf.data import load_panel
+from tsf.evaluation import paired_compare, score_by_series
+from tsf.plotting import setup_plotly
+
+setup_plotly()
+CHAPTER = "16-global-vs-local"
+LOCAL_CHAPTER = "15-local-forecasting"
+PROTOCOL = "block7-h48"
+CFG = config.PROTOCOLS[PROTOCOL]
+N = {}  # numbers quoted in the text
+
+meta = load_panel(columns=["Acorn", "Acorn_grouped"])
+panel = meta.select("unique_id", "ds", "y")
+IDS = sorted(panel["unique_id"].unique().to_list())
+N["n_series"] = len(IDS)
+# last timestamp used for training under block7-h48 (one window, the last 48 half hours are the test day)
+CUTOFF = panel["ds"].max() - pl.duration(minutes=30 * CFG["h"])
+```
+
+- Chapter 15 fitted **one model per household** (local forecasting). This chapter fits **one model for all households at once** (global forecasting) and asks whether pooling the 34 households helps, for which households, and at what cost.
+- We keep everything else fixed: the same `{python} N['n_series']` block 7 households (`tsf.data.load_panel()`), the same `block7-h48` protocol (one test day, 48 half hours, every household scored), the same XGBoost settings, lags and 8-week training window as chapter 15's local XGBoost. The comparison is therefore about **pooling**, not about features.
+- The core analysis is per household: every global variant is compared with chapter 15's local XGBoost and local ETS(A,N,A), read back from MLflow, household by household.
+
+## Intuition
+
+- A local model is a tailor who cuts each suit from one customer's measurements. A **global** model is a pattern maker who studies all customers and produces one pattern that adapts to whoever walks in, through what it is told about them (their recent use, the time of day).
+- The global model sees 34 times more rows than any local model. Patterns that every household shares (the evening rise, the night trough, the effect of yesterday's value at the same time) are learned once, from much more data.
+- The risk is the opposite of the local model's: a household that behaves unlike the others is pulled towards the common pattern. Chapter 01 found that most households peak in the evening but some peak in the morning or at night; the data section below measures this on our panel.
+- A second problem is **scale**. If one household uses 20 times more than another, a tree model trained on raw kWh spends its splits on the large households, and a split such as "lag 48 above 0.5 kWh" means "evening" for a small household and "night" for a large one. Scaling each series to a common level fixes that.
+
+## The model in depth
+
+### Local and global
+
+For households $i = 1, \dots, n$ with history $y_{i,1}, \dots, y_{i,t}$, a **local** model estimates one parameter vector per household, and a **global** model one shared vector:
+
+$$\text{local: } \hat y_{i,t+h} = f\!\left(y_{i,\le t};\ \hat\theta_i\right), \quad \hat\theta_i = \arg\min_{\theta} \sum_{s \le t} \ell\!\left(y_{i,s}, f(y_{i,<s}; \theta)\right)$$
+
+$$\text{global: } \hat y_{i,t+h} = f\!\left(y_{i,\le t},\ x_i;\ \hat\theta\right), \quad \hat\theta = \arg\min_{\theta} \sum_{i=1}^{n} \sum_{s \le t} \ell\!\left(y_{i,s}, f(y_{i,<s}, x_i; \theta)\right)$$
+
+- $i$ is the household, $t$ the forecast origin, $h$ the step ahead (1 to 48), $f$ the forecasting function (here a gradient boosted tree ensemble on lagged values), $\theta$ its parameters (the trees) and $\ell$ the squared error loss.
+- $x_i$ are optional **static features** of household $i$: values that do not change over time, such as an identifier or a summary of its history.
+- The only difference between the two lines is the sum over $i$: the global model chooses one $\theta$ that fits all households together.
+
+### Why a global model can win
+
+- **More data per parameter.** A local tree ensemble learns its splits from about 2,300 rows per household. The global one learns the same number of trees from about 34 times as many rows, so each split is estimated with less noise.
+- **Cross-learning.** A pattern seen rarely in one household (a cold evening, a holiday) may be common across 34. Montero-Manso and Hyndman (2021) show that a global model can be as flexible as a set of local models for any group of series, provided it is complex enough, so pooling is not by itself a restriction.
+- **Cold start.** A new household with a few days of data can be forecast by a model that has already learned from the others. A local model has nothing to learn from.
+- **One model to train, store and monitor**, instead of $n$.
+
+### What a global model needs
+
+- **Per-series scaling.** Households differ in scale (the data section measures how much). With a **local standard scaler**, each series is transformed before the features are built,
+$$z_{i,s} = \frac{y_{i,s} - \bar y_i}{s_i},$$
+  where $\bar y_i$ and $s_i$ are the mean and standard deviation of household $i$ over its training window. The model learns on $z$, and forecasts are mapped back with $\hat y_{i,t+h} = \bar y_i + s_i \hat z_{i,t+h}$. Every household then has mean 0 and standard deviation 1, so the trees learn shapes, not levels.
+- **A way to tell households apart (optional).** Lags already carry a lot of household identity. A **series identifier** (one indicator column per household) lets the trees build household-specific branches, moving the model back towards local. **Static features** describe a household with a few numbers (its size, the time of its daily peak) so similar households share branches.
+- In the old notebook the static feature was the ACORN group (a socio-demographic category). On this panel it carries no information (data section).
+
+## Assumptions and failure modes
+
+- **Households are similar enough.** A global model assumes one function $f$ fits all households after scaling. A household with a very different daily shape is forecast with the common shape unless the features let the trees separate it.
+- **Scale dominates without scaling.** With squared error on raw kWh, the large households contribute most of the loss, so the fit favours them.
+- **Scaling statistics come from the training window only.** The mean and standard deviation are computed before the cutoff; the test day is never used.
+- **Static features must not leak.** Descriptors of a household (mean level, peak hour) are computed here on the training rows only, before the forecast origin.
+- **One day, 34 households.** As in chapter 15, the noise comes from the households: a different day or a different set of households can reorder close models.
+
+## Implementation
+
+- [`MLForecast`](https://nixtlaverse.nixtla.io/mlforecast/) is global by default: given a panel with a `unique_id` column it builds lag features per series and fits **one** model on the rows of all series stacked together. Chapter 15 had to loop over households to make it local.
+- `target_transforms=[LocalStandardScaler()]` ([docs](https://nixtlaverse.nixtla.io/mlforecast/target_transforms.html)) standardises each series with its own mean and standard deviation **before** lags and rolling means are computed, and inverts the transform on the forecasts. In `cross_validation` the statistics are recomputed on each window's training data.
+- `static_features` names the columns that are constant per series. MLForecast adds them to every row of that series, for training and forecasting. With the default (`None`) every extra column is treated as static, so we pass the list explicitly (an empty list when there are none).
+- Forecasts are **recursive**: the 48 steps are produced one at a time and each prediction becomes the lag-1 value of the next step, exactly as in chapter 15.
+- Feature set, identical to chapter 15's local XGBoost: lags 1, 2, 48 and 336; a rolling mean over the last 48 half hours (on lag 1); a rolling mean over 7 consecutive half hours starting one day back (`RollingMean(window_size=7)` on lag 48, which is 3.5 hours around yesterday's same time, not 7 days); the half-hour slot and the weekday.
+- `run_variants` (from `tsf.cvrun`) times, scores and logs each variant to MLflow like every other chapter.
+
+## Data: what differs between households
+
+```{python}
+#| label: descriptors
+def minute_of_day(dates):
+    """Half-hour slot of the day, 0 to 47 (a calendar feature for polars datetimes)."""
+    return dates.dt.hour() * 2 + dates.dt.minute() // 30
+
+
+EVENING = (34, 44)  # slots 34 to 43: 17:00 to 22:00
+
+
+def describe(df):
+    """Per-household size and daily shape, from the rows given (always rows before the cutoff)."""
+    slots = df.with_columns(slot=minute_of_day(pl.col("ds")))
+    level = df.group_by("unique_id").agg(mean_kwh=pl.col("y").mean())
+    prof = (
+        slots.group_by("unique_id", "slot").agg(pl.col("y").mean())
+        .join(level, on="unique_id")
+        .with_columns(rel=pl.col("y") / pl.col("mean_kwh"))
+        .sort("unique_id", "slot")
+    )
+    shape = prof.group_by("unique_id").agg(
+        peak_slot=pl.col("slot").sort_by("y").last(),
+        evening_share=pl.col("y").filter(pl.col("slot").is_between(EVENING[0], EVENING[1] - 1)).sum() / pl.col("y").sum(),
+    )
+    return level.join(shape, on="unique_id").with_columns(log_mean=pl.col("mean_kwh").log()).sort("unique_id"), prof
+
+
+WEEKS = 8
+train_8w = panel.filter(pl.col("ds") <= CUTOFF).group_by("unique_id", maintain_order=True).tail(WEEKS * config.WEEK_LENGTH)
+desc, prof = describe(train_8w)
+
+# typicality: correlation of each household's relative daily profile with the mean profile of the other households
+P = prof.pivot(on="unique_id", index="slot", values="rel").sort("slot").drop("slot").to_pandas()
+typ = {u: float(np.corrcoef(P[u], P.drop(columns=u).mean(axis=1))[0, 1]) for u in P.columns}
+desc = desc.join(pl.DataFrame({"unique_id": list(typ), "profile_corr": list(typ.values())}), on="unique_id")
+
+N["scale_min"] = float(desc["mean_kwh"].min())
+N["scale_max"] = float(desc["mean_kwh"].max())
+N["scale_ratio"] = N["scale_max"] / N["scale_min"]
+N["n_evening_peak"] = int(desc["peak_slot"].is_between(*[EVENING[0], EVENING[1] - 1]).sum())
+N["corr_min"] = float(desc["profile_corr"].min())
+N["corr_med"] = float(desc["profile_corr"].median())
+N["n_corr_below_05"] = int((desc["profile_corr"] < 0.5).sum())
+acorn = meta.group_by("unique_id").agg(pl.col("Acorn").first(), pl.col("Acorn_grouped").first())
+N["n_acorn"] = acorn["Acorn"].n_unique()
+N["acorn"] = acorn["Acorn"][0]
+N["acorn_grouped"] = acorn["Acorn_grouped"][0]
+assert N["scale_ratio"] > 20  # "more than 20 times" in the text
+```
+
+- **Scale.** Over the 8 training weeks, mean use per half hour ranges from `{python} f"{N['scale_min']:.3f}"` to `{python} f"{N['scale_max']:.3f}"` kWh, a factor of `{python} f"{N['scale_ratio']:.0f}"`. Without scaling, a single tree split in kWh cannot mean the same thing for both ends.
+- **Daily shape.** `{python} N['n_evening_peak']` of `{python} N['n_series']` households have their average daily peak between 17:00 and 22:00. The correlation of a household's relative daily profile with the average profile of the other households has a median of `{python} f"{N['corr_med']:.2f}"` and a minimum of `{python} f"{N['corr_min']:.2f}"`; `{python} N['n_corr_below_05']` households are below 0.5. We call this correlation **typicality** and use it below to explain who gains from pooling.
+- **ACORN.** All `{python} N['n_series']` households belong to the same ACORN category (`{python} N['acorn']`, group `{python} N['acorn_grouped']`): number of distinct categories `{python} N['n_acorn']`. Block 7 of the dataset is one ACORN group, so the static feature the old notebook used carries no information here, and we replace it with descriptors computed from each household's history.
+
+```{python}
+#| label: fig-profiles
+#| fig-cap: "Average day of each household over the 8 training weeks, divided by its own mean so shapes can be compared (dimensionless). The thick black line is the mean over households. Look at the lines that peak away from the evening: they are the households a shared model has to treat differently."
+long_prof = prof.with_columns(hour=pl.col("slot") / 2).to_pandas()
+fig = px.line(long_prof, x="hour", y="rel", line_group="unique_id", hover_name="unique_id",
+              labels={"hour": "Hour of day", "rel": "Use relative to household mean"})
+fig.update_traces(line=dict(width=0.8, color="rgba(100,100,160,0.35)"))
+mean_prof = long_prof.groupby("hour")["rel"].mean()
+fig.add_scatter(x=mean_prof.index, y=mean_prof.values, name="Mean over households", line=dict(color="black", width=3))
+fig.update_layout(height=420, margin=dict(l=40, r=10, t=10, b=40), showlegend=False)
+fig
+```
+
+## Fit on London data
+
+- **Same training rows as chapter 15.** Each household contributes its last 8 weeks before the forecast origin (`{python} WEEKS * config.WEEK_LENGTH` half hours), so the global model sees exactly the rows the 34 local models saw, stacked into one table. Only variants `v5` and `v6` change this, on purpose.
+- **Same model settings.** XGBoost with the parameters of chapter 15 (100 trees, depth 6, learning rate 0.1, one thread).
+- **Variants, in the order tried:**
+  - `v1-global-raw`: one model on raw kWh, no scaling, no household information beyond the lags.
+  - `v2-global-scaled`: the same with a `LocalStandardScaler`. This is the main global model, chosen **before** seeing any score because it is the standard recipe.
+  - `v3-global-scaled-id`: plus one indicator column per household (34 columns).
+  - `v4-global-scaled-profile`: plus three static descriptors computed on each household's training rows: log mean use, the half-hour slot of the average peak and the evening share of daily use.
+  - `v5-global-scaled-16w` and `v6-global-scaled-52w`: the scaled model with 16 and 52 weeks per household. Pooling makes more data cheap to use; this tests whether it helps.
+  - `v7-lgbm-global-scaled`: LightGBM instead of XGBoost (100 trees, 31 leaves, learning rate 0.1), 8 weeks, scaled, to check that the result is not specific to one library.
+
+```{python}
+#| label: variants-global
+LAGS = [1, 2, 48, 336]
+LAG_TRANSFORMS = {1: [RollingMean(window_size=48)], 48: [RollingMean(window_size=7)]}
+XGB_PARAMS = dict(n_estimators=100, max_depth=6, learning_rate=0.1, tree_method="hist", n_jobs=1,
+                  random_state=config.SEED)  # identical to chapter 15
+LGB_PARAMS = dict(n_estimators=100, num_leaves=31, learning_rate=0.1, n_jobs=1, random_state=config.SEED,
+                  verbosity=-1)
+
+
+def train_frame(weeks, cfg):
+    """Last `weeks` weeks before the first cutoff, plus the test windows, for every household."""
+    span = weeks * config.WEEK_LENGTH + cfg["h"] + (cfg["n_windows"] - 1) * cfg["step_size"]
+    return panel.group_by("unique_id", maintain_order=True).tail(span).sort("unique_id", "ds")
+
+
+def add_statics(df, kind, cfg):
+    """Static columns for the global model, computed on rows before the first cutoff only."""
+    if kind is None:
+        return df, []
+    if kind == "id":
+        cols = [f"id_{k:02d}" for k in range(len(IDS))]
+        return df.with_columns([(pl.col("unique_id") == u).cast(pl.Int8).alias(c) for u, c in zip(IDS, cols)]), cols
+    if kind == "profile":
+        n_test = cfg["h"] + (cfg["n_windows"] - 1) * cfg["step_size"]
+        tr = df.filter(pl.int_range(pl.len()).over("unique_id") < pl.len().over("unique_id") - n_test)
+        d, _ = describe(tr)
+        cols = ["log_mean", "peak_slot", "evening_share"]
+        return df.join(d.select(["unique_id"] + cols), on="unique_id", how="left"), cols
+    raise ValueError(kind)
+
+
+def global_cv(column, make_model, scaled=True, statics=None, weeks=WEEKS):
+    """One MLForecast model fitted on all households at once."""
+    def cv(cfg):
+        df, static_cols = add_statics(train_frame(weeks, cfg), statics, cfg)
+        mlf = MLForecast(
+            models={column: make_model()},
+            freq=config.FREQ,
+            lags=LAGS,
+            lag_transforms=LAG_TRANSFORMS,
+            date_features=[minute_of_day, "weekday"],
+            target_transforms=[LocalStandardScaler()] if scaled else None,
+        )
+        out = mlf.cross_validation(df=df, h=cfg["h"], n_windows=cfg["n_windows"], step_size=cfg["step_size"],
+                                   static_features=static_cols)
+        return out.select("unique_id", "ds", "cutoff", "y", column)
+    return cv
+
+
+xgb = partial(XGBRegressor, **XGB_PARAMS)
+lgb = partial(LGBMRegressor, **LGB_PARAMS)
+common = {"lags": LAGS, "rolling_means": "48 half hours (lag 1), 7 half hours (lag 48)",
+          "date_features": "minute of day, weekday", "scope": "one model for all households"}
+SPECS = [  # column, model, iteration, cross-validation, params
+    ("G_raw", "XGBoost", "v1-global-raw", global_cv("G_raw", xgb, scaled=False),
+     {"scaler": "none", "static": "none", "train_window_weeks": WEEKS, **XGB_PARAMS}),
+    ("G_scaled", "XGBoost", "v2-global-scaled", global_cv("G_scaled", xgb),
+     {"scaler": "LocalStandardScaler", "static": "none", "train_window_weeks": WEEKS, **XGB_PARAMS}),
+    ("G_id", "XGBoost", "v3-global-scaled-id", global_cv("G_id", xgb, statics="id"),
+     {"scaler": "LocalStandardScaler", "static": "household one-hot (34)", "train_window_weeks": WEEKS, **XGB_PARAMS}),
+    ("G_profile", "XGBoost", "v4-global-scaled-profile", global_cv("G_profile", xgb, statics="profile"),
+     {"scaler": "LocalStandardScaler", "static": "log mean, peak slot, evening share", "train_window_weeks": WEEKS,
+      **XGB_PARAMS}),
+    ("G_16w", "XGBoost", "v5-global-scaled-16w", global_cv("G_16w", xgb, weeks=16),
+     {"scaler": "LocalStandardScaler", "static": "none", "train_window_weeks": 16, **XGB_PARAMS}),
+    ("G_52w", "XGBoost", "v6-global-scaled-52w", global_cv("G_52w", xgb, weeks=52),
+     {"scaler": "LocalStandardScaler", "static": "none", "train_window_weeks": 52, **XGB_PARAMS}),
+    ("G_lgbm", "LightGBM", "v7-lgbm-global-scaled", global_cv("G_lgbm", lgb),
+     {"scaler": "LocalStandardScaler", "static": "none", "train_window_weeks": WEEKS, **LGB_PARAMS}),
+]
+variants = [CVVariant(c, m, it, f, {**common, **p}) for c, m, it, f, p in SPECS]
+run = run_variants(panel, variants, protocol=PROTOCOL, chapter=CHAPTER, family="ml-boosting")
+GLOBAL = [c for c, *_ in SPECS]
+ITER = {c: it for c, _, it, *_ in SPECS}
+N["failures"] = len(run.failures)
+assert not run.failures, run.failures
+# training rows per household after the first max(LAGS) rows are dropped for missing lags
+prep = MLForecast(models={"x": xgb()}, freq=config.FREQ, lags=LAGS, lag_transforms=LAG_TRANSFORMS,
+                  date_features=[minute_of_day, "weekday"]).preprocess(
+    panel.filter(pl.col("ds") <= CUTOFF).group_by("unique_id", maintain_order=True).tail(WEEKS * config.WEEK_LENGTH),
+    static_features=[])
+N["rows_per_hh"] = prep.height // N["n_series"]
+N["rows_global"] = f"{prep.height:,}"
+```
+
+- Fits that failed: `{python} N['failures']`. Each variant is **one** fit on all households.
+- With 8 weeks, each household contributes `{python} N['rows_per_hh']` training rows (the first `{python} max(LAGS)` half hours are dropped because lag 336 is missing there), so the global model learns from `{python} N['rows_global']` rows, the local models from `{python} N['rows_per_hh']` each. The figure of "about 2,300 rows" in the model section comes from here.
+
+## Results
+
+### Averages over households
+
+```{python}
+#| label: results
+mine = tracking.latest_runs(PROTOCOL, chapter=CHAPTER)
+local = tracking.latest_runs(PROTOCOL, chapter=LOCAL_CHAPTER)
+both = pl.concat([mine, local], how="diagonal_relaxed")
+res = (
+    both.select("chapter", "family", "model", "iteration", "mae", "rmse", "mase", "smape", "fit_seconds")
+    .sort("mase")
+    .to_pandas()
+)
+assert set(ITER.values()) <= set(mine["iteration"].to_list())
+```
+
+```{python}
+#| label: tbl-results
+#| tbl-cap: "Global models of this chapter next to the local models of chapter 15 on the same 34 households (block7-h48, one test day), read from MLflow and sorted by mean MASE. mae and rmse are in kWh per half hour, plain means over households; mase has no unit; fit_seconds is the wall-clock time to fit and forecast all households."
+#| output: asis
+print(res.to_markdown(index=False, floatfmt=".3f"))
+```
+
+```{python}
+#| label: numbers-results
+r = res.set_index("iteration")
+G_ITERS = list(ITER.values())
+N["g_mase_min"] = float(r.loc[G_ITERS, "mase"].min())
+N["g_mase_max"] = float(r.loc[G_ITERS, "mase"].max())
+N["g_best_iter"] = r.loc[G_ITERS, "mase"].idxmin()
+N["n_g_beat_weekly"] = int((r.loc[G_ITERS, "mase"] < r.loc["v2-weekly-s336", "mase"]).sum())
+N["n_g"] = len(G_ITERS)
+N["res_ets"] = float(r.loc["v1-ana-s48", "mase"])
+N["res_lxgb"] = float(r.loc["v1-local-lags-rolling", "mase"])
+N["res_weekly"] = float(r.loc["v2-weekly-s336", "mase"])
+N["res_raw"] = float(r.loc["v1-global-raw", "mase"])
+N["res_scaled"] = float(r.loc["v2-global-scaled", "mase"])
+N["top_is_ets"] = res.iloc[0]["iteration"] == "v1-ana-s48"
+N["n_g_below_lxgb"] = int((r.loc[G_ITERS, "mase"] < N["res_lxgb"]).sum())
+assert N["top_is_ets"]  # "local ETS is first"
+```
+
+- **Local ETS(A,N,A) stays first** (mean MASE `{python} f"{N['res_ets']:.3f}"`). The seven global variants span mean MASE `{python} f"{N['g_mase_min']:.3f}"` to `{python} f"{N['g_mase_max']:.3f}"`; `{python} N['n_g_below_lxgb']` of them have a lower mean MASE than chapter 15's local XGBoost (`{python} f"{N['res_lxgb']:.3f}"`), and `{python} N['n_g_beat_weekly']` of `{python} N['n_g']` have a lower mean MASE than the weekly seasonal naive (`{python} f"{N['res_weekly']:.3f}"`). Whether any of these gaps is more than noise is checked below.
+- Scaling moves the mean MASE of the global XGBoost from `{python} f"{N['res_raw']:.3f}"` (raw) to `{python} f"{N['res_scaled']:.3f}"` (scaled).
+- The weekly and daily seasonal naive and ETS(A,N,A) rows are chapter 15's versions of the book's references (chapters 03 and 04), refitted per household on this panel. The single-household references of chapters 03 to 05 use another protocol and cannot be ranked with these rows.
+
+### Per household: does pooling help?
+
+We load the logged forecasts of every global variant and of chapter 15's local XGBoost (`v1-local-lags-rolling`), local ETS(A,N,A) (`v1-ana-s48`) and weekly seasonal naive, and compare them household by household.
+
+```{python}
+#| label: per-household
+def forecasts(runs, iteration):
+    rid = runs.filter(pl.col("iteration") == iteration)["run_id"][0]
+    return tracking.load_forecasts(rid).select("unique_id", "ds", "cutoff", "y", "y_hat")
+
+
+FC = {c: forecasts(mine, ITER[c]) for c in GLOBAL}
+LOCAL = {"LocalXGB": "v1-local-lags-rolling", "ETS_ANA": "v1-ana-s48", "WeeklySN": "v2-weekly-s336"}
+FC.update({k: forecasts(local, it) for k, it in LOCAL.items()})
+
+# the local forecasts must cover the same households, times and actuals
+keys = ["unique_id", "ds", "cutoff"]
+ref = FC["G_scaled"].sort(keys)
+for k in LOCAL:
+    other = FC[k].sort(keys)
+    assert other.height == ref.height == N["n_series"] * CFG["h"]
+    assert (other["unique_id"] == ref["unique_id"]).all() and (other["ds"] == ref["ds"]).all()
+    assert np.allclose(other["y"].to_numpy(), ref["y"].to_numpy())
+
+wide = ref.select(keys + ["y"])
+for k, f in FC.items():
+    wide = wide.join(f.select(keys + [pl.col("y_hat").alias(k)]), on=keys)
+MODELS = list(FC)
+per = score_by_series(wide, MODELS, panel)
+mase_w = per.pivot(on="model", index="unique_id", values="mase").sort("unique_id")
+mae_w = per.pivot(on="model", index="unique_id", values="mae").sort("unique_id")
+# the per-household means must equal what MLflow stores
+logged = mine.filter(pl.col("iteration") == ITER["G_scaled"])["mase"][0]
+assert abs(float(mase_w["G_scaled"].mean()) - logged) < 1e-6
+```
+
+```{python}
+#| label: paired
+def mase_paired(a, b):
+    d = (mase_w[a] - mase_w[b]).to_numpy()
+    se = float(d.std(ddof=1) / np.sqrt(len(d)))
+    return float(d.mean()), se, float(d.mean() / se)
+
+
+rows, PC = [], {}
+for g in GLOBAL:
+    for loc in ["LocalXGB", "ETS_ANA"]:
+        pc = paired_compare(FC[g], FC[loc], by="unique_id")  # MAE in kWh, per household
+        m_mean, m_se, m_t = mase_paired(g, loc)
+        p_sign = float(binomtest(pc["a_wins"], pc["n"], 0.5).pvalue)
+        verdict = "not distinguishable" if abs(m_t) < 2 else ("global better" if m_mean < 0 else "local better")
+        PC[(g, loc)] = dict(**pc, mase_mean=m_mean, mase_se=m_se, mase_t=m_t, sign_p=p_sign, mase_verdict=verdict)
+        rows.append(dict(global_model=f"{ITER[g]}", local_model=loc,
+                         mae_diff=pc["mean_diff"], mae_t=pc["t"], mae_verdict=pc["verdict"].replace("a better", "global better").replace("b better", "local better"),
+                         mase_diff=m_mean, mase_t=m_t, mase_verdict=verdict,
+                         global_wins=f"{pc['a_wins']} of {pc['n']}", sign_p=p_sign))
+paired_tab = pd.DataFrame(rows)
+```
+
+```{python}
+#| label: tbl-paired
+#| tbl-cap: "Each global variant against chapter 15's local XGBoost and local ETS(A,N,A), household by household (block7-h48, one test day). mae_diff is the mean over households of MAE(global) minus MAE(local) in kWh per half hour, from paired_compare; mase_diff the same for MASE, which weighs every household equally. Negative means the global model is better. t is the mean difference over its standard error; a verdict other than 'not distinguishable' needs |t| of at least 2. global_wins counts households where the global model has the lower error (the same count for MAE and MASE); sign_p is the two-sided sign test p-value."
+#| output: asis
+print(paired_tab.to_markdown(index=False, floatfmt=".3f"))
+```
+
+```{python}
+#| label: numbers-paired
+def pc(g, loc):
+    return PC[(g, loc)]
+
+
+N["n_clear_xgb"] = sum(abs(pc(g, "LocalXGB")["mase_t"]) >= 2 or abs(pc(g, "LocalXGB")["t"]) >= 2 for g in GLOBAL)
+N["n_clear_ets"] = sum(abs(pc(g, "ETS_ANA")["mase_t"]) >= 2 or abs(pc(g, "ETS_ANA")["t"]) >= 2 for g in GLOBAL)
+N["ets_better_all"] = all(pc(g, "ETS_ANA")["mase_mean"] > 0 for g in GLOBAL)
+N["wins_xgb"] = {g: pc(g, "LocalXGB")["a_wins"] for g in GLOBAL}
+N["wins_ets"] = {g: pc(g, "ETS_ANA")["a_wins"] for g in GLOBAL}
+best_g = min(GLOBAL, key=lambda g: float(mase_w[g].mean()))
+N["best_g"] = ITER[best_g]
+N["best_g_col"] = best_g
+N["best_g_mase"] = float(mase_w[best_g].mean())
+N["ets_mase"] = float(mase_w["ETS_ANA"].mean())
+N["lxgb_mase"] = float(mase_w["LocalXGB"].mean())
+N["weekly_mase"] = float(mase_w["WeeklySN"].mean())
+N["xgb_t_max"] = max(abs(pc(g, "LocalXGB")["mase_t"]) for g in GLOBAL)
+N["xgb_mae_t_max"] = max(abs(pc(g, "LocalXGB")["t"]) for g in GLOBAL)
+N["ets_t_min"] = min(min(pc(g, "ETS_ANA")["mase_t"], pc(g, "ETS_ANA")["t"]) for g in GLOBAL)
+N["xgb_wins_min"], N["xgb_wins_max"] = min(N["wins_xgb"].values()), max(N["wins_xgb"].values())
+N["ets_wins_min"], N["ets_wins_max"] = min(N["wins_ets"].values()), max(N["wins_ets"].values())
+N["ets_mase_diff_min"] = min(pc(g, "ETS_ANA")["mase_mean"] for g in GLOBAL)
+N["ets_mase_diff_max"] = max(pc(g, "ETS_ANA")["mase_mean"] for g in GLOBAL)
+WEEKLY_T = {g: mase_paired(g, "WeeklySN")[2] for g in GLOBAL}
+N["n_g_clear_weekly"] = sum(t <= -2 for t in WEEKLY_T.values())
+N["weekly_t_min"], N["weekly_t_max"] = min(WEEKLY_T.values()), max(WEEKLY_T.values())
+assert N["n_clear_xgb"] == 0  # "no global variant is distinguishable from local XGBoost"
+assert N["n_clear_ets"] == len(GLOBAL) and N["ets_better_all"]  # "local ETS beats every global variant"
+assert all(pc(g, "ETS_ANA")["t"] >= 2 and pc(g, "ETS_ANA")["mase_t"] >= 2 for g in GLOBAL)
+```
+
+- **Pooling did not beat the same model fitted locally.** Against local XGBoost, no global variant passes the two-standard-error rule, on MAE or on MASE (largest $|t|$: `{python} f"{N['xgb_mae_t_max']:.1f}"` on MAE, `{python} f"{N['xgb_t_max']:.1f}"` on MASE). The global models win on `{python} N['xgb_wins_min']` to `{python} N['xgb_wins_max']` of `{python} N['n_series']` households, around the 17 expected if neither approach were better.
+- **Local ETS(A,N,A) beats every global variant.** Each comparison has $t$ of at least `{python} f"{N['ets_t_min']:.1f}"`, the global models win on only `{python} N['ets_wins_min']` to `{python} N['ets_wins_max']` households, and the mean MASE gap is `{python} f"{N['ets_mase_diff_min']:.3f}"` to `{python} f"{N['ets_mase_diff_max']:.3f}"`. On this panel the choice of model family (ETS against a tree model on lags) matters more than the choice between local and global.
+- **Against the weekly seasonal naive** (chapter 15), `{python} N['n_g_clear_weekly']` of `{python} len(GLOBAL)` global variants are better by at least two standard errors on MASE ($t$ from `{python} f"{N['weekly_t_min']:.1f}"` to `{python} f"{N['weekly_t_max']:.1f}"`; negative favours the global model).
+- MAE and MASE give the same verdicts here. The win counts are the same for both by construction: within one household MASE is MAE divided by a constant.
+
+```{python}
+#| label: global-vs-v2
+rows_g = []
+for g in GLOBAL:
+    if g == "G_scaled":
+        continue
+    m_mean, m_se, m_t = mase_paired(g, "G_scaled")
+    rows_g.append(dict(variant=ITER[g], mase_diff_vs_v2=m_mean, se=m_se, t=m_t,
+                       wins_vs_v2=f"{int((mase_w[g] < mase_w['G_scaled']).sum())} of {N['n_series']}",
+                       verdict="not distinguishable" if abs(m_t) < 2 else ("better" if m_t < 0 else "worse")))
+gv2 = pd.DataFrame(rows_g)
+N["n_gv2_clear"] = int((gv2["verdict"] != "not distinguishable").sum())
+N["gv2_clear"] = ", ".join(f"{v} ({d})" for v, d in zip(gv2["variant"], gv2["verdict"]) if d != "not distinguishable") or "none"
+N["gv2_t_max"] = float(gv2["t"].abs().max())
+gv = gv2.set_index("variant")
+N["gv2_t"] = {v: float(t) for v, t in gv["t"].items()}
+N["gv2_diff"] = {v: float(d) for v, d in gv["mase_diff_vs_v2"].items()}
+# the text treats every variant other than possibly a borderline one (|t| < 2.5) as indistinguishable from v2
+assert (gv["t"].abs() < 2.5).all()
+N["n_gv2"] = len(gv)
+```
+
+```{python}
+#| label: tbl-global-vs-v2
+#| tbl-cap: "Each global variant against the main global model v2-global-scaled, household by household (MASE, block7-h48). Negative mase_diff_vs_v2 means the variant is better. The verdict needs |t| of at least 2."
+#| output: asis
+print(gv2.to_markdown(index=False, floatfmt=".3f"))
+```
+
+- Of the `{python} N['n_gv2']` other global variants, those that differ from `v2-global-scaled` by at least two standard errors: `{python} N['gv2_clear']`. The largest $|t|$ is `{python} f"{N['gv2_t_max']:.2f}"`, below 2.5 for every variant, so any such verdict is borderline.
+- **Scaling** changes mean MASE by `{python} f"{N['gv2_diff']['v1-global-raw']:+.3f}"` (raw minus scaled, $t$ = `{python} f"{N['gv2_t']['v1-global-raw']:.1f}"`), a **household identifier** by `{python} f"{N['gv2_diff']['v3-global-scaled-id']:+.3f}"`, the **static descriptors** by `{python} f"{N['gv2_diff']['v4-global-scaled-profile']:+.3f}"`, and **LightGBM** by `{python} f"{N['gv2_diff']['v7-lgbm-global-scaled']:+.3f}"`. **More history** goes both ways: 16 weeks `{python} f"{N['gv2_diff']['v5-global-scaled-16w']:+.3f}"` ($t$ = `{python} f"{N['gv2_t']['v5-global-scaled-16w']:.2f}"`), 52 weeks `{python} f"{N['gv2_diff']['v6-global-scaled-52w']:+.3f}"`. None of these design choices changed the global model's accuracy by a clear, consistent amount on this day, and the order of the global rows in @tbl-results is not a ranking.
+- `{python} N['best_g']` has the lowest mean MASE of the global variants, but it was picked on the same test day it is scored on.
+
+### Who gains and who loses from pooling
+
+The main global model (`v2-global-scaled`, fixed before scoring) against local XGBoost: same features, same rows, same trees, the only difference is pooling. The gain of household $i$ is $\text{MASE}_i(\text{global}) - \text{MASE}_i(\text{local})$, negative when pooling helps.
+
+```{python}
+#| label: gains
+gain = (
+    mase_w.select(
+        "unique_id",
+        gain_xgb=pl.col("G_scaled") - pl.col("LocalXGB"),
+        gain_ets=pl.col("G_scaled") - pl.col("ETS_ANA"),
+        gain_scaling=pl.col("G_scaled") - pl.col("G_raw"),
+    )
+    .join(desc, on="unique_id")
+    .join(mase_w.select("unique_id", "LocalXGB", "ETS_ANA", "G_raw", "G_scaled"), on="unique_id")
+    .sort("gain_xgb")
+)
+
+
+def rho(x, y):
+    r = spearmanr(gain[x].to_numpy(), gain[y].to_numpy())
+    return float(r.statistic), float(r.pvalue)
+
+
+CORR = {
+    (g, d): rho(g, d)
+    for g in ["gain_xgb", "gain_ets", "gain_scaling"]
+    for d in ["mean_kwh", "profile_corr", "evening_share"]
+}
+corr_tab = pd.DataFrame(
+    [dict(gain=g, descriptor=d, spearman=r, p_value=p) for (g, d), (r, p) in CORR.items()]
+)
+N["n_gain_xgb"] = int((gain["gain_xgb"] < 0).sum())
+N["best_gainer"] = gain["unique_id"][0]
+N["best_gainer_gain"] = float(gain["gain_xgb"][0])
+N["worst_loser"] = gain["unique_id"][-1]
+N["worst_loser_gain"] = float(gain["gain_xgb"][-1])
+N["worst_loser_corr"] = float(gain["profile_corr"][-1])
+N["n_scaling_helps"] = int((gain["gain_scaling"] < 0).sum())
+N["corr"] = {f"{g}|{d}": v for (g, d), v in CORR.items()}
+N["n_corr_sig"] = sum(p < 0.05 for _, p in CORR.values())
+N["n_corr"] = len(CORR)
+N["gain_abs_med"] = float(gain["gain_xgb"].abs().median())
+N["gain_mean"] = float(gain["gain_xgb"].mean())
+N["n_gain_big"] = int((gain["gain_xgb"].abs() > 0.2).sum())
+N["scaling_abs_med"] = float(gain["gain_scaling"].abs().median())
+r_typ, p_typ = CORR[("gain_xgb", "profile_corr")]
+N["rho_typ"], N["p_typ"] = r_typ, p_typ
+N["typ_dir"] = "more" if r_typ < 0 else "less"  # negative rho: typical households have lower (better) gain
+r_size, p_size = CORR[("gain_xgb", "mean_kwh")]
+N["rho_size"], N["p_size"] = r_size, p_size
+r_ets, p_ets = CORR[("gain_ets", "mean_kwh")]
+N["rho_ets_size"], N["p_ets_size"] = r_ets, p_ets
+N["ets_size_dir"] = "larger" if r_ets > 0 else "smaller"
+r_sc, p_sc = CORR[("gain_scaling", "mean_kwh")]
+N["rho_sc_size"], N["p_sc_size"] = r_sc, p_sc
+atyp = gain.filter(pl.col("profile_corr") < 0.5).sort("profile_corr")
+N["atyp"] = "; ".join(
+    f"{u} (typicality {c:.2f}, peak {s / 2:.1f} h, gain {v:+.2f})"
+    for u, c, s, v in zip(atyp["unique_id"], atyp["profile_corr"], atyp["peak_slot"], atyp["gain_xgb"])
+)
+N["n_atyp_lose"] = int((atyp["gain_xgb"] > 0).sum())
+N["n_atyp"] = atyp.height
+N["n_bonf"] = sum(p < 0.05 / len(CORR) for _, p in CORR.values())
+N["size_txt"] = "not clear on this evidence" if p_size >= 0.05 else "below 0.05 but one of several tests"
+N["sc_txt"] = "not clear" if p_sc >= 0.05 else "below 0.05 but one of several tests"
+gainers = atyp.filter(pl.col("gain_xgb") < 0)
+if gainers.height:
+    N["atyp_gainer"] = gainers["unique_id"][0]
+    N["atyp_gainer_lxgb"] = float(gainers["LocalXGB"][0])
+    k = mase_w.sort("LocalXGB", descending=True)["unique_id"].to_list().index(N["atyp_gainer"]) + 1
+    N["atyp_gainer_rank_txt"] = "highest" if k == 1 else f"number {k} highest"
+assert gainers.height == 1 and N["n_atyp_lose"] == N["n_atyp"] - 1  # "do not all lose", "the one that gains"
+dflt = gain.filter(pl.col("unique_id") == config.DEFAULT_ID)
+N["default_gain"] = float(dflt["gain_xgb"][0])
+N["default_rank"] = int(gain["unique_id"].to_list()[::-1].index(config.DEFAULT_ID) + 1)  # 1 = loses most
+N["default_corr"] = float(dflt["profile_corr"][0])
+N["default_corr_rank"] = int(desc.sort("profile_corr")["unique_id"].to_list().index(config.DEFAULT_ID) + 1)
+assert N["typ_dir"] == "more" and N["default_gain"] > 0  # takeaways: typical gain, default household loses
+```
+
+- Scaling not mattering is a surprise given the factor of `{python} f"{N['scale_ratio']:.0f}"` in scale. A hypothesis, not tested here: tree splits on the lag values already separate households by level (a household whose lag 48 is above 1 kWh is a large household), so the raw model can learn level-specific branches without being told. Per household the two versions still differ: the median absolute MASE change from scaling is `{python} f"{N['scaling_abs_med']:.3f}"`, and scaling helps on `{python} N['n_scaling_helps']` of `{python} N['n_series']` households.
+
+```{python}
+#| label: tbl-gain-corr
+#| tbl-cap: "Spearman rank correlation between a household's gain (MASE of the global v2-global-scaled minus MASE of the comparison model; negative = global better) and three descriptors of the household computed on its training weeks. gain_scaling compares the scaled with the unscaled global model. 34 households, one test day; nine tests, so one p-value near 0.05 is weak evidence."
+#| output: asis
+print(corr_tab.to_markdown(index=False, floatfmt=".3f"))
+```
+
+- **Equal on average, different per household.** The mean gain is `{python} f"{N['gain_mean']:+.3f}"` MASE, but the median absolute gain is `{python} f"{N['gain_abs_med']:.3f}"` and `{python} N['n_gain_big']` of `{python} N['n_series']` households move by more than 0.2 in either direction. Pooling helps `{python} N['n_gain_xgb']` households (largest gain `{python} N['best_gainer']`, `{python} f"{N['best_gainer_gain']:+.2f}"`) and hurts the rest (largest loss `{python} N['worst_loser']`, `{python} f"{N['worst_loser_gain']:+.2f}"`). Part of this spread is one-day noise in both models, so a single household's gain is weak evidence.
+- **Typical households tend to gain more (weak evidence).** The Spearman correlation between the gain and typicality is `{python} f"{N['rho_typ']:.2f}"` (p = `{python} f"{N['p_typ']:.3f}"`): the more a household's daily shape resembles the others', the `{python} N['typ_dir']` it tends to gain from pooling. This is the direction the heterogeneity argument predicts, but it is one of `{python} N['n_corr']` tests on one day, and `{python} N['n_corr_sig']` of them have p below 0.05. After a Bonferroni correction for `{python} N['n_corr']` tests (threshold `{python} f"{0.05 / N['n_corr']:.4f}"`), `{python} N['n_bonf']` remain. Treat it as a hypothesis worth checking on more days.
+- **The atypical households do not all lose.** The `{python} N['n_atyp']` households with typicality below 0.5: `{python} N['atyp']`. `{python} N['n_atyp_lose']` of `{python} N['n_atyp']` lose from pooling; the one that gains, `{python} N['atyp_gainer']`, had the `{python} N['atyp_gainer_rank_txt']` local XGBoost MASE of all households (`{python} f"{N['atyp_gainer_lxgb']:.2f}"`), so its gain says more about a poor local fit on this day than about pooling (see @tbl-gain).
+- **Size.** The correlation of the gain with mean use is `{python} f"{N['rho_size']:.2f}"` (p = `{python} f"{N['p_size']:.3f}"`), `{python} N['size_txt']`. Against local ETS the global model falls further behind on `{python} N['ets_size_dir']` households (`{python} f"{N['rho_ets_size']:.2f}"`, p = `{python} f"{N['p_ets_size']:.3f}"`). The correlation between the gain from scaling and size is `{python} N['sc_txt']` (`{python} f"{N['rho_sc_size']:.2f}"`, p = `{python} f"{N['p_sc_size']:.3f}"`).
+- **The default household of chapters 03 to 13 (`{python} config.DEFAULT_ID`) loses from pooling**: gain `{python} f"{N['default_gain']:+.2f}"`, the number `{python} N['default_rank']` loser of `{python} N['n_series']`. It is also the number `{python} N['default_corr_rank']` least typical household (typicality `{python} f"{N['default_corr']:.2f}"`, a late-morning peak). A global model trained on this block would serve that household worse than its own model.
+
+```{python}
+#| label: fig-gain-scatter
+#| fig-cap: "Gain from pooling for each household: MASE of the global scaled XGBoost minus MASE of the local XGBoost of chapter 15 (below zero = the global model is better), against mean use on a log axis (households span more than an order of magnitude). Colour is typicality, the correlation of the household's daily shape with the other households'. Look for a slope or for the low-typicality households sitting above zero."
+g = gain.to_pandas()
+fig = px.scatter(g, x="mean_kwh", y="gain_xgb", color="profile_corr", log_x=True, hover_name="unique_id",
+                 color_continuous_scale="Viridis",
+                 labels={"mean_kwh": "Mean use (kWh per half hour, log axis)",
+                         "gain_xgb": "MASE global minus MASE local", "profile_corr": "Typicality"})
+fig.add_hline(y=0, line_dash="dot")
+fig.update_layout(height=420, margin=dict(l=40, r=10, t=10, b=40))
+fig
+```
+
+```{python}
+#| label: tbl-gain
+#| tbl-cap: "Per-household MASE of the local models (chapter 15) and of the unscaled and scaled global XGBoost, sorted by gain_xgb (global scaled minus local XGBoost; negative = pooling helps). mean_kwh in kWh per half hour, peak_hour is the hour of the average daily peak, profile_corr the typicality. All descriptors from the 8 training weeks."
+#| output: asis
+show = gain.with_columns(peak_hour=pl.col("peak_slot") / 2).select(
+    "unique_id", "mean_kwh", "peak_hour", "profile_corr", "LocalXGB", "ETS_ANA", "G_raw", "G_scaled", "gain_xgb"
+).to_pandas()
+print(show.to_markdown(index=False, floatfmt=".3f"))
+```
+
+```{python}
+#| label: fig-extremes
+#| fig-cap: "Relative daily profile (use divided by the household's mean, dimensionless) over the 8 training weeks of the two households that gain most from pooling and the two that lose most, against the mean over all households (black). Compare how closely each line follows the black one."
+ext = gain["unique_id"].head(2).to_list() + gain["unique_id"].tail(2).to_list()
+lab = {u: ("gains" if k < 2 else "loses") for k, u in enumerate(ext)}
+fig = go.Figure()
+fig.add_scatter(x=mean_prof.index, y=mean_prof.values, name="Mean over households", line=dict(color="black", width=3))
+for u in ext:
+    p = long_prof[long_prof["unique_id"] == u]
+    fig.add_scatter(x=p["hour"], y=p["rel"], name=f"{u} ({lab[u]})",
+                    line=dict(dash="solid" if lab[u] == "gains" else "dash"))
+fig.update_layout(height=420, margin=dict(l=40, r=10, t=10, b=40), xaxis_title="Hour of day",
+                  yaxis_title="Use relative to household mean")
+fig
+```
+
+### Cost: one fit against 34
+
+```{python}
+#| label: cost
+SECONDS = dict(run.seconds)
+local_sec = {k: float(local.filter(pl.col("iteration") == it)["fit_seconds"][0]) for k, it in LOCAL.items()}
+cost = pd.DataFrame(
+    [dict(model=ITER[c], scope="global, 1 fit", fit_seconds=SECONDS[c]) for c in GLOBAL]
+    + [dict(model=f"{k} ({LOCAL[k]})", scope=f"local, {N['n_series']} fits", fit_seconds=v) for k, v in local_sec.items()]
+)
+N["sec_g_scaled"] = SECONDS["G_scaled"]
+N["sec_g_52w"] = SECONDS["G_52w"]
+N["sec_local_xgb"] = local_sec["LocalXGB"]
+N["sec_local_ets"] = local_sec["ETS_ANA"]
+N["speedup_xgb"] = N["sec_local_xgb"] / N["sec_g_scaled"]
+```
+
+```{python}
+#| label: tbl-cost
+#| tbl-cap: "Wall-clock seconds to fit and forecast all 34 households (one forecast origin, one thread for the tree models). Global rows are measured in this chapter, local rows read from chapter 15's MLflow runs, so they come from a different session on the same kind of machine."
+#| output: asis
+print(cost.to_markdown(index=False, floatfmt=".2f"))
+```
+
+- **One global fit is much cheaper than 34 local ones.** The main global model took `{python} f"{N['sec_g_scaled']:.2f}"` s for all households, against `{python} f"{N['sec_local_xgb']:.1f}"` s for the 34 local XGBoost fits of chapter 15, about `{python} f"{N['speedup_xgb']:.0f}"` times less. Even with 52 weeks per household the global fit took `{python} f"{N['sec_g_52w']:.1f}"` s.
+- Timings below a second vary between runs, and the local numbers come from another session, so read the ratio as an order of magnitude. A hypothesis we did not time separately: much of the local cost is overhead repeated per household (building features and starting a fit 34 times), not the trees themselves.
+- At fleet scale the difference is in maintenance as much as compute: one model to version, monitor and refit, against one per household.
+
+## Takeaways
+
+- **Pooling did not improve accuracy over the same model fitted locally.** With the same features, rows and trees, every global variant is within two standard errors of chapter 15's local XGBoost (largest $|t|$ `{python} f"{N['xgb_t_max']:.1f}"` on MASE) and wins on `{python} N['xgb_wins_min']` to `{python} N['xgb_wins_max']` of `{python} N['n_series']` households. `{python} N['n_g_clear_weekly']` of `{python} len(GLOBAL)` global variants are clearly better than the weekly seasonal naive on this one day.
+- **The model family mattered more than local against global.** Local ETS(A,N,A) beats every global tree model by `{python} f"{N['ets_mase_diff_min']:.2f}"` to `{python} f"{N['ets_mase_diff_max']:.2f}"` MASE, with $t$ of at least `{python} f"{N['ets_t_min']:.1f}"`, and remains the best model on this panel.
+- **Equal averages hide large per-household swings.** Half the households move by more than `{python} f"{N['gain_abs_med']:.2f}"` MASE when their local model is replaced by the global one. Typical households tend to gain and atypical ones (including the default household, gain `{python} f"{N['default_gain']:+.2f}"`) tend to lose (Spearman `{python} f"{N['rho_typ']:.2f}"`, p = `{python} f"{N['p_typ']:.3f}"`), a hypothesis that needs more test days.
+- **The standard global recipe changed little here.** Per-series scaling, a household identifier, static descriptors, a longer history and LightGBM all stay within 2.5 standard errors of the scaled XGBoost, despite households that differ in scale by a factor of `{python} f"{N['scale_ratio']:.0f}"`. The ACORN group could not help: all households share one.
+- **The clear win is cost.** One global fit took `{python} f"{N['sec_g_scaled']:.2f}"` s for 34 households, about `{python} f"{N['speedup_xgb']:.0f}"` times less than 34 local tree fits.
+- **When to use it in practice**: choose a global model when there are many series, some with short histories (cold start), or when one model must be maintained instead of thousands, and accept that atypical series may be served worse. When every series has weeks of history and a strong seasonal model such as ETS is affordable per series, a local model was more accurate on this panel.
+
+## Exercises
+
+1. **Cold start.** Refit `v2-global-scaled` with one household's history cut to its last 3 days, and forecast that household. Compare with a local XGBoost on the same 3 days, which cannot even build its lag-336 feature.
+2. Replace the one-hot identifier of `v3` with a single integer code. Trees can still split on it, but the order of the codes is arbitrary. Does the score change?
+3. Fit `v2-global-scaled` with `LocalRobustScaler` (median and interquartile range) instead of the standard scaler. Households with a few very large spikes are the ones to watch.
+4. Repeat the comparison on a different test day (change `config.PROTOCOLS` in a scratch copy, not in the repo). Do the same households gain from pooling?
+5. Load all 50 households of block 7 (`load_panel(common_end=False)` with a suitable test day) or several blocks with different ACORN groups, and add the ACORN group as a static feature. Does it now carry information?
+
+## Further reading
+
+- Montero-Manso & Hyndman (2021), *Principles and algorithms for forecasting groups of time series: locality and globality*, International Journal of Forecasting.
+- Januschowski et al. (2020), *Criteria for classifying forecasting methods*, International Journal of Forecasting (local and global as a classification axis).
+- Bandara, Bergmeir & Smyl (2020), *Forecasting across time series databases using recurrent neural networks on groups of similar series*, Expert Systems with Applications.
+- [MLForecast documentation](https://nixtlaverse.nixtla.io/mlforecast/), in particular [target transforms](https://nixtlaverse.nixtla.io/mlforecast/target_transforms.html).

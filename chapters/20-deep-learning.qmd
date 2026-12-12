@@ -1,0 +1,693 @@
+---
+title: "Deep learning for forecasting: an introduction"
+---
+
+## Why this chapter
+
+- Every model so far was built by hand around a structure we chose: seasonal states (ETS), lagged values and errors (ARIMA), calendar curves (regression), or a feature table we designed (machine learning chapters). A neural network **learns the mapping from a window of past values to the next day directly**, with very few structural choices.
+- This chapter is the introduction to the deep learning part of the book. It explains what a neural network is, how it is trained, and how forecasting becomes a supervised learning problem for it. Then it fits the simplest family, **feed-forward networks** (MLP, N-BEATS, N-HiTS), on the default household with the same split and metrics as every other chapter.
+- The question it answers: on one household, with a CPU budget of a few minutes, does a neural network beat the best statistical and machine learning models? The later chapters cover recurrent networks (chapter 21), attention and transformers (chapter 22), one network trained on many households (chapter 23) and probabilistic networks (chapter 24).
+
+```{python}
+#| label: setup
+import logging
+import time
+import warnings
+from datetime import timedelta
+
+import numpy as np
+import pandas as pd
+import plotly.graph_objects as go
+import polars as pl
+import torch
+from neuralforecast import NeuralForecast
+from neuralforecast.losses.pytorch import MAE
+from neuralforecast.models import MLP, NBEATS, NHITS
+from plotly.subplots import make_subplots
+
+from tsf import config, tracking
+from tsf.cvrun import CVVariant, run_variants
+from tsf.data import load_series
+from tsf.evaluation import paired_compare, score, window_mae
+from tsf.plotting import setup_plotly
+torch.set_num_threads(config.TORCH_THREADS)  # fixed thread count: repeatable numbers between renders
+
+warnings.filterwarnings("ignore")
+for name in ("pytorch_lightning", "lightning", "lightning.pytorch", "lightning.fabric", "lightning_fabric"):
+    logging.getLogger(name).setLevel(logging.ERROR)
+setup_plotly()
+CHAPTER = "20-deep-learning"
+CV10, SINGLE = "single-h48-cv10", "single-h48"
+FAMILY = "deep-learning"
+
+
+class Numbers(dict):
+    """Numbers quoted in the text. A missing key gives NaN, so a text line never crashes the render."""
+
+    def __missing__(self, key):
+        return float("nan")
+
+
+def md(df, **kw):
+    """Markdown table with NaN shown as a dash (tabulate only treats None as missing)."""
+    return df.astype(object).where(df.notna(), None).to_markdown(missingval="-", **kw)
+
+
+N = Numbers()
+series = load_series().select("unique_id", "ds", "y")
+N["n_obs"] = series.height
+N["n_days"] = series.height // config.SEASON_LENGTH
+```
+
+## Intuition
+
+- **A neuron is a weighted sum followed by a bend.** It takes some numbers, multiplies each by a weight, adds them up with a constant, and passes the total through a simple non-linear function (for example "keep it if positive, otherwise zero"). On its own it is a linear regression with a kink.
+- **A layer is many neurons side by side, a network is layers in a row.** The first layer reads the input, each next layer reads the outputs of the previous one. Stacking bends lets the network draw curves and interactions that no single linear model can: "if the morning was high *and* it is a weekday, the evening will be high".
+- **Training is trial and error with a compass.** Start with random weights, forecast, measure the error, and nudge every weight a little in the direction that lowers the error. The "direction" is the gradient, and backpropagation is the bookkeeping that computes it for every weight at once.
+- **For forecasting, the input is a window of recent history and the output is the whole next day.** Take the last week of half-hourly readings (336 numbers) as input and the next 48 readings as the target. Slide that pair along two years of data and you have tens of thousands of training examples from one household.
+- **A network can memorise.** With hundreds of thousands of weights and one household, it can learn the training days by heart and forecast new days badly. Holding out a validation period and stopping when its error stops falling is the standard guard.
+
+## The model in depth
+
+### A neuron and a layer
+
+A layer maps an input vector $\mathbf a^{(l-1)}$ to an output vector $\mathbf a^{(l)}$:
+
+$$\mathbf z^{(l)} = \mathbf W^{(l)}\mathbf a^{(l-1)} + \mathbf b^{(l)}, \qquad \mathbf a^{(l)} = \phi\big(\mathbf z^{(l)}\big)$$
+
+- $l$ is the layer number, $\mathbf a^{(0)} = \mathbf x$ is the input and $\mathbf a^{(l)}$ the output of layer $l$.
+- $\mathbf W^{(l)}$ is the weight matrix (one row per neuron), $\mathbf b^{(l)}$ the bias vector, and $\mathbf z^{(l)}$ the pre-activation.
+- $\phi$ is the **activation function**, applied element by element. All models in this chapter use the rectified linear unit $\phi(z) = \text{ReLU}(z) = \max(0, z)$. Without $\phi$, any stack of layers collapses into one linear map.
+- The last layer has no activation, so the output can take any real value.
+
+### Forecasting as supervised learning
+
+- Write $y_t$ for the energy use in half hour $t$. Pick an **input size** $L$ and a **horizon** $H$ (here $H = 48$, one day). Each training example is a pair
+
+$$\mathbf x_t = (y_{t-L+1}, \dots, y_t) \in \mathbb R^{L}, \qquad \mathbf y_t = (y_{t+1}, \dots, y_{t+H}) \in \mathbb R^{H}.$$
+
+- The network $f_\theta$, with all weights and biases collected in $\theta$, maps $\mathbf x_t$ to a forecast $\hat{\mathbf y}_t = f_\theta(\mathbf x_t) \in \mathbb R^H$.
+- **Multi-output by default.** The last layer has $H$ neurons, one per half hour of the next day, so the whole day comes out in one pass. This is the *direct multi-output* strategy of chapter 12, not the *recursive* strategy of chapter 11 (which predicts one step and feeds it back). Errors cannot compound along the horizon, and each lead time gets its own output weights.
+- Every position $t$ of the training data with $L$ values before it and $H$ after it gives one example. The network never sees a calendar feature unless we add one: everything it knows about "time of day" or "weekday" must be read off the shape of the input window. With $L = 336$ the window always contains the same half hour one day and one week earlier.
+
+### The loss and gradient descent
+
+- The models are trained on the **mean absolute error** over a batch $\mathcal B$ of windows and the $H$ lead times:
+
+$$\mathcal L(\theta) = \frac{1}{|\mathcal B|\,H}\sum_{t \in \mathcal B}\sum_{k=1}^{H}\big|y_{t+k} - \hat y_{t+k}\big|$$
+
+- Here $|\mathcal B|$ is the number of windows in the batch and $\hat y_{t+k}$ the $k$-th output of $f_\theta(\mathbf x_t)$. It is the same MAE the book uses to compare models, computed in scaled units (see below).
+- **Gradient descent** moves the weights against the gradient, with a learning rate $\eta$:
+
+$$\theta \leftarrow \theta - \eta\,\nabla_\theta \mathcal L(\theta)$$
+
+- Using a random batch of windows per step instead of all windows is **stochastic** gradient descent: each step is cheap and noisy. One step here means one batch. `neuralforecast` uses the Adam optimiser, a variant that keeps a running average of past gradients and their squares and scales the step for each weight separately.
+
+### Backpropagation in one paragraph
+
+The gradient of the loss with respect to every weight comes from the chain rule, applied from the output back to the input. Define the error signal of layer $l$ as $\boldsymbol\delta^{(l)} = \partial \mathcal L / \partial \mathbf z^{(l)}$. At the output it is the derivative of the loss with respect to the forecast. Moving one layer back,
+
+$$\boldsymbol\delta^{(l)} = \big(\mathbf W^{(l+1)\top}\boldsymbol\delta^{(l+1)}\big) \odot \phi'\big(\mathbf z^{(l)}\big), \qquad \frac{\partial \mathcal L}{\partial \mathbf W^{(l)}} = \boldsymbol\delta^{(l)}\,\mathbf a^{(l-1)\top}, \qquad \frac{\partial \mathcal L}{\partial \mathbf b^{(l)}} = \boldsymbol\delta^{(l)},$$
+
+where $\odot$ is element-wise multiplication and $\phi'$ the derivative of the activation (for ReLU, 1 where $z>0$ and 0 elsewhere). One forward pass stores every $\mathbf z^{(l)}$ and $\mathbf a^{(l)}$; one backward pass reuses them to get all gradients at roughly the cost of a second forward pass. Libraries such as PyTorch do this automatically (automatic differentiation).
+
+### Scaling
+
+- Gradient descent works best when inputs and targets are of order one. Energy use is in kWh per half hour, mostly between 0 and 1, but households differ in level and a single household drifts over the seasons.
+- `neuralforecast` scales **each window separately** with statistics of its own input part. With `scaler_type="robust"`, used here,
+
+$$\tilde y = \frac{y - \operatorname{median}(\mathbf x_t)}{\operatorname{mad}(\mathbf x_t)}, \qquad \operatorname{mad}(\mathbf x_t) = \frac{1}{L}\sum_{i}\big|x_{t,i} - \operatorname{median}(\mathbf x_t)\big|,$$
+
+  applied to both the input window and its target. The network forecasts $\tilde y$, and the forecast is mapped back to kWh with the same median and mad.
+- The median and the mean absolute deviation are less affected by the short spikes of this series than the mean and standard deviation. The household has exact zeros, which is harmless here (unlike a log transform).
+
+### Overfitting, validation and early stopping
+
+- A network with many weights can drive the training loss down by memorising training windows. The symptom is a training loss that keeps falling while the error on unseen windows stalls or rises.
+- **Validation:** the last `val_size` half hours before the forecast origin are held out of training. Every `val_check_steps` steps the model forecasts them and records the validation MAE (in kWh).
+- **Early stopping:** if the validation loss has not improved for `early_stop_patience_steps` *checks* (not steps), training stops. In `neuralforecast` 3.4 the weights at the moment of stopping are kept, not the weights of the best check (checked in the library code: it uses the plain PyTorch Lightning `EarlyStopping` callback, which does not restore weights).
+- Other guards, not used here: smaller networks, dropout, weight decay, and more data (chapter 23 trains one network on many households).
+
+### The main architecture families
+
+- **Multilayer perceptron (MLP).** The input window goes through a few fully connected ReLU layers and a final linear layer with $H$ outputs. It treats the $L$ inputs as an unordered vector: it has no built-in notion that $y_{t-1}$ and $y_{t-2}$ are neighbours. Fitted in this chapter.
+- **N-BEATS** (Oreshkin et al., 2020). A deep stack of MLP blocks with two outputs each. Block $\ell$ reads its input $\mathbf x_\ell$ and produces coefficients $\boldsymbol\theta^b_\ell$ and $\boldsymbol\theta^f_\ell$, which multiply fixed or learned **basis vectors** to give a *backcast* $\hat{\mathbf x}_\ell = \mathbf V^b_\ell\boldsymbol\theta^b_\ell$ (its reconstruction of the input) and a *forecast* $\hat{\mathbf y}_\ell = \mathbf V^f_\ell\boldsymbol\theta^f_\ell$. The next block sees what is left, $\mathbf x_{\ell+1} = \mathbf x_\ell - \hat{\mathbf x}_\ell$, and the final forecast is $\hat{\mathbf y} = \sum_\ell \hat{\mathbf y}_\ell$. With a polynomial basis (trend stack) and a Fourier basis (seasonality stack), the forecast splits into readable components, much like a decomposition. Fitted in this chapter.
+- **N-HiTS** (Challu et al., 2023). N-BEATS with two changes: each block first **max-pools** its input with kernel size $k_\ell$ (it looks at a coarser version of the window), and it outputs only $\lceil H/r_\ell\rceil$ forecast coefficients that are **interpolated** to the $H$ lead times. Early blocks with large $r_\ell$ can only produce smooth, slow shapes, late blocks fill in fine detail. This divides the work by frequency and cuts the number of weights. Fitted in this chapter.
+- **Recurrent networks** (RNN, LSTM, GRU) read the window one step at a time and carry a hidden state forward, so order is built in. Chapter 21.
+- **Attention and transformers** (TFT, PatchTST, Informer-style models) let every output look directly at every input position with learned weights. Chapter 22.
+- **Global models** train one network on many series, which is where deep learning usually gains most over local statistical models (chapter 23). **Probabilistic networks** output a distribution instead of a point (chapter 24).
+
+## Assumptions and failure modes
+
+- **Enough data per parameter.** The networks here have tens to hundreds of thousands of weights (counted below) and are trained on one household. Overfitting is the main risk, and the result depends on the validation scheme.
+- **Randomness.** Weights start random and batches are drawn at random. Two seeds give two different models. We fix the seed for reproducibility and measure how much the score moves across seeds.
+- **The window must contain the signal.** A network can only use what is in its $L$ inputs. With $L = 96$ (two days) it cannot see last week; with $L = 336$ it can. We try both.
+- **Scaling choices matter.** Without scaling, training can diverge or crawl. Per-window scaling also removes the level of each window, so the network forecasts shapes relative to recent history.
+- **Optimisation can stop early or late.** A fixed `max_steps` may be too short (underfit) or too long (overfit). Early stopping needs a validation period that resembles the test days.
+- **Cost.** Training takes seconds to minutes on a CPU, against milliseconds for a seasonal naive. Retraining for every forecast origin multiplies that cost.
+
+## Implementation
+
+- [`neuralforecast`](https://nixtlaverse.nixtla.io/neuralforecast/) (Nixtla) implements the models in PyTorch with a common interface: `NeuralForecast(models=[...], freq=...)`, then `fit`, `predict` or `cross_validation`, on the same `unique_id, ds, y` frame as `statsforecast` and `mlforecast`. Docs: [MLP](https://nixtlaverse.nixtla.io/neuralforecast/models.mlp.html), [N-BEATS](https://nixtlaverse.nixtla.io/neuralforecast/models.nbeats.html), [N-HiTS](https://nixtlaverse.nixtla.io/neuralforecast/models.nhits.html).
+- What it does automatically: builds all $(\mathbf x_t, \mathbf y_t)$ windows from the series, samples `windows_batch_size` of them per training step, scales each window (`scaler_type`), trains with Adam, holds out the last `val_size` points for validation, and maps the forecast back to the original units.
+- **What the loss curves mean.** The training loss is computed on the **scaled** windows, the validation loss on the **original kWh** scale (checked in the library code). The two curves are on different scales and must not be overlaid on one axis.
+- **`cross_validation(refit=False)`** trains once on the data before the first test window (minus the validation period) and then forecasts every window from the actual history up to its cutoff. **`refit=True`** retrains for each window, but it **continues from the previous window's weights** instead of starting again (we checked this on a small example: the first training loss of the second fit equals the trained level of the first fit, not the random-start level). To retrain from scratch for each window, as the statistical chapters do, we build a new model per window in a small loop.
+- **Reproducibility.** We set `random_seed` in each model and call `torch.manual_seed` before each fit, and train on the CPU (`accelerator="cpu"`). On this setup two runs with the same seed gave identical forecasts.
+- Lightning's progress bars, model summaries, loggers and checkpoints are switched off so the chapter output stays clean and no files are written.
+
+## Fit on London data
+
+### Settings
+
+```{python}
+#| label: settings
+H = config.H
+VAL_SIZE = config.WEEK_LENGTH  # one week before each forecast origin, held out for early stopping
+MAX_STEPS = 500
+VAL_CHECK = 50  # validate every 50 steps
+PATIENCE = 5  # stop after 5 checks (250 steps) without improvement
+SCALER = "robust"
+HIDDEN = 256
+INPUTS = {"v1": 2 * H, "v2": config.WEEK_LENGTH}  # two days (as in the old notebook) and one week
+TRAINER = dict(accelerator="cpu", logger=False, enable_progress_bar=False, enable_model_summary=False)
+COMMON = dict(h=H, max_steps=MAX_STEPS, scaler_type=SCALER, loss=MAE(), valid_loss=MAE(),
+              val_check_steps=VAL_CHECK, early_stop_patience_steps=PATIENCE, learning_rate=1e-3,
+              windows_batch_size=1024, **TRAINER)
+ARCH = {  # model -> (constructor, architecture parameters)
+    "MLP": (MLP, dict(num_layers=2, hidden_size=HIDDEN)),
+    "NBEATS": (NBEATS, dict(mlp_units=[[HIDDEN, HIDDEN]] * 3)),  # default stacks: identity, trend, seasonality
+    "NHITS": (NHITS, dict(mlp_units=[[HIDDEN, HIDDEN]] * 3, n_pool_kernel_size=[16, 8, 1],
+                          n_freq_downsample=[24, 12, 1])),
+}
+
+
+def build(model, input_size, alias, seed=config.SEED):
+    cls, arch = ARCH[model]
+    return cls(input_size=input_size, alias=alias, random_seed=seed, **arch, **COMMON)
+
+
+N["max_steps"], N["val_check"], N["patience"] = MAX_STEPS, VAL_CHECK, PATIENCE
+N["patience_steps"] = PATIENCE * VAL_CHECK
+N["val_days"] = VAL_SIZE // config.SEASON_LENGTH
+N["n_params"] = {m: int(sum(p.numel() for p in build(m, INPUTS["v2"], m).parameters())) for m in ARCH}
+N["n_params_v1"] = {m: int(sum(p.numel() for p in build(m, INPUTS["v1"], m).parameters())) for m in ARCH}
+N["n_train_windows"] = N["n_obs"] - config.H - VAL_SIZE - INPUTS["v2"] - H + 1  # single-h48, one-week input
+```
+
+- **Input size:** `{python} INPUTS['v1']` half hours (two days, the setting of the old notebook) in iteration `v1`, and `{python} INPUTS['v2']` (one week) in `v2` and `v3`. **Horizon:** `{python} H`.
+- **Size:** two hidden layers of `{python} HIDDEN` units for the MLP; three blocks of two `{python} HIDDEN`-unit layers for N-BEATS and N-HiTS (the library default is 512). With the one-week input this gives `{python} f"{N['n_params']['MLP']:,}"` weights (MLP), `{python} f"{N['n_params']['NBEATS']:,}"` (N-BEATS) and `{python} f"{N['n_params']['NHITS']:,}"` (N-HiTS). N-HiTS pools its input with kernels 16, 8 and 1 and outputs 2, 4 and 48 forecast coefficients per block.
+- **Training:** at most `{python} N['max_steps']` steps of `1024` windows sampled from the whole history (about `{python} f"{N['n_train_windows']:,}"` possible windows for the single test day), Adam with learning rate 0.001. N-BEATS and N-HiTS halve the learning rate 3 times during training (library default); the MLP keeps it constant.
+- **Validation and early stopping:** the last `{python} N['val_days']` days before the forecast origin are held out. Validation every `{python} N['val_check']` steps; stop after `{python} N['patience']` checks (`{python} N['patience_steps']` steps) without improvement.
+- **Scaler:** `{python} SCALER` per window. **Seed:** `config.SEED` for every logged run. **Device:** CPU.
+- These settings were chosen to fit the time budget of the chapter, not tuned on the test windows.
+
+### Variants
+
+- `v1-in96`: input of two days, trained once (`refit=False`).
+- `v2-in336`: input of one week, trained once (`refit=False`).
+- `v3-in336-refit`: input of one week, a **new model trained from scratch for each window**. This matches the statistical chapters, which refit at every cutoff. On `single-h48` there is only one window, so `v3` repeats `v2` there with an independent fit.
+- Each of the three models (MLP, N-BEATS, N-HiTS) runs in each iteration, under both protocols.
+
+```{python}
+#| label: variants
+TRAJ = {}  # (protocol, column) -> fitted model, for loss curves and step counts
+
+
+def cv_once(model, input_size, column):
+    """neuralforecast cross-validation, trained once before the first window."""
+    def run(cfg):
+        torch.manual_seed(config.SEED)
+        nf = NeuralForecast(models=[build(model, input_size, column)], freq=config.FREQ)
+        cv = nf.cross_validation(series, n_windows=cfg["n_windows"], step_size=cfg["step_size"],
+                                 val_size=VAL_SIZE, refit=False)
+        TRAJ[(cfg["n_windows"], column)] = nf.models[0]
+        return cv.select("unique_id", "ds", "cutoff", "y", column)
+    return run
+
+
+def cv_refit(model, input_size, column):
+    """A fresh model per window: fit on everything up to the cutoff, forecast the next h."""
+    def run(cfg):
+        last = series["ds"].max()
+        step = timedelta(minutes=30)
+        parts = []
+        for i in range(cfg["n_windows"]):
+            cutoff = last - step * (cfg["h"] + (cfg["n_windows"] - 1 - i) * cfg["step_size"])
+            torch.manual_seed(config.SEED)
+            nf = NeuralForecast(models=[build(model, input_size, column)], freq=config.FREQ)
+            nf.fit(series.filter(pl.col("ds") <= cutoff), val_size=VAL_SIZE)
+            fc = nf.predict().with_columns(cutoff=pl.lit(cutoff))
+            parts.append(fc.join(series.select("ds", "y"), on="ds", how="left"))
+            TRAJ[(cfg["n_windows"], column, i)] = nf.models[0]
+        return pl.concat(parts).select("unique_id", "ds", "cutoff", "y", column)
+    return run
+
+
+ITERATIONS = {  # iteration -> (input size, cross-validation builder, refit)
+    "v1-in96": (INPUTS["v1"], cv_once, False),
+    "v2-in336": (INPUTS["v2"], cv_once, False),
+    "v3-in336-refit": (INPUTS["v2"], cv_refit, True),
+}
+
+
+def col(model, iteration):
+    return f"{model}_{iteration.split('-')[0]}"  # for example NHITS_v2
+
+
+def variant(model, iteration):
+    input_size, builder, refit = ITERATIONS[iteration]
+    params = dict(input_size=input_size, h=H, max_steps=MAX_STEPS, scaler_type=SCALER, loss="MAE",
+                  learning_rate=1e-3, windows_batch_size=1024, val_size=VAL_SIZE, val_check_steps=VAL_CHECK,
+                  early_stop_patience_steps=PATIENCE, refit=("from scratch per window" if refit else "no, trained once"),
+                  random_seed=config.SEED, accelerator="cpu", n_params=N["n_params" if input_size == INPUTS["v2"] else "n_params_v1"][model],
+                  **ARCH[model][1])
+    return CVVariant(col(model, iteration), model, iteration, builder(model, input_size, col(model, iteration)), params)
+
+
+PLAN = [(m, it) for it in ITERATIONS for m in ARCH]
+COLS = [col(m, it) for m, it in PLAN]
+start = time.perf_counter()
+RES = {}
+for protocol in (SINGLE, CV10):
+    RES[protocol] = run_variants(series, [variant(m, it) for m, it in PLAN], protocol=protocol,
+                                 chapter=CHAPTER, family=FAMILY)
+    assert not RES[protocol].failures, RES[protocol].failures
+N["fit_total"] = time.perf_counter() - start
+cv_single, cv_cv10 = RES[SINGLE].cv, RES[CV10].cv
+secs = RES[CV10].seconds
+N["n_logged"] = 2 * len(PLAN)
+N["secs"] = secs
+N["secs_once"] = {m: secs[col(m, "v2-in336")] for m in ARCH}
+N["secs_refit"] = {m: secs[col(m, "v3-in336-refit")] for m in ARCH}
+# on the single test day v3 (fresh model, own loop) and v2 (neuralforecast, trained once) do the same fit
+N["v3_v2_single_diff"] = max(float((cv_single[col(m, "v3-in336-refit")] - cv_single[col(m, "v2-in336")]).abs().max()) for m in ARCH)
+N["v3_v2_note"] = (
+    "On `single-h48` the two give identical forecasts (largest difference "
+    f"{N['v3_v2_single_diff']:.1e} kWh), which checks that the hand-written refit loop does the same fit as "
+    "`neuralforecast`'s own cross-validation." if N["v3_v2_single_diff"] < 1e-6 else
+    f"On `single-h48` the two differ by up to {N['v3_v2_single_diff']:.3f} kWh: the hand-written loop and "
+    "`neuralforecast`'s cross-validation do not draw the same training batches."
+)
+```
+
+- `{python} len(PLAN)` variants under two protocols: `{python} N['n_logged']` runs, logged with the family `{python} FAMILY`. `{python} N['v3_v2_note']`
+- All training and forecasting took `{python} f"{N['fit_total']:.0f}"` seconds. Trained once over 10 windows, a one-week model took `{python} f"{N['secs_once']['MLP']:.0f}"` s (MLP), `{python} f"{N['secs_once']['NBEATS']:.0f}"` s (N-BEATS) and `{python} f"{N['secs_once']['NHITS']:.0f}"` s (N-HiTS); retrained for every window, `{python} f"{N['secs_refit']['MLP']:.0f}"`, `{python} f"{N['secs_refit']['NBEATS']:.0f}"` and `{python} f"{N['secs_refit']['NHITS']:.0f}"` s.
+
+### What training looks like
+
+```{python}
+#| label: training-curve
+CURVE_MODEL = "NHITS"
+m = TRAJ[(1, col(CURVE_MODEL, "v2-in336"))]
+train_curve = pd.DataFrame(m.train_trajectories, columns=["step", "loss"])
+valid_curve = pd.DataFrame(m.valid_trajectories, columns=["step", "loss"])
+N["curve_steps"] = int(train_curve["step"].max()) + 1
+N["curve_best_step"] = int(valid_curve.loc[valid_curve["loss"].idxmin(), "step"])
+N["curve_best_val"] = float(valid_curve["loss"].min())
+N["curve_last_val"] = float(valid_curve["loss"].iloc[-1])
+N["curve_first_val"] = float(valid_curve["loss"].iloc[0])
+N["curve_train_first"] = float(train_curve["loss"].head(10).mean())
+N["curve_train_last"] = float(train_curve["loss"].tail(10).mean())
+N["stopped_early"] = N["curve_steps"] < MAX_STEPS
+# steps actually used by every model trained once
+N["steps_used"] = {c: int(len(TRAJ[(k, c)].train_trajectories)) for k in (1, 10) for c in COLS if (k, c) in TRAJ}
+N["n_early"] = sum(v < MAX_STEPS for v in N["steps_used"].values())
+N["n_once"] = len(N["steps_used"])
+N["curve_gap_end"] = N["curve_last_val"] - N["curve_best_val"]
+N["early_note"] = (
+    "Within this step budget early stopping never triggered: it acted as a safety net, not as a regulariser."
+    + (" The validation loss of the plotted model ended within 0.005 kWh of its minimum, so there is no sign of "
+       "training too long; a larger step budget might still help (not tested)." if N["curve_gap_end"] < 0.005 else "")
+    if N["n_early"] == 0 else
+    "Early stopping triggered for some models, so the step budget was enough for them."
+)
+```
+
+```{python}
+#| label: fig-training-curve
+#| fig-cap: "Training curve of N-HiTS with a one-week input, fitted for the single test day. Top: training loss per step (MAE on the scaled windows, a 20-step moving average in bold). Bottom: validation MAE in kWh on the held-out week, every 50 steps. The two losses are on different scales. Look at whether the validation loss is still falling when training ends."
+fig = make_subplots(rows=2, cols=1, shared_xaxes=True, vertical_spacing=0.08,
+                    subplot_titles=("Training loss (scaled MAE)", "Validation loss (MAE, kWh)"))
+fig.add_scatter(x=train_curve["step"], y=train_curve["loss"], name="train, per step", line=dict(width=1, color="lightgray"), row=1, col=1)
+fig.add_scatter(x=train_curve["step"], y=train_curve["loss"].rolling(20, min_periods=1).mean(), name="train, 20-step mean",
+                line=dict(width=2), row=1, col=1)
+fig.add_scatter(x=valid_curve["step"], y=valid_curve["loss"], name="validation", mode="lines+markers", row=2, col=1)
+fig.update_xaxes(title_text="Training step (one batch of 1024 windows)", row=2, col=1)
+fig.update_yaxes(title_text="scaled MAE", row=1, col=1)
+fig.update_yaxes(title_text="kWh per half hour", row=2, col=1)
+fig.update_layout(height=520, margin=dict(l=40, r=10, t=30, b=40))
+fig
+```
+
+- The training loss falls from about `{python} f"{N['curve_train_first']:.2f}"` (mean of the first 10 steps) to `{python} f"{N['curve_train_last']:.2f}"` (last 10 steps), in scaled units.
+- The validation MAE goes from `{python} f"{N['curve_first_val']:.3f}"` kWh at the first check to a minimum of `{python} f"{N['curve_best_val']:.3f}"` at step `{python} N['curve_best_step']`, and ends at `{python} f"{N['curve_last_val']:.3f}"`. Training `{python} "stopped early" if N['stopped_early'] else "ran to the step limit"` (`{python} N['curve_steps']` steps).
+- Across all `{python} N['n_once']` models trained once (both protocols), `{python} N['n_early']` stopped early; the others used all `{python} N['max_steps']` steps. `{python} N['early_note']`
+
+## Results
+
+Read back from MLflow, next to the references: weekly and daily seasonal naive (chapter 03), the best ETS (chapter 04, `v4-ana-s48`), the best ARIMA (chapter 05, `v4-sarima-200-011-s48`), and the best machine learning run of chapters 11 and 12 on each protocol.
+
+```{python}
+#| label: results
+ML_CHAPTERS = ("11-machine-learning", "12-ml-strategies")
+REF_FIXED = [("03-baselines", "v1-daily-s48"), ("03-baselines", "v2-weekly-s336"),
+             ("04-exponential-smoothing", "v4-ana-s48"), ("05-arima", "v4-sarima-200-011-s48")]
+
+
+def reference_rows(runs):
+    """Fixed references plus the lowest-MAE run of the machine learning chapters."""
+    fixed = pl.concat([runs.filter((pl.col("chapter") == c) & (pl.col("iteration") == i)) for c, i in REF_FIXED])
+    ml = runs.filter(pl.col("chapter").is_in(ML_CHAPTERS)).sort("mae").head(1)
+    return pl.concat([fixed, ml])
+
+
+def results(protocol):
+    runs = tracking.latest_runs(protocol)
+    cols = ["chapter", "model", "iteration", "mae", "rmse", "mase", "fit_seconds"]
+    both = pl.concat([runs.filter(pl.col("chapter") == CHAPTER).select(cols), reference_rows(runs).select(cols)])
+    return both.sort("mae").to_pandas()
+
+
+res_single, res_cv10 = results(SINGLE), results(CV10)
+```
+
+```{python}
+#| label: tbl-results-single
+#| tbl-cap: "Feed-forward networks and reference models on the single test day (single-h48), sorted by MAE. Noisy: one day only. fit_seconds includes training."
+#| output: asis
+print(md(res_single, index=False, floatfmt=".3f"))
+```
+
+```{python}
+#| label: tbl-results-cv10
+#| tbl-cap: "The same models over 10 daily windows (single-h48-cv10), sorted by MAE. v1 and v2 are trained once before the first window, v3 and the statistical references are refitted at every window. Trust this table over the single-day one."
+#| output: asis
+print(md(res_cv10, index=False, floatfmt=".3f"))
+```
+
+```{python}
+#| label: numbers
+def get(df, chapter, iteration, model=None, c="mae"):
+    m = (df["chapter"] == chapter) & (df["iteration"] == iteration)
+    if model is not None:
+        m &= df["model"] == model
+    return float(df.loc[m, c].iloc[0])
+
+
+pct = lambda a, b: 100 * (a / b - 1)  # a relative to b; positive = a is larger = worse
+dl10 = res_cv10[res_cv10["chapter"] == CHAPTER]
+dl1 = res_single[res_single["chapter"] == CHAPTER]
+for tag, df in (("s", res_single), ("c", res_cv10)):
+    N[f"{tag}_sn"] = get(df, "03-baselines", "v2-weekly-s336")
+    N[f"{tag}_daily"] = get(df, "03-baselines", "v1-daily-s48")
+    N[f"{tag}_ets"] = get(df, "04-exponential-smoothing", "v4-ana-s48")
+    N[f"{tag}_arima"] = get(df, "05-arima", "v4-sarima-200-011-s48")
+    for m, it in PLAN:
+        N[f"{tag}_{col(m, it)}"] = get(df, CHAPTER, it, m)
+ml_row = res_cv10[res_cv10["chapter"].isin(ML_CHAPTERS)].iloc[0]
+N["ml_chapter"], N["ml_model"], N["ml_iter"], N["c_ml"] = ml_row["chapter"], ml_row["model"], ml_row["iteration"], float(ml_row["mae"])
+best = dl10.sort_values("mae").iloc[0]
+N["best_model"], N["best_iter"], N["best_mae"] = best["model"], best["iteration"], float(best["mae"])
+BEST_COL = col(N["best_model"], N["best_iter"])
+N["best_vs_sn"], N["best_vs_ets"] = pct(N["best_mae"], N["c_sn"]), pct(N["best_mae"], N["c_ets"])
+N["best_vs_arima"], N["best_vs_ml"] = pct(N["best_mae"], N["c_arima"]), pct(N["best_mae"], N["c_ml"])
+N["n_runs"] = len(dl10)
+N["n_beat_sn"] = int((dl10["mae"] < N["c_sn"]).sum())
+N["n_beat_ets"] = int((dl10["mae"] < N["c_ets"]).sum())
+N["n_beat_arima"] = int((dl10["mae"] < N["c_arima"]).sum())
+best1 = dl1.sort_values("mae").iloc[0]
+N["s_best_model"], N["s_best_iter"], N["s_best_mae"] = best1["model"], best1["iteration"], float(best1["mae"])
+N["s_n_beat_sn"] = int((dl1["mae"] < N["s_sn"]).sum())
+N["s_first"] = f"{res_single.iloc[0]['model']} ({res_single.iloc[0]['chapter']}, {res_single.iloc[0]['iteration']})"
+N["c_first"] = f"{res_cv10.iloc[0]['model']} ({res_cv10.iloc[0]['chapter']}, {res_cv10.iloc[0]['iteration']})"
+N["best_fit"] = float(best["fit_seconds"])
+N["fit_ets"] = get(res_cv10, "04-exponential-smoothing", "v4-ana-s48", c="fit_seconds")
+N["fit_arima"] = get(res_cv10, "05-arima", "v4-sarima-200-011-s48", c="fit_seconds")
+```
+
+### Is a difference larger than its noise?
+
+- Ten windows is a small sample. For each comparison we take the per-window MAE of both models, the paired difference over the 10 windows, and its standard error (`tsf.evaluation.paired_compare`). A gap within two standard errors is reported as **not distinguishable**.
+- The reference forecasts are read from the `forecasts.parquet` artifact of their MLflow runs.
+
+```{python}
+#| label: noise
+import os
+
+os.environ["MLFLOW_ENABLE_ARTIFACTS_PROGRESS_BAR"] = "false"
+runs10 = tracking.latest_runs(CV10)
+
+
+def ref_frame(chapter, iteration):
+    row = runs10.filter((pl.col("chapter") == chapter) & (pl.col("iteration") == iteration)).sort("mae").head(1)
+    return tracking.load_forecasts(row["run_id"][0])
+
+
+FR = {
+    "weekly seasonal naive": ref_frame("03-baselines", "v2-weekly-s336"),
+    "best ETS": ref_frame("04-exponential-smoothing", "v4-ana-s48"),
+    "best ARIMA": ref_frame("05-arima", "v4-sarima-200-011-s48"),
+    "best ML": ref_frame(N["ml_chapter"], N["ml_iter"]),
+}
+for c in COLS:
+    FR[c] = cv_cv10.select("unique_id", "ds", "cutoff", "y", pl.col(c).alias("y_hat"))
+cutoffs = window_mae(FR[BEST_COL])["cutoff"].to_list()
+assert all(window_mae(f)["cutoff"].to_list() == cutoffs for f in FR.values()), "windows differ between runs"
+
+COMPARISONS = (
+    [(BEST_COL, r) for r in ("weekly seasonal naive", "best ETS", "best ARIMA", "best ML")]
+    + [(col(m, "v2-in336"), col(m, "v1-in96")) for m in ARCH]  # one-week against two-day input
+    + [(col(m, "v3-in336-refit"), col(m, "v2-in336")) for m in ARCH]  # refit per window against trained once
+    + [(col("NBEATS", "v2-in336"), col("MLP", "v2-in336")), (col("NHITS", "v2-in336"), col("MLP", "v2-in336")),
+       (col("NHITS", "v2-in336"), col("NBEATS", "v2-in336"))]
+)
+NOISE = {(a, b): paired_compare(FR[a], FR[b]) for a, b in dict.fromkeys(COMPARISONS)}
+nz = lambda a, b: NOISE[(a, b)]
+N["n_windows"] = len(cutoffs)
+N["n_dl_beat_sn_2se"] = sum(paired_compare(FR[c], FR["weekly seasonal naive"])["verdict"] == "a better" for c in COLS)
+N["n_dl_worse_ets_2se"] = sum(paired_compare(FR[c], FR["best ETS"])["verdict"] == "b better" for c in COLS)
+```
+
+```{python}
+#| label: tbl-noise
+#| tbl-cap: "Paired per-window comparisons on the 10 windows. mean_diff is the mean of MAE(a) minus MAE(b) in kWh (negative: a is better), se its standard error, t = mean_diff / se, a_wins the number of windows where a has the lower MAE. A verdict other than 'not distinguishable' needs |t| of at least 2."
+#| output: asis
+tbl = pd.DataFrame([dict(a=a, b=b, **v) for (a, b), v in NOISE.items()])
+print(md(tbl, index=False, floatfmt=".4f"))
+```
+
+```{python}
+#| label: verdict-words
+def say(r, better="lower", worse="higher"):
+    """Verdict of a paired comparison in words, from the point of view of a."""
+    return {"a better": f"{better} by more than two standard errors", "b better": f"{worse} by more than two standard errors"}.get(
+        r["verdict"], "not distinguishable")
+
+
+def fmt(r):
+    return f"{r['mean_diff']:+.4f} kWh, t = {r['t']:+.1f}, better in {r['a_wins']} of {r['n']} windows"
+
+
+N["v_sn"], N["v_ets"] = say(nz(BEST_COL, "weekly seasonal naive")), say(nz(BEST_COL, "best ETS"))
+N["v_arima"], N["v_ml"] = say(nz(BEST_COL, "best ARIMA")), say(nz(BEST_COL, "best ML"))
+N["input_verdicts"] = {m: nz(col(m, "v2-in336"), col(m, "v1-in96")) for m in ARCH}
+N["refit_verdicts"] = {m: nz(col(m, "v3-in336-refit"), col(m, "v2-in336")) for m in ARCH}
+N["arch_verdicts"] = {
+    "N-BEATS vs MLP": nz(col("NBEATS", "v2-in336"), col("MLP", "v2-in336")),
+    "N-HiTS vs MLP": nz(col("NHITS", "v2-in336"), col("MLP", "v2-in336")),
+    "N-HiTS vs N-BEATS": nz(col("NHITS", "v2-in336"), col("NBEATS", "v2-in336")),
+}
+N["n_input_better"] = sum(v["verdict"] == "a better" for v in N["input_verdicts"].values())
+N["n_refit_distinct"] = sum(v["verdict"] != "not distinguishable" for v in N["refit_verdicts"].values())
+N["n_arch_distinct"] = sum(v["verdict"] != "not distinguishable" for v in N["arch_verdicts"].values())
+N["input_steps"] = {m: pct(N[f"c_{col(m, 'v2-in336')}"], N[f"c_{col(m, 'v1-in96')}"]) for m in ARCH}
+N["tk_head2"] = ("No network clears the noise bar against the weekly seasonal naive." if N["n_dl_beat_sn_2se"] == 0
+                 else "Some networks beat the weekly seasonal naive by more than the noise.")
+N["input_note"] = (
+    "All three models have a lower MAE with the one-week input: consistent with chapter 03, where the weekly seasonal naive beat the daily one (a window of one week contains the same half hour last week)."
+    if all(v < 0 for v in N["input_steps"].values()) else
+    "The models do not agree on the direction, so the input length is not settled by this evidence."
+)
+refs = {"best ETS": N["v_ets"], "best ARIMA": N["v_arima"], "best machine learning run": N["v_ml"]}
+N["tk_refs"] = (
+    "not distinguishable from any of them" if all(v == "not distinguishable" for v in refs.values())
+    else "; ".join(f"{k}: {v}" for k, v in refs.items())
+)
+N["tk_head1"] = (
+    "Feed-forward networks reach the level of the best statistical and machine learning models on this household, not beyond it."
+    if N["tk_refs"] == "not distinguishable from any of them" else
+    "Feed-forward networks differ from at least one of the best earlier models by more than the noise."
+)
+N["refit_cost"] = {m: N["secs_refit"][m] / N["secs_once"][m] for m in ARCH}
+N["refit_steps"] = {m: pct(N[f"c_{col(m, 'v3-in336-refit')}"], N[f"c_{col(m, 'v2-in336')}"]) for m in ARCH}
+N["tk_head5"] = ("Retraining for every window did not pay here." if N["n_refit_distinct"] == 0
+                 else "Retraining for every window changed the result for some models.")
+```
+
+- **Best network:** `{python} N['best_model']`, `{python} N['best_iter']`, with a 10-window MAE of `{python} f"{N['best_mae']:.3f}"`. It is the lowest of `{python} N['n_runs']` runs on the same windows it is scored on, which flatters it.
+- **Against the weekly seasonal naive** (`{python} f"{N['c_sn']:.3f}"`): `{python} f"{N['best_vs_sn']:+.1f}"`% in MAE; the paired difference is `{python} N['v_sn']` (`{python} fmt(nz(BEST_COL, 'weekly seasonal naive'))`). `{python} N['n_beat_sn']` of the `{python} N['n_runs']` network runs have a lower mean MAE than the naive, `{python} N['n_dl_beat_sn_2se']` by more than two standard errors.
+- **Against the best ETS** (`{python} f"{N['c_ets']:.3f}"`): `{python} f"{N['best_vs_ets']:+.1f}"`%, `{python} N['v_ets']` (`{python} fmt(nz(BEST_COL, 'best ETS'))`).
+- **Against the best ARIMA** (`{python} f"{N['c_arima']:.3f}"`): `{python} f"{N['best_vs_arima']:+.1f}"`%, `{python} N['v_arima']` (`{python} fmt(nz(BEST_COL, 'best ARIMA'))`). The ARIMA reference was itself the best of six specifications on these windows.
+- **Against the best machine learning run** (`{python} N['ml_model']` `{python} N['ml_iter']`, chapter `{python} N['ml_chapter']`, `{python} f"{N['c_ml']:.3f}"`, also selected on these windows): `{python} f"{N['best_vs_ml']:+.1f}"`%, `{python} N['v_ml']` (`{python} fmt(nz(BEST_COL, 'best ML'))`).
+- **Cost:** trained once, the best network took `{python} f"{N['best_fit']:.0f}"` s for 10 windows, against `{python} f"{N['fit_ets']:.0f}"` s for the best ETS and `{python} f"{N['fit_arima']:.0f}"` s for the best ARIMA.
+- **Single day:** the lowest single-day MAE overall is `{python} N['s_first']`; among the networks it is `{python} N['s_best_model']` `{python} N['s_best_iter']` (`{python} f"{N['s_best_mae']:.3f}"`), and `{python} N['s_n_beat_sn']` of `{python} N['n_runs']` network runs beat the weekly naive (`{python} f"{N['s_sn']:.3f}"`) on that day. Over 10 windows the lowest MAE is `{python} N['c_first']`. One day says little: trust the 10-window table.
+
+### Input length, refitting and architecture
+
+```{python}
+#| label: tbl-design
+#| tbl-cap: "10-window MAE of each model under the three iterations, with the paired verdicts of the two design choices: a one-week input against two days (v2 vs v1) and retraining per window against training once (v3 vs v2)."
+#| output: asis
+rows = []
+for m in ARCH:
+    rows.append({
+        "model": m,
+        "v1-in96": N[f"c_{col(m, 'v1-in96')}"], "v2-in336": N[f"c_{col(m, 'v2-in336')}"],
+        "v3-in336-refit": N[f"c_{col(m, 'v3-in336-refit')}"],
+        "v2 vs v1": f"{N['input_steps'][m]:+.1f}% ({N['input_verdicts'][m]['verdict']})",
+        "v3 vs v2": f"{N['refit_steps'][m]:+.1f}% ({N['refit_verdicts'][m]['verdict']})",
+    })
+print(md(pd.DataFrame(rows), index=False, floatfmt=".3f"))
+```
+
+- **Input length:** going from a two-day to a one-week input changes the 10-window MAE by `{python} ", ".join(f"{N['input_steps'][m]:+.1f}% ({m})" for m in ARCH)`. `{python} N['n_input_better']` of the 3 models improve by more than two standard errors. `{python} N['input_note']`
+- **Refitting per window:** retraining from scratch at every cutoff changes MAE by `{python} ", ".join(f"{N['refit_steps'][m]:+.1f}% ({m})" for m in ARCH)`; `{python} N['n_refit_distinct']` of the 3 differences exceed two standard errors. The trained-once models see up to 9 fewer days of training data than the last refit, so v1 and v2 are not a like-for-like comparison with the refitted statistical models; v3 is.
+- **Architecture:** with the one-week input, `{python} "; ".join(f"{k}: {v['mean_diff']:+.4f} kWh ({v['verdict']})" for k, v in N['arch_verdicts'].items())`. `{python} N['n_arch_distinct']` of the 3 architecture comparisons exceed two standard errors.
+
+### How much does the seed matter?
+
+- A network trained with another seed is another model. To see how large that effect is, we retrain the three one-week models (`v2-in336`, trained once) with two more seeds on the 10 windows. These runs are not logged.
+
+```{python}
+#| label: seeds
+EXTRA_SEEDS = [config.SEED + 1, config.SEED + 2]
+seed_rows = []
+for m in ARCH:
+    maes = {config.SEED: N[f"c_{col(m, 'v2-in336')}"]}
+    for s in EXTRA_SEEDS:
+        torch.manual_seed(s)
+        nf = NeuralForecast(models=[build(m, INPUTS["v2"], m, seed=s)], freq=config.FREQ)
+        cv = nf.cross_validation(series, n_windows=config.PROTOCOLS[CV10]["n_windows"],
+                                 step_size=config.STEP_SIZE, val_size=VAL_SIZE, refit=False)
+        maes[s] = float(score(cv, [m], series).filter(pl.col("metric") == "mae")["value"][0])
+    v = np.array(list(maes.values()))
+    seed_rows.append({"model": m, **{f"seed {k}": x for k, x in maes.items()}, "range": v.max() - v.min()})
+seeds_df = pd.DataFrame(seed_rows)
+N["seed_range"] = {r["model"]: r["range"] for r in seed_rows}
+N["seed_range_max"] = float(seeds_df["range"].max())
+N["seed_min"] = {r["model"]: min(r[f"seed {s}"] for s in [config.SEED] + EXTRA_SEEDS) for r in seed_rows}
+N["seed_max"] = {r["model"]: max(r[f"seed {s}"] for s in [config.SEED] + EXTRA_SEEDS) for r in seed_rows}
+N["arch_gap"] = float(max(N[f"c_{col(m, 'v2-in336')}"] for m in ARCH) - min(N[f"c_{col(m, 'v2-in336')}"] for m in ARCH))
+N["n_seed_below_ets"] = int(sum(seeds_df[f"seed {s}"].lt(N["c_ets"]).sum() for s in [config.SEED] + EXTRA_SEEDS))
+N["n_seed_runs"] = len(ARCH) * (1 + len(EXTRA_SEEDS))
+N["seed_order_changes"] = len({min(seeds_df.index, key=lambda i: seeds_df.loc[i, f"seed {s}"]) for s in [config.SEED] + EXTRA_SEEDS}) > 1
+N["tk_head4"] = ("Seeds matter as much as architecture." if N["seed_range_max"] >= N["arch_gap"]
+                 else "Seeds matter, though less than architecture here.")
+N["seed_note"] = (
+    "The seed moves the score more than the choice of architecture does"
+    + (", and the lowest-MAE architecture changes with the seed" if N["seed_order_changes"] else "")
+    + ". Ranking MLP, N-BEATS and N-HiTS from one seed is not meaningful on this household."
+    if N["seed_range_max"] > N["arch_gap"] else
+    "The seed moves the score less than the gap between architectures, but the architecture gaps are still within noise (see the paired checks)."
+)
+```
+
+```{python}
+#| label: tbl-seeds
+#| tbl-cap: "10-window MAE of the one-week models (v2-in336, trained once) under three seeds. The seed 42 column is the logged run; range is the largest minus the smallest MAE across seeds."
+#| output: asis
+print(md(seeds_df, index=False, floatfmt=".4f"))
+```
+
+- Across three seeds the 10-window MAE moves by up to `{python} f"{N['seed_range_max']:.4f}"` kWh (`{python} ", ".join(f"{m}: {N['seed_range'][m]:.4f}" for m in ARCH)`). The gap between the best and worst architecture at seed `{python} config.SEED` is `{python} f"{N['arch_gap']:.4f}"` kWh.
+- `{python} N['n_seed_below_ets']` of the `{python} N['n_seed_runs']` seed runs have a lower 10-window MAE than the best ETS (`{python} f"{N['c_ets']:.3f}"`).
+- `{python} N['seed_note']`
+
+## Diagnostics
+
+```{python}
+#| label: fig-forecast-day
+#| fig-cap: "The test day (last day of the series) with the three days before it: actual use, the best network on 10 windows refitted for this day (single-h48 run of the same model and iteration), and the weekly seasonal naive. Look at the timing and height of the peaks."
+history = series.filter(pl.col("ds") >= series["ds"].max() - pl.duration(days=3))
+sn = series.with_columns(sn=pl.col("y").shift(config.WEEK_LENGTH)).filter(pl.col("ds").is_in(cv_single["ds"].implode()))
+fig = go.Figure()
+fig.add_scatter(x=history["ds"], y=history["y"], name="Actual", line=dict(color="black", width=1.5))
+fig.add_scatter(x=cv_single["ds"], y=cv_single[BEST_COL], name=f"{N['best_model']} {N['best_iter']}", line=dict(width=1.5))
+fig.add_scatter(x=sn["ds"], y=sn["sn"], name="Weekly seasonal naive", line=dict(width=1.5, dash="dot"))
+fig.update_layout(height=420, xaxis_title="Time", yaxis_title="Energy (kWh per half hour)", margin=dict(l=40, r=10, t=10, b=40))
+fig
+```
+
+```{python}
+#| label: fig-window-mae
+#| fig-cap: "MAE in each of the 10 windows for the best network, the best ETS and the best ARIMA. The lines move together: some days are hard for every model. This is why paired differences are used for the noise check."
+fig = go.Figure()
+for name, frame in (("Best network: " + BEST_COL, FR[BEST_COL]), ("best ETS", FR["best ETS"]), ("best ARIMA", FR["best ARIMA"])):
+    w = window_mae(frame)
+    fig.add_scatter(x=w["cutoff"], y=w["mae"], name=name, mode="lines+markers")
+fig.update_layout(height=380, xaxis_title="Forecast origin (cutoff)", yaxis_title="MAE (kWh per half hour)",
+                  margin=dict(l=40, r=10, t=10, b=40))
+fig
+```
+
+```{python}
+#| label: lead-time
+lead = (
+    cv_cv10.with_columns(k=((pl.col("ds") - pl.col("cutoff")).dt.total_minutes() // 30).cast(pl.Int32))
+    .group_by("k").agg(**{c: (pl.col("y") - pl.col(c)).abs().mean() for c in COLS}).sort("k")
+)
+best_lead = lead[BEST_COL].to_numpy()
+N["lead_first6"], N["lead_rest"] = float(best_lead[:6].mean()), float(best_lead[6:].mean())
+sn_lead = (
+    FR["weekly seasonal naive"].with_columns(k=((pl.col("ds") - pl.col("cutoff")).dt.total_minutes() // 30).cast(pl.Int32))
+    .group_by("k").agg(mae=(pl.col("y") - pl.col("y_hat")).abs().mean()).sort("k")["mae"].to_numpy()
+)
+N["sn_first6"], N["sn_rest"] = float(sn_lead[:6].mean()), float(sn_lead[6:].mean())
+N["cut_time"] = cv_cv10["cutoff"].dt.strftime("%H:%M").unique().to_list()
+assert len(N["cut_time"]) == 1, "cutoffs at different times of day: the lead-time text assumes one"
+N["ratio_first6"] = N["lead_first6"] / N["sn_first6"]
+N["ratio_rest"] = N["lead_rest"] / N["sn_rest"]
+N["max_pred"] = float(cv_cv10[BEST_COL].max())
+N["max_y"] = float(cv_cv10["y"].max())
+N["share_neg"] = float((cv_cv10[BEST_COL] < 0).mean())
+```
+
+```{python}
+#| label: fig-lead-time
+#| fig-cap: "MAE by lead time (1 = first half hour after the cutoff, 48 = last) for the one-week models trained once, averaged over the 10 windows. All cutoffs are at the end of a day, so lead time is also the half hour of the day. Each point averages only 10 values; look at how closely the three architectures follow each other."
+fig = go.Figure()
+for m in ARCH:
+    fig.add_scatter(x=lead["k"], y=lead[col(m, "v2-in336")], name=f"{m} v2", mode="lines")
+fig.update_layout(height=380, xaxis_title="Lead time (half hours after the cutoff)", yaxis_title="MAE (kWh per half hour)",
+                  margin=dict(l=40, r=10, t=10, b=40))
+fig
+```
+
+- Every forecast origin is at `{python} N['cut_time'][0]`, so lead time and time of day coincide: lead times 1 to 6 are the night hours. For the best network they have a mean MAE of `{python} f"{N['lead_first6']:.3f}"`, against `{python} f"{N['lead_rest']:.3f}"` for the remaining 42. The weekly seasonal naive shows the same pattern (`{python} f"{N['sn_first6']:.3f}"` and `{python} f"{N['sn_rest']:.3f}"`), so most of the gap is the quiet night, not the network's horizon.
+- Relative to the naive, the network's MAE is `{python} f"{N['ratio_first6']:.2f}"` times the naive's on the first 6 lead times and `{python} f"{N['ratio_rest']:.2f}"` times on the rest. With 10 windows per lead time this is a description, not a test.
+- The largest forecast of the best network over the 10 windows is `{python} f"{N['max_pred']:.2f}"` kWh, while the actual series reaches `{python} f"{N['max_y']:.2f}"` kWh. Like the MAE-trained models of earlier chapters, it forecasts a typical level and does not time the short spikes. `{python} f"{100 * N['share_neg']:.1f}"`% of its forecasts are negative (nothing in the architecture prevents it).
+- Residual autocorrelation tests (Ljung-Box) are left out: these models have no one-step in-sample residuals, and 48-step forecast errors from overlapping days are autocorrelated by construction.
+
+## Takeaways
+
+- **`{python} N['tk_head1']`** The best network (`{python} N['best_model']` `{python} N['best_iter']`, 10-window MAE `{python} f"{N['best_mae']:.3f}"`) is `{python} N['tk_refs']` (best ETS `{python} f"{N['c_ets']:.3f}"`, best ARIMA `{python} f"{N['c_arima']:.3f}"`, best machine learning run `{python} f"{N['c_ml']:.3f}"`). The lowest 10-window MAE in the table is still `{python} N['c_first']`.
+- **`{python} N['tk_head2']`** `{python} N['n_beat_sn']` of `{python} N['n_runs']` runs have a lower mean MAE than the naive, `{python} N['n_dl_beat_sn_2se']` by more than two standard errors.
+- **The input window is the choice that mattered.** A one-week input instead of two days lowered MAE by `{python} ", ".join(f"{-N['input_steps'][m]:.1f}% ({m})" for m in ARCH)`, `{python} N['n_input_better']` of 3 beyond two standard errors. Let the network see at least one full weekly cycle.
+- **`{python} N['tk_head4']`** Three seeds move the 10-window MAE by up to `{python} f"{N['seed_range_max']:.4f}"` kWh; the gap between architectures at one seed is `{python} f"{N['arch_gap']:.4f}"` kWh. Report a network's score over several seeds before comparing it with anything.
+- **`{python} N['tk_head5']`** It changed MAE by `{python} ", ".join(f"{N['refit_steps'][m]:+.1f}%" for m in ARCH)` (`{python} N['n_refit_distinct']` of 3 beyond noise) and cost `{python} f"{min(N['refit_cost'].values()):.0f}"` to `{python} f"{max(N['refit_cost'].values()):.0f}"` times the training time. Training once and forecasting many origins from the updated history is the cheap default for a network.
+- **When to use them in practice:** for one household and a few CPU minutes, seasonal ETS or ARIMA give the same accuracy with fewer choices and no seed lottery. Our hypothesis, tested in chapter 23, is that networks earn their place when one model is trained on many series, or when exogenous inputs and fast repeated forecasting from one trained model matter.
+
+## Exercises
+
+1. Increase `max_steps` to 2000 for N-HiTS with the one-week input. Does early stopping trigger, and does the 10-window MAE move by more than the seed range?
+2. Add the half hour of the day and the weekday as future exogenous features (`futr_exog_list`) to the MLP. Does it close the gap to ETS?
+3. Use `scaler_type="standard"` and `"identity"` instead of `"robust"`. How much do training curves and scores change?
+4. Train N-BEATS with only generic (`identity`) stacks against the default trend and seasonality stacks, and plot the forecast components of the interpretable version.
+
+## Further reading
+
+- Goodfellow, Bengio and Courville, [*Deep Learning*](https://www.deeplearningbook.org/), chapters 6 (feed-forward networks and backpropagation) and 7 (regularisation, early stopping).
+- Oreshkin, Carpov, Chapados and Bengio (2020), [N-BEATS: Neural basis expansion analysis for interpretable time series forecasting](https://arxiv.org/abs/1905.10437), ICLR.
+- Challu, Olivares, Oreshkin, Garza, Mergenthaler-Canseco and Dubrawski (2023), [N-HiTS: Neural Hierarchical Interpolation for Time Series Forecasting](https://arxiv.org/abs/2201.12886), AAAI.
+- Benidis et al. (2022), [Deep Learning for Time Series Forecasting: Tutorial and Literature Survey](https://arxiv.org/abs/2004.10240), ACM Computing Surveys.
+- [`neuralforecast` documentation](https://nixtlaverse.nixtla.io/neuralforecast/), including the [cross-validation guide](https://nixtlaverse.nixtla.io/neuralforecast/docs/capabilities/cross_validation.html).

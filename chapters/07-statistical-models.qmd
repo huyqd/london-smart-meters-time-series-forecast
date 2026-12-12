@@ -5,7 +5,7 @@ title: "Theta, TBATS and MSTL"
 ## Why this chapter
 
 - The ETS and ARIMA chapters model **one** seasonal cycle (the day, 48 half-hours). Half-hourly household data has at least two: a daily shape and a weekly shape. This chapter looks at three statistical families built to deal with that, or with trend and seasonality in a cheaper way.
-- **Theta** is the simplest: remove the seasonal pattern, then extrapolate with a smoothed level plus a drift. It won the M3 forecasting competition and is hard to beat as a baseline.
+- **Theta** is the simplest: remove the seasonal pattern, then extrapolate with a smoothed level plus a drift. It won the M3 forecasting competition and is a common benchmark since.
 - **TBATS** models several seasonal cycles with smooth trigonometric curves, an optional Box-Cox transform and ARMA errors. It is a state-space model that is fitted by maximum likelihood.
 - **MSTL** decomposes the series into a trend, one seasonal component per period (48 and 336) and a remainder. Used as a forecaster, it repeats the seasonal components and forecasts the rest with a non-seasonal model.
 - **Prophet** is added at the end as a regression-style trend plus Fourier seasonality model. The regression chapter does not cover it.
@@ -21,9 +21,9 @@ import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
 import polars as pl
+import statsforecast
 from plotly.subplots import make_subplots
 from prophet import Prophet
-from statsforecast import StatsForecast
 from statsforecast.models import (
     MSTL,
     TBATS,
@@ -37,6 +37,7 @@ from statsforecast.models import (
 )
 from statsmodels.stats.diagnostic import acorr_ljungbox
 from statsmodels.tsa.seasonal import seasonal_decompose
+from statsmodels.tsa.stattools import acf
 
 from tsf import config, tracking
 from tsf.cvrun import CVVariant, run_variants
@@ -58,6 +59,7 @@ WEEK = config.WEEK_LENGTH
 WINDOW = 8 * WEEK  # training window for every model in this chapter
 N["n_zero"] = int((y == 0).sum())
 N["n_obs"] = f"{len(y):,}"
+N["sf_version"] = statsforecast.__version__
 ```
 
 ## Intuition
@@ -144,24 +146,25 @@ $$y_t = g(t) + s(t) + \varepsilon_t, \qquad s(t) = \sum_{k=1}^{K}\left[a_k \cos\
 ## Assumptions and failure modes
 
 - **Theta**: one seasonal period at most, and it needs a decomposition. The default `decomposition_type="multiplicative"` cannot work with zeros (this series has `{python} N['n_zero']` of them), see the next section.
-- **TBATS**: Box-Cox needs strictly positive data. The library **silently disables** Box-Cox when it finds a zero or negative value (it only emits a warning). The model is then a different model, without any error.
-- **TBATS**: the state vector grows with the harmonics and the ARMA orders. Fit time rises quickly with the window, shown below. Periods close to a year (17,520 half-hours) are not practical, and need more than a year of data in the window.
+- **TBATS**: Box-Cox needs strictly positive data. When `use_boxcox=True` and the window has a zero or negative value, the library fits **without** Box-Cox and only emits a Python warning. With warnings filtered, as in this chapter, nothing is shown: the model is then a different model, without any error.
+- **TBATS**: the state vector grows with the harmonics and the ARMA orders, so fit time depends on the window and on the harmonics chosen (measured below). Periods close to a year (17,520 half-hours) are not practical, and need more than a year of data in the window.
 - **MSTL**: the seasonal components are forecast by repeating the last cycle, so they cannot adapt inside the forecast horizon. Anything that changes between days and is not in the seasonal pattern ends up in the remainder, and its forecast is only as good as the trend forecaster.
 - **All**: no external variables (temperature, holidays), and the intervals assume roughly normal errors.
-- **Prophet**: fits the training window once. It has no short memory, so an unusual last day does not move the next-day forecast.
+- **Prophet**: fits the training window once. It has no short memory, so an unusual last day is one day among 56 in the fit and barely moves the next-day forecast.
 
 ## Implementation
 
 - `statsforecast.models`: [`Theta`, `OptimizedTheta`, `DynamicTheta`, `DynamicOptimizedTheta`, `AutoTheta`](https://nixtlaverse.nixtla.io/statsforecast/src/core/models.html#theta), [`TBATS`](https://nixtlaverse.nixtla.io/statsforecast/src/core/models.html#tbats) and [`MSTL`](https://nixtlaverse.nixtla.io/statsforecast/src/core/models.html#mstl). Prophet comes from the [`prophet`](https://facebook.github.io/prophet/) package and is cross-validated by our own loop.
 - **Explicit settings.** We pass `decomposition_type="additive"` to every Theta variant. For `MSTL` we pass the trend forecaster explicitly (`AutoETS(model="ANN")` and so on) instead of relying on the default `AutoETS(model="ZZN")`, which can pick a damped or undamped trend.
 - **Training window.** Every model is refit on the **latest 8 weeks** (`input_size`) for each forecast window, as in the ARIMA chapter. A window of 8 weeks holds 8 full weekly cycles, enough for a period of 336.
-- **What the library does automatically.** Theta runs a seasonality test and only deseasonalises if it is positive. TBATS selects the number of harmonics and, when asked, tries trend, damping and ARMA combinations by AIC.
+- **What the library does automatically.** Theta runs a seasonality test (on the autocorrelation at lag $m$) and only deseasonalises if it is positive. TBATS selects the number of harmonics per period (`find_harmonics`). With `use_arma_errors=True` it also fits a model without ARMA errors, picks ARMA orders with `auto_arima` on that model's errors, and keeps the ARMA version only if its AIC is lower. Trend and damping are fixed here (`use_trend=True`, `use_damped_trend=False`), so they are not searched.
 
 ### Zeros: what the defaults do
 
 ```{python}
 #| label: zeros-check
 #| tbl-cap: "For the 10 training windows of the single-h48-cv10 protocol (8 weeks each): zeros in the window, the decomposition the default Theta actually used, and whether the default TBATS can use Box-Cox."
+#| output: asis
 cfg10 = config.PROTOCOLS["single-h48-cv10"]
 n_win = cfg10["n_windows"]
 rows = []
@@ -179,9 +182,38 @@ N["theta_mult_windows"] = int((zero_tbl["theta_default_used"] == "multiplicative
 N["bc_windows"] = int(zero_tbl["tbats_boxcox_possible"].sum())
 ```
 
-- `{python} N['win_with_zeros']` of the `{python} N['win_total']` training windows contain at least one zero. The default Theta asks for a multiplicative decomposition but used the multiplicative form in only `{python} N['theta_mult_windows']` windows (the library switches to additive when it meets zeros), and Box-Cox is possible in `{python} N['bc_windows']` windows.
+- `{python} N['win_with_zeros']` of the `{python} N['win_total']` training windows contain at least one zero. The default Theta asks for a multiplicative decomposition, and used it in `{python} N['theta_mult_windows']` of the `{python} N['win_total']` windows. Box-Cox is possible in `{python} N['bc_windows']` windows.
+- A tiny reproduction on a synthetic series (two weeks of a daily sine wave, then the same series with its first value set to zero) isolates what the library does (statsforecast `{python} N['sf_version']`):
+
+```{python}
+#| label: zeros-repro
+#| tbl-cap: "The same synthetic series without and with one zero: the decomposition the default Theta used, the Box-Cox parameter TBATS(use_boxcox=True) used (None means no Box-Cox), and the warnings raised."
+#| output: asis
+rng = np.random.default_rng(config.SEED)
+t_ = np.arange(14 * M)
+toy = 1 + 0.5 * np.sin(2 * np.pi * t_ / M) + 0.1 * rng.random(len(t_))
+rows = []
+for name, yy in [("all positive", toy), ("first value zero", np.r_[0.0, toy[1:]])]:
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        theta_used = Theta(season_length=M).fit(yy).model_["decomposition_type"]
+        n_theta_warn = len(caught)
+        lam = TBATS(season_length=[M], use_boxcox=True).fit(yy).model_["BoxCox_lambda"]
+        tb_warn = [str(c.message) for c in caught[n_theta_warn:]]
+    rows.append(dict(series=name, theta_decomposition=theta_used, theta_warnings=n_theta_warn,
+                     tbats_boxcox_lambda="None" if lam is None else f"{lam:.3f}", tbats_warning=" / ".join(tb_warn) or "none"))
+repro = pd.DataFrame(rows)
+print(repro.to_markdown(index=False))
+warnings.filterwarnings("ignore")  # restore the chapter setting
+assert list(repro.theta_decomposition) == ["multiplicative", "additive"] and repro.theta_warnings.sum() == 0
+assert repro.tbats_boxcox_lambda.iloc[1] == "None"
+N["tbats_warning"] = repro.tbats_warning.iloc[1]
+```
+
+- **Theta**: with one zero, the default `Theta` switches from multiplicative to additive decomposition and raises no warning. In the source, the switch happens whenever the window minimum is not positive, or when a multiplicative seasonal index falls below 0.01, and only if the seasonality test asked for a decomposition at all. The fitted model records the decomposition actually used in `model_["decomposition_type"]`, which is how the zeros table above was built.
+- **TBATS**: with one zero, `TBATS(use_boxcox=True)` fits without Box-Cox (`BoxCox_lambda` is `None`) and only warns: "`{python} N['tbats_warning']`". Under a warnings filter, as in this chapter's setup, the change is invisible.
 - The Theta variants below set `decomposition_type="additive"` explicitly, so that the model does not depend on whether a window happens to contain a zero.
-- For TBATS, Box-Cox is on by default and is switched off without error whenever the window has a zero. Below we handle it explicitly: either switch Box-Cox off, or shift the data by a small constant before the fit and shift the forecast back.
+- For TBATS we handle Box-Cox explicitly: either switch it off, or shift the data by a small constant before the fit and shift the forecast back.
 
 ### Theta is SES with drift: a check
 
@@ -257,27 +289,36 @@ N["theta_secs"] = sum(THETA_FIT["single-h48-cv10"].seconds.values())
 
 ```{python}
 #| label: theta-params
-#| tbl-cap: "Parameters that the Theta variants estimated on the latest 8 weeks (final window), and finite-fit checks. residual_std is the standard deviation of the in-sample one-step residuals of the deseasonalised series."
+#| tbl-cap: "Parameters that the Theta variants estimated on the latest 8 weeks (final window), whether the series was deseasonalised, and finite-fit checks on the fitted values and residuals."
+#| output: asis
 rows = []
 for v in THETA_VARIANTS:
     m = v.estimator.__class__(**{k: getattr(v.estimator, k) for k in ("season_length", "decomposition_type")}).fit(y[-WINDOW:]).model_
     r = np.asarray(m["residuals"], dtype=float)
     rows.append(dict(iteration=v.iteration, selected=m["modeltype"], alpha=m["par"]["alpha"], theta=m["par"]["theta"],
-                     residual_std=np.nanstd(r), all_finite=bool(np.isfinite(r).all() and np.isfinite(m["fitted"]).all())))
+                     deseasonalised=bool(m.get("decompose", False)),
+                     all_finite=bool(np.isfinite(r).all() and np.isfinite(m["fitted"]).all())))
 theta_pars = pd.DataFrame(rows)
 print(theta_pars.to_markdown(index=False, floatfmt=".3f"))
 N["theta_all_finite"] = bool(theta_pars["all_finite"].all())
 N["auto_theta_pick"] = theta_pars.loc[theta_pars.iteration == "v7-auto-theta-s48", "selected"].iloc[0]
 N["opt_theta"] = float(theta_pars.loc[theta_pars.iteration == "v4-optimized-theta-s48", "theta"].iloc[0])
+N["dotm_theta"] = float(theta_pars.loc[theta_pars.iteration == "v6-dynamic-optimized-theta-s48", "theta"].iloc[0])
+N["theta_n_deseas"] = int(theta_pars["deseasonalised"].sum())
+m_v2 = Theta(season_length=M, decomposition_type="additive").fit(y[-WINDOW:]).model_
+N["theta_v2_res_sd"] = float(np.nanstd(m_v2["residuals"]))
+N["window_sd"] = float(np.std(y[-WINDOW:]))
 ```
 
-- All fitted values and residuals are finite: `{python} N['theta_all_finite']`. AutoTheta picked the `{python} N['auto_theta_pick']` model on the final window, and OptimizedTheta estimated $\theta =$ `{python} f"{N['opt_theta']:.2f}"`.
+- All fitted values and residuals are finite: `{python} N['theta_all_finite']`. The seasonality test asked for deseasonalisation in `{python} N['theta_n_deseas']` of the `{python} len(THETA_VARIANTS)` variants (v1 has no seasonal period, so it is never deseasonalised).
+- AutoTheta picked the `{python} N['auto_theta_pick']` model on the final window. OptimizedTheta estimated $\theta =$ `{python} f"{N['opt_theta']:.2f}"`, close to the fixed 2 of standard Theta, and DynamicOptimizedTheta $\theta =$ `{python} f"{N['dotm_theta']:.2f}"`.
+- A library detail, not shown in the table: for deseasonalised fits, `statsforecast` adds the seasonal component back to `model_["residuals"]`, while `model_["fitted"]` stays on the deseasonalised scale. For v2 their standard deviation is `{python} f"{N['theta_v2_res_sd']:.3f}"` kWh against `{python} f"{N['window_sd']:.3f}"` kWh for the data in the window: they are not one-step errors, so we do not use them to compare variants.
 
 ### MSTL
 
 ```{python}
 #| label: fig-mstl-decomposition
-#| fig-cap: "MSTL decomposition of the latest 8 weeks with periods 48 and 336, last 14 days shown. Look at the sizes: the daily component carries most of the variation; the weekly component is smaller; the remainder is what the trend forecaster has to extrapolate together with the trend."
+#| fig-cap: "MSTL decomposition of the latest 8 weeks with periods 48 and 336, last 14 days shown. Look at the sizes: the daily component has the largest swings, the weekly component is smaller, and the remainder is what the trend forecaster has to extrapolate together with the trend."
 dec_fit = MSTL(season_length=[M, WEEK], trend_forecaster=AutoETS(model="ANN", season_length=1)).fit(y[-WINDOW:]).model_
 parts = ["data", "trend", "seasonal48", "seasonal336", "remainder"]
 two = slice(-14 * M, None)
@@ -288,10 +329,12 @@ fig.update_layout(height=650, margin=dict(l=40, r=10, t=30, b=40))
 N["sd_data"] = float(dec_fit["data"].std())
 N["sd_s48"], N["sd_s336"] = float(dec_fit["seasonal48"].std()), float(dec_fit["seasonal336"].std())
 N["sd_trend"], N["sd_rem"] = float(dec_fit["trend"].std()), float(dec_fit["remainder"].std())
+assert N["sd_s48"] > max(N["sd_s336"], N["sd_rem"], N["sd_trend"]), "caption says the daily component is largest"
 fig
 ```
 
 - Standard deviations over the 8-week window (kWh per half hour): data `{python} f"{N['sd_data']:.3f}"`, daily component `{python} f"{N['sd_s48']:.3f}"`, weekly component `{python} f"{N['sd_s336']:.3f}"`, trend `{python} f"{N['sd_trend']:.3f}"`, remainder `{python} f"{N['sd_rem']:.3f}"`.
+- The trend is almost flat (its standard deviation is `{python} f"{100 * N['sd_trend'] / N['sd_data']:.0f}"`% of the data's), so the remainder is most of what the trend forecaster sees. Whatever it can predict about the remainder is the only thing that separates the MSTL variants with the same periods.
 
 ```{python}
 #| label: mstl-variants
@@ -319,7 +362,8 @@ N["mstl_secs"] = sum(MSTL_FIT["single-h48-cv10"].seconds.values())
 
 ```{python}
 #| label: mstl-fit-check
-#| tbl-cap: "Trend forecasters inside the MSTL variants, fitted on the final 8-week window: the information criterion of the trend model where the library exposes it, and whether it is finite."
+#| tbl-cap: "Trend forecasters inside the MSTL variants, fitted on the final 8-week window: the information criterion (AICc, or AIC when AICc is absent) of the trend model where the library exposes it, whether it is finite, and how much the trend forecast moves over the 48 steps (kWh, max minus min). Criteria are comparable only between rows with the same periods and the same model class (v2 and v3); AutoARIMA and AutoETS compute their likelihoods differently."
+#| output: asis
 rows = []
 for v in MSTL_VARIANTS:
     est = v.estimator
@@ -331,18 +375,53 @@ for v in MSTL_VARIANTS:
             if key in tm:
                 crit = float(tm[key])
                 break
+    if v.iteration == "v4-mstl-48-336-autoarima":
+        p_, q_, _, _, _, d_, _ = tm["arma"]  # statsforecast order layout: p, q, P, Q, m, d, D
+        N["mstl_arima_order"] = f"({p_},{d_},{q_})"
     rows.append(dict(iteration=v.iteration, trend_forecaster=v.params["trend_forecaster"], criterion=crit, finite=bool(np.isfinite(crit))
                      if not np.isnan(crit) else None))
 print(pd.DataFrame(rows).to_markdown(index=False, floatfmt=".1f", missingval="not exposed"))
 ```
 
+- On the final window, AutoARIMA chose an ARIMA`{python} N['mstl_arima_order']` model for the seasonally adjusted series.
+
+What do the two trend forecasters actually predict? The next table refits v2 (SES) and v4 (AutoARIMA) on each of the 10 training windows and shows their forecasts of the seasonally adjusted series (trend plus remainder).
+
+```{python}
+#| label: tbl-mstl-trend
+#| tbl-cap: "Trend forecasts inside MSTL for each of the 10 single-h48-cv10 windows (kWh per half hour): the flat SES forecast of v2, the AutoARIMA forecast of v4 at steps 1 and 48, and the mean of the seasonally adjusted series over the 8-week window. The decomposition is the same for both, so these are the only differences between their forecasts."
+#| output: asis
+rows = []
+for i in range(n_win):
+    cut = len(y) - cfg10["h"] - (n_win - 1 - i) * cfg10["step_size"]
+    w = y[cut - WINDOW : cut]
+    f_ses = MSTL(season_length=[M, WEEK], trend_forecaster=AutoETS(model="ANN", season_length=1)).fit(w)
+    f_ar = MSTL(season_length=[M, WEEK], trend_forecaster=AutoARIMA(season_length=1, approximation=True)).fit(w)
+    adj = (f_ses.model_["trend"] + f_ses.model_["remainder"]).to_numpy()
+    ses_fc = np.asarray(f_ses.trend_forecaster.predict(config.H)["mean"])
+    ar_fc = np.asarray(f_ar.trend_forecaster.predict(config.H)["mean"])
+    rows.append(dict(window=i + 1, ses=ses_fc[0], arima_step1=ar_fc[0], arima_step48=ar_fc[-1], adjusted_mean=adj.mean()))
+trend_tbl = pd.DataFrame(rows)
+print(trend_tbl.to_markdown(index=False, floatfmt=".3f"))
+N["ses_gap"] = float((trend_tbl.ses - trend_tbl.adjusted_mean).abs().mean())
+N["arima48_gap"] = float((trend_tbl.arima_step48 - trend_tbl.adjusted_mean).abs().mean())
+N["arima_move"] = float((trend_tbl.arima_step48 - trend_tbl.arima_step1).abs().mean())
+N["ses_range"] = f"{trend_tbl.ses.min():.2f} to {trend_tbl.ses.max():.2f}"
+N["arima48_range"] = f"{trend_tbl.arima_step48.min():.2f} to {trend_tbl.arima_step48.max():.2f}"
+assert N["arima48_gap"] < N["ses_gap"], "text: AutoARIMA ends nearer the window mean than SES"
+```
+
+- **SES stays at the recent level; AutoARIMA moves away from it.** The SES forecast is the smoothed level of the last few half-hours and ranges from `{python} N['ses_range']` kWh across windows. The AutoARIMA forecast moves by `{python} f"{N['arima_move']:.3f}"` kWh on average between step 1 and step 48 and ends between `{python} N['arima48_range']` kWh.
+- On average the SES forecast is `{python} f"{N['ses_gap']:.3f}"` kWh from the window mean of the adjusted series, and the AutoARIMA forecast at step 48 is `{python} f"{N['arima48_gap']:.3f}"` kWh from it. A plausible reading, not a test: over a day-ahead horizon, a forecast that settles near the typical level is less exposed to whatever the last half-hours before midnight happened to be.
+
 ### TBATS
 
-First, why we do not run a long TBATS window: fit time against window length, on the daily-plus-weekly model with ARMA errors. These timing fits are not logged.
+First, how fit time changes with the training window, on the daily-plus-weekly model with ARMA errors. These timing fits are not logged.
 
 ```{python}
 #| label: tbats-timing
 #| tbl-cap: "Fit time of TBATS with periods 48 and 336 and ARMA errors on training windows of 2 to 16 weeks (one fit each, not logged), with the number of harmonics it chose."
+#| output: asis
 rows = []
 for weeks in (2, 4, 8, 16):
     start = time.perf_counter()
@@ -352,9 +431,10 @@ for weeks in (2, 4, 8, 16):
 tb_time = pd.DataFrame(rows)
 print(tb_time.to_markdown(index=False, floatfmt=".1f"))
 N["tb2_s"], N["tb16_s"] = float(tb_time.fit_seconds.iloc[0]), float(tb_time.fit_seconds.iloc[-1])
+N["tb_k336"] = ", ".join(f"{w} weeks: {h_.strip('[]').split(', ')[-1]}" for w, h_ in zip(tb_time.weeks, tb_time.harmonics_48_336))
 ```
 
-- Fit time goes from `{python} f"{N['tb2_s']:.1f}"` s on 2 weeks to `{python} f"{N['tb16_s']:.1f}"` s on 16 weeks. With ten windows per protocol and two protocols, the 8-week window keeps the cost small. An annual period of 17,520 half-hours is not attempted: the window would have to span more than a year and the state vector would be far larger.
+- Fit time goes from `{python} f"{N['tb2_s']:.1f}"` s on 2 weeks to `{python} f"{N['tb16_s']:.1f}"` s on 16 weeks, one fit each. The number of weekly harmonics chosen changes with the window (`{python} N['tb_k336']`), so the model size changes too and fit time does not grow in proportion to the data. With one fit per row these timings are rough. At a few seconds per fit, cost is not what limits the window here. An annual period of 17,520 half-hours is not attempted: the window would have to span more than a year and the state vector would be far larger.
 
 Next, the zero problem. The `ShiftedTBATS` class below adds a small constant before fitting and subtracts it from the forecast, so Box-Cox can be applied. `ShiftedTBATS` is only a wrapper: it does not change the model.
 
@@ -398,6 +478,7 @@ N["tbats_secs"] = sum(TBATS_FIT["single-h48-cv10"].seconds.values())
 ```{python}
 #| label: tbats-fit-check
 #| tbl-cap: "TBATS fits on the final 8-week window: AIC, Box-Cox parameter actually used, chosen harmonics and ARMA orders. AIC values are not comparable between rows with and without Box-Cox, because the likelihood is of different transformed data."
+#| output: asis
 rows = []
 for v in TBATS_VARIANTS:
     est = v.estimator
@@ -406,12 +487,13 @@ for v in TBATS_VARIANTS:
                 use_arma_errors=est.use_arma_errors).fit(y[-WINDOW:] + shift).model_
     lam = mod["BoxCox_lambda"]
     rows.append(dict(iteration=v.iteration, aic=float(mod["aic"]), finite=bool(np.isfinite(mod["aic"])),
-                     boxcox_lambda=np.nan if lam is None else float(lam), harmonics=str(list(map(int, mod["k_vector"]))),
+                     boxcox_lambda="off" if lam is None else f"{float(lam):.2g}", harmonics=str(list(map(int, mod["k_vector"]))),
                      arma_p_q=f"({len(mod['p']) if hasattr(mod['p'], '__len__') else mod['p']}, {len(mod['q']) if hasattr(mod['q'], '__len__') else mod['q']})"))
 tb_fit = pd.DataFrame(rows)
-print(tb_fit.to_markdown(index=False, floatfmt=".4g", missingval="off"))
+print(tb_fit.to_markdown(index=False, floatfmt=".4g"))
 N["tb_all_finite"] = bool(tb_fit["finite"].all())
 N["tb_lambda_v4"] = float(tb_fit.loc[tb_fit.iteration == "v4-tbats-48-336-boxcox-shift-arma", "boxcox_lambda"].iloc[0])
+N["tb_arma_v3"] = tb_fit.loc[tb_fit.iteration == "v3-tbats-48-336-arma", "arma_p_q"].iloc[0]
 ```
 
 - All TBATS AIC values are finite: `{python} N['tb_all_finite']`. The Box-Cox parameter of v4 is `{python} f"{N['tb_lambda_v4']:.2g}"`; a value near 0 means a log transform. The `off` cells are fits where Box-Cox was not used.
@@ -482,12 +564,14 @@ res_single, res_cv10 = results("single-h48"), results("single-h48-cv10")
 ```{python}
 #| label: tbl-results-single
 #| tbl-cap: "All variants of this chapter with reference models on the single test day (single-h48), sorted by MAE."
+#| output: asis
 print(res_single.to_markdown(index=False, floatfmt=".3f"))
 ```
 
 ```{python}
 #| label: tbl-results-cv10
 #| tbl-cap: "The same models averaged over 10 daily windows (single-h48-cv10), sorted by MAE. fit_seconds is the total for 10 windows."
+#| output: asis
 print(res_cv10.to_markdown(index=False, floatfmt=".3f"))
 ```
 
@@ -526,28 +610,116 @@ N["mstl2_mae"] = get(res_cv10, CHAPTER, "v2-mstl-48-336-ann", "mae")
 N["tb2_mae"] = get(res_cv10, CHAPTER, "v2-tbats-48-336", "mae")
 N["tb3_mae"] = get(res_cv10, CHAPTER, "v3-tbats-48-336-arma", "mae")
 N["tb4_mae"] = get(res_cv10, CHAPTER, "v4-tbats-48-336-boxcox-shift-arma", "mae")
+N["tb1_mae"] = get(res_cv10, CHAPTER, "v1-tbats-48", "mae")
+N["arima_s"] = get(res_cv10, "05-arima", "v4-sarima-200-011-s48", "fit_seconds")
+N["ets_s"] = get(res_cv10, "04-exponential-smoothing", "v4-ana-s48", "fit_seconds")
+N["mstl_cost_ratio"] = N["arima_s"] / N["mstl_best_s"]
+assert N["mstl_cost_ratio"] > 1, "text says the best MSTL is cheaper than the ARIMA reference"
+mstl_flat = mine[mine.iteration.isin(["v2-mstl-48-336-ann", "v3-mstl-48-336-aan-damped", "v5-mstl-48-336-theta"])]
+N["mstl_flat_spread"] = float(np.ptp(mstl_flat["mae"].to_numpy()))
+theta48 = mine[mine.iteration.isin(["v2-theta-s48", "v4-optimized-theta-s48", "v5-dynamic-theta-s48",
+                                    "v6-dynamic-optimized-theta-s48", "v7-auto-theta-s48"])]
+N["theta_s48_spread"] = float(np.ptp(theta48["mae"].to_numpy()))
+N["prophet_gap"] = abs(get(res_cv10, CHAPTER, "v1-prophet-additive", "mae") - get(res_cv10, CHAPTER, "v2-prophet-multiplicative", "mae"))
 mine1 = res_single[res_single.chapter == CHAPTER]
 N["s_best_it"] = mine1.loc[mine1["mae"].idxmin(), "iteration"]
 N["s_best_mae"] = float(mine1["mae"].min())
 N["s_sn_mae"] = get(res_single, "03-baselines", "v2-weekly-s336", "mae")
+N["s_n_beat_sn"] = int((mine1["mae"] < N["s_sn_mae"]).sum())
 N["same_best"] = "the same" if N["s_best_it"] == N["best_it"] else "a different"
+# where the single-day winner ranks within its own family over 10 windows (1 = best)
+s_fam = mine1.loc[mine1["mae"].idxmin(), "family"]
+fam_cv = mine[mine.family == s_fam].sort_values("mae").reset_index(drop=True)
+N["s_best_family"] = s_fam
+N["s_best_cv_rank"] = int(fam_cv.index[fam_cv.iteration == N["s_best_it"]][0]) + 1
+N["s_best_family_n"] = len(fam_cv)
 ```
 
-- **Best run of this chapter over 10 windows: `{python} N['best_it']`** (family `{python} N['best_family']`), MAE `{python} f"{N['best_mae']:.3f}"`, against `{python} f"{N['sn_mae']:.3f}"` for the weekly seasonal naive, `{python} f"{N['ets_mae']:.3f}"` for the best ETS and `{python} f"{N['arima_mae']:.3f}"` for the best ARIMA of the earlier chapters.
-- **Runs beating the weekly seasonal naive:** `{python} N['n_beat_sn']` of `{python} N['n_runs']` runs in this chapter have a lower 10-window MAE.
-- **Theta:** best variant `{python} N['theta_best_it']`, MAE `{python} f"{N['theta_best_mae']:.3f}"` (`{python} N['theta_beats_sn']` the weekly seasonal naive). Without seasonal adjustment (v1) MAE is `{python} f"{N['v1_theta_mae']:.3f}"`, with daily adjustment (v2) `{python} f"{N['v2_theta_mae']:.3f}"` and with weekly adjustment (v3) `{python} f"{N['v3_theta_mae']:.3f}"`.
-- **MSTL:** best variant `{python} N['mstl_best_it']`, MAE `{python} f"{N['mstl_best_mae']:.3f}"` (`{python} N['mstl_beats_sn']` the weekly seasonal naive and `{python} N['mstl_vs_arima']` the best ARIMA). Daily period only (v1) gives `{python} f"{N['mstl1_mae']:.3f}"` and daily plus weekly with the same trend forecaster (v2) `{python} f"{N['mstl2_mae']:.3f}"`.
-- **TBATS:** best variant `{python} N['tbats_best_it']`, MAE `{python} f"{N['tbats_best_mae']:.3f}"` (`{python} N['tbats_beats_sn']` the weekly seasonal naive). The three daily-plus-weekly variants score `{python} f"{N['tb2_mae']:.3f}"` (v2), `{python} f"{N['tb3_mae']:.3f}"` (v3, ARMA errors) and `{python} f"{N['tb4_mae']:.3f}"` (v4, Box-Cox and ARMA errors).
-- **Prophet:** best variant `{python} N['prophet_best_it']`, MAE `{python} f"{N['prophet_best_mae']:.3f}"` (`{python} N['prophet_beats_sn']` the weekly seasonal naive).
-- **Single day versus ten windows:** the best run on the single test day is `{python} N['s_best_it']` (MAE `{python} f"{N['s_best_mae']:.3f}"`, weekly seasonal naive `{python} f"{N['s_sn_mae']:.3f}"`), which is `{python} N['same_best']` run than the best over 10 windows. Decide on `single-h48-cv10`.
+**Is a difference larger than its noise?** Ten windows is a small sample. For each comparison below we take the per-window MAE of both runs from their logged forecasts, form the 10 paired differences (first run minus second), and compare the mean difference with its standard error ($s_d/\sqrt{10}$, with $s_d$ the standard deviation of the differences). A gap smaller than about two standard errors is reported as not distinguishable.
+
+```{python}
+#| label: tbl-noise
+#| tbl-cap: "Paired per-window comparison over the 10 windows of single-h48-cv10. mean_diff is the mean of (MAE of run A minus MAE of run B) in kWh; negative means A is better. t is mean_diff divided by its standard error; A_better counts the windows where A had the lower MAE."
+#| output: asis
+runs_cv10 = tracking.latest_runs("single-h48-cv10")
+
+
+def per_window(chapter, iteration):
+    rid = runs_cv10.filter((pl.col("chapter") == chapter) & (pl.col("iteration") == iteration))["run_id"][0]
+    f = tracking.load_forecasts(rid)
+    return f.group_by("cutoff").agg((pl.col("y") - pl.col("y_hat")).abs().mean().alias("mae"),
+                                    pl.col("y_hat").max().alias("max_hat")).sort("cutoff")
+
+
+SN, ETS, ARIMA = ("03-baselines", "v2-weekly-s336"), ("04-exponential-smoothing", "v4-ana-s48"), ("05-arima", "v4-sarima-200-011-s48")
+mine_it = lambda it: (CHAPTER, it)
+PAIRS = {
+    "mstl_arima": (mine_it(N["mstl_best_it"]), ARIMA),
+    "mstl_ets": (mine_it(N["mstl_best_it"]), ETS),
+    "mstl_trend": (mine_it("v4-mstl-48-336-autoarima"), mine_it("v2-mstl-48-336-ann")),
+    "mstl_week": (mine_it("v2-mstl-48-336-ann"), mine_it("v1-mstl-48-ann")),
+    "theta_adj": (mine_it("v2-theta-s48"), mine_it("v1-theta-s1")),
+    "theta_week": (mine_it("v3-theta-s336"), mine_it("v2-theta-s48")),
+    "tb_week": (mine_it("v2-tbats-48-336"), mine_it("v1-tbats-48")),
+    "tb_arma": (mine_it("v3-tbats-48-336-arma"), mine_it("v2-tbats-48-336")),
+    "tb_bc": (mine_it("v4-tbats-48-336-boxcox-shift-arma"), mine_it("v3-tbats-48-336-arma")),
+    **{f"{fam}_sn": (mine_it(N[f"{fam}_best_it"]), SN) for fam in ("theta", "mstl", "tbats", "prophet")},
+}
+PW = {}
+rows = []
+for key, (a, b) in PAIRS.items():
+    pa, pb = PW.setdefault(a, per_window(*a)), PW.setdefault(b, per_window(*b))
+    assert pa["cutoff"].equals(pb["cutoff"]) and len(pa) == 10, key
+    d = pa["mae"].to_numpy() - pb["mae"].to_numpy()
+    mean, se = float(d.mean()), float(d.std(ddof=1) / np.sqrt(len(d)))
+    wins = int((d < 0).sum())
+    verdict = "not distinguishable from" if abs(mean) < 2 * se else ("lower than" if mean < 0 else "higher than")
+    N[f"nz_{key}"] = verdict
+    N[f"nz_{key}_txt"] = f"mean difference {mean:+.3f} kWh, {abs(mean) / se:.1f} standard errors, better in {wins} of {len(d)} windows"
+    N[f"nz_{key}_t"] = mean / se
+    rows.append(dict(comparison=key, A=a[1], B=f"{b[0][:2]}: {b[1]}", mean_diff=mean, se=se, t=mean / se, A_better=wins, verdict=verdict))
+noise_tbl = pd.DataFrame(rows)
+print(noise_tbl.to_markdown(index=False, floatfmt=".3f"))
+# Box-Cox TBATS: one window dominates the mean
+tb4_pw = PW[mine_it("v4-tbats-48-336-boxcox-shift-arma")]
+tb3_pw = PW[mine_it("v3-tbats-48-336-arma")]
+N["tb4_worst_mae"], N["tb4_worst_max_hat"] = float(tb4_pw["mae"].max()), float(tb4_pw["max_hat"].max())
+N["tb4_median"], N["tb3_median"] = float(tb4_pw["mae"].median()), float(tb3_pw["mae"].median())
+N["y_max_test"] = float(series.filter(pl.col("ds") > tb4_pw["cutoff"].min())["y"].max())
+N["n_sn_distinct"] = sum(N[f"nz_{fam}_sn"] == "lower than" for fam in ("theta", "mstl", "tbats", "prophet"))
+N["n_fam_beat_sn"] = sum(N[f"{fam}_best_mae"] < N["sn_mae"] for fam in ("theta", "mstl", "tbats", "prophet"))
+ref_close = N["nz_mstl_arima"] == N["nz_mstl_ets"] == "not distinguishable from"
+N["mstl_ref_summary"] = ("On this evidence the three cannot be ranked." if ref_close
+                         else "The paired check separates at least one pair; see the table.")
+N["mstl_sn_comment"] = ("Ten windows are not enough to call this a win." if N["nz_mstl_sn"] == "not distinguishable from"
+                        else "The gap is larger than its noise.")
+# structural facts that the bold bullet headers below rely on
+assert N["nz_mstl_trend"] == "lower than", "header: the trend forecaster matters inside MSTL"
+assert N["nz_theta_adj"] == "lower than" and N["theta_s48_spread"] < 0.005, "header: adjustment matters, the Theta variant does not"
+assert N["tbats_best_it"] == "v1-tbats-48", "header: the simplest TBATS scored best"
+assert N["tb4_worst_mae"] > 2 * N["tb4_median"], "text: one window drives the Box-Cox TBATS mean"
+```
+
+- **Best run of this chapter over 10 windows: `{python} N['best_it']`** (family `{python} N['best_family']`), MAE `{python} f"{N['best_mae']:.3f}"`, against `{python} f"{N['sn_mae']:.3f}"` for the weekly seasonal naive, `{python} f"{N['ets_mae']:.3f}"` for the best ETS and `{python} f"{N['arima_mae']:.3f}"` for the best ARIMA of the earlier chapters. It was picked as the best of `{python} N['n_runs']` runs on the same 10 windows it is scored on, which flatters it; the ETS and ARIMA references were picked the same way.
+- **Against the weekly seasonal naive.** `{python} N['n_beat_sn']` of `{python} N['n_runs']` runs, and `{python} N['n_fam_beat_sn']` of the 4 families, have a lower mean MAE. In the paired check, the best MSTL run is `{python} N['nz_mstl_sn']` the seasonal naive (`{python} N['nz_mstl_sn_txt']`). `{python} N['mstl_sn_comment']` `{python} N['n_sn_distinct']` of the 4 family-best runs are clearly better than it.
+- **Against ETS and ARIMA.** The best MSTL run is `{python} N['nz_mstl_ets']` the best ETS (`{python} N['nz_mstl_ets_txt']`) and `{python} N['nz_mstl_arima']` the best ARIMA (`{python} N['nz_mstl_arima_txt']`). `{python} N['mstl_ref_summary']` What MSTL does offer is cost: `{python} f"{N['mstl_best_s']:.0f}"` s for 10 windows against `{python} f"{N['arima_s']:.0f}"` s for the ARIMA reference (`{python} f"{N['mstl_cost_ratio']:.0f}"` times less) and `{python} f"{N['ets_s']:.0f}"` s for ETS.
+- **Inside MSTL, the trend forecaster is the decision that matters.** AutoARIMA on the adjusted series (v4) is `{python} N['nz_mstl_trend']` the flat SES forecaster (v2) (`{python} N['nz_mstl_trend_txt']`). SES, damped trend and Theta (v2, v3, v5) are within `{python} f"{N['mstl_flat_spread']:.4f}"` kWh of each other in MAE. The trend-forecast table above shows one candidate reason: SES carries the level of the last half-hours through the whole day, while AutoARIMA moves toward the typical level. That is consistent with the gap but does not prove it.
+- **The weekly period in MSTL.** Adding period 336 to period 48 with the same SES trend forecaster (v1 to v2) takes MAE from `{python} f"{N['mstl1_mae']:.3f}"` to `{python} f"{N['mstl2_mae']:.3f}"`; v2 is `{python} N['nz_mstl_week']` v1 (`{python} N['nz_mstl_week_txt']`).
+- **Theta: seasonal adjustment is essential, the variant is not.** Daily adjustment (v2) is `{python} N['nz_theta_adj']` no adjustment (v1) (MAE `{python} f"{N['v2_theta_mae']:.3f}"` against `{python} f"{N['v1_theta_mae']:.3f}"`; `{python} N['nz_theta_adj_txt']`). Weekly adjustment (v3, `{python} f"{N['v3_theta_mae']:.3f}"`) is `{python} N['nz_theta_week']` daily adjustment (`{python} N['nz_theta_week_txt']`). The optimised, dynamic and automatic variants with daily adjustment are within `{python} f"{N['theta_s48_spread']:.4f}"` kWh of standard Theta in MAE. The best Theta is `{python} N['nz_theta_sn']` the weekly seasonal naive (`{python} N['nz_theta_sn_txt']`).
+- **TBATS: the simplest variant scored best.** Daily period only (v1) has MAE `{python} f"{N['tb1_mae']:.3f}"`. Adding the weekly period (v2, `{python} f"{N['tb2_mae']:.3f}"`) gives a result `{python} N['nz_tb_week']` v1 (`{python} N['nz_tb_week_txt']`). ARMA errors on top (v3, `{python} f"{N['tb3_mae']:.3f}"`) are `{python} N['nz_tb_arma']` v2 (`{python} N['nz_tb_arma_txt']`). The best TBATS is `{python} N['nz_tbats_sn']` the weekly seasonal naive (`{python} N['nz_tbats_sn_txt']`).
+- **Box-Cox in TBATS is unstable here.** v4 (`{python} f"{N['tb4_mae']:.3f}"`) is `{python} N['nz_tb_bc']` v3 (`{python} N['nz_tb_bc_txt']`). Its mean is driven by one window with MAE `{python} f"{N['tb4_worst_mae']:.2f}"`, where the forecast reached `{python} f"{N['tb4_worst_max_hat']:.1f}"` kWh per half hour against at most `{python} f"{N['y_max_test']:.1f}"` kWh observed in the test windows. A plausible mechanism (not tested): with $\lambda \approx 0$ the forecast is made on the log scale and exponentiated, so a modest error on that scale becomes a large spike in kWh. Its median window MAE is `{python} f"{N['tb4_median']:.3f}"` against `{python} f"{N['tb3_median']:.3f}"` for v3, so in a typical window the shift-and-Box-Cox route is not the problem; the rare spike is.
+- **Prophet:** best variant `{python} N['prophet_best_it']`, MAE `{python} f"{N['prophet_best_mae']:.3f}"`, `{python} N['nz_prophet_sn']` the weekly seasonal naive (`{python} N['nz_prophet_sn_txt']`). Additive and multiplicative seasonality differ by `{python} f"{N['prophet_gap']:.3f}"` kWh in MAE.
+- **Single day versus ten windows:** the best run on the single test day is `{python} N['s_best_it']` (MAE `{python} f"{N['s_best_mae']:.3f}"`), which is `{python} N['same_best']` run than the best over 10 windows. Over 10 windows it ranks `{python} N['s_best_cv_rank']` of `{python} N['s_best_family_n']` in its family. On that day `{python} N['s_n_beat_sn']` runs of this chapter beat the weekly seasonal naive (`{python} f"{N['s_sn_mae']:.3f}"`). Decide on `single-h48-cv10`.
 
 ### Cost against accuracy
 
 ```{python}
 #| label: fig-cost
-#| fig-cap: "Accuracy against cost over 10 windows: MAE (y) against total fit seconds for 10 windows (x, log scale), one point per variant, with the reference models. Lower left is better; points with a very small fit time are the cheap seasonal baselines and Theta."
+#| fig-cap: "Accuracy against cost over 10 windows: MAE (y) against total fit seconds for 10 windows (x, log scale), one point per variant, with the reference models. Lower left is better. The seasonal baselines sit at the far left; the ARIMA reference is the most expensive point."
 plot_df = res_cv10.copy()
 plot_df["label"] = plot_df["family"] + ": " + plot_df["iteration"]
+assert plot_df.loc[plot_df["fit_seconds"].idxmax(), "chapter"] == "05-arima", "caption: ARIMA is the most expensive point"
+assert plot_df.loc[plot_df["fit_seconds"].nsmallest(2).index, "chapter"].eq("03-baselines").all(), "caption: baselines are cheapest"
 fig = go.Figure()
 for fam, g in plot_df.groupby("family"):
     fig.add_scatter(x=g["fit_seconds"].clip(lower=0.01), y=g["mae"], mode="markers", name=fam, text=g["label"],
@@ -576,7 +748,6 @@ for fam, fits in ALL_FITS.items():
 ```{python}
 #| label: fig-forecasts
 #| fig-cap: "The single test day (48 half-hours): actual use and the best variant of each family (best by 10-window MAE), plus the preceding day for context. Look at whether the family reproduces the timing of the morning peak."
-test_ds = ALL_FITS["theta"]["single-h48"].cv["ds"].to_numpy()
 fig = go.Figure()
 ctx = slice(-2 * M, None)
 fig.add_scatter(x=ds[ctx], y=y[ctx], name="actual", line=dict(color="black", width=1.5))
@@ -591,7 +762,7 @@ fig
 
 ```{python}
 #| label: fig-horizon
-#| fig-cap: "MAE by forecast step (1 to 48 half-hours ahead) over the 10 windows, for the best variant of each family. Look at whether the error grows with the step or is flat."
+#| fig-cap: "MAE by forecast step (1 to 48 half-hours ahead) over the 10 windows, for the best variant of each family. Every window starts at midnight, so step k is also the k-th half hour of the day: the curve mixes forecast horizon with the daily usage pattern. Look at where the families separate."
 fig = go.Figure()
 N["horizon_ratio"] = {}
 for fam, (col, fits) in BEST.items():
@@ -605,8 +776,16 @@ for fam, (col, fits) in BEST.items():
 fig.update_xaxes(title="steps ahead (half-hours)")
 fig.update_yaxes(title="MAE (kWh per half hour)")
 fig.update_layout(height=380, margin=dict(l=40, r=10, t=30, b=40))
+assert (pl.Series(ALL_FITS["mstl"]["single-h48-cv10"].cv["cutoff"].unique()).dt.strftime("%H:%M") == "23:30").all()
+N["horizon_txt"] = ", ".join(f"{fam} {r:.1f}" for fam, r in N["horizon_ratio"].items())
+N["horizon_min"] = min(N["horizon_ratio"].values())
+lvl = f.group_by("step").agg(pl.col("y").mean()).sort("step")["y"]
+N["level_ratio"] = float(lvl.tail(12).mean() / lvl.head(12).mean())
 fig
 ```
+
+- Mean error of the last 12 steps (18:00 to 23:30) divided by the first 12 (00:00 to 05:30): `{python} N['horizon_txt']`. The ratio is at least `{python} f"{N['horizon_min']:.1f}"` for every family.
+- This ratio is not a clean horizon effect. Because every window starts at midnight, the first 12 steps are the night and the last 12 the evening, and mean use over the same steps rises by a factor of `{python} f"{N['level_ratio']:.1f}"`. Absolute errors usually grow with the level, so part of the ratio is time of day. To separate horizon from time of day one would need windows that start at different hours.
 
 ### Residuals of TBATS
 
@@ -621,6 +800,12 @@ lb.index.name = "lags"
 N["tb_res_std"] = float(resid.std())
 N["tb_res_finite"] = bool(np.isfinite(resid).all())
 N["tb_lb10"], N["tb_lb48"] = float(lb.loc[10, "lb_pvalue"]), float(lb.loc[M, "lb_pvalue"])
+r_acf = acf(resid, nlags=M, fft=True)
+N["tb_res_n"] = f"{len(resid):,}"
+N["tb_acf1"], N["tb_acf48"] = float(r_acf[1]), float(r_acf[M])
+N["tb_acf_max10"] = float(np.abs(r_acf[1:11]).max())
+N["tb_acf_band"] = 1.96 / np.sqrt(len(resid))
+assert N["tb_acf_max10"] < 0.2 and abs(N["tb_acf48"]) < N["tb_acf_band"], "text: leftover correlation is small, lag 48 inside the band"
 ```
 
 ```{python}
@@ -631,18 +816,43 @@ plot_residuals_diagnostic(residuals=resid, time=ds[-len(resid):], nlags=100, wid
 
 ```{python}
 #| label: tbl-ljungbox
-#| tbl-cap: "Ljung-Box test on the TBATS (v3) innovations. Degrees of freedom are not adjusted for the estimated parameters, so the p-values are somewhat optimistic."
+#| tbl-cap: "Ljung-Box test on the TBATS (v3) innovations. Degrees of freedom are not reduced for the estimated ARMA parameters; reducing them would make the p-values smaller still."
+#| output: asis
 print(lb.reset_index().to_markdown(index=False, floatfmt=".4g"))
 ```
 
-- The residuals are all finite: `{python} N['tb_res_finite']`, with standard deviation `{python} f"{N['tb_res_std']:.3f}"` kWh. Ljung-Box p-values are `{python} f"{N['tb_lb10']:.3g}"` at 10 lags and `{python} f"{N['tb_lb48']:.3g}"` at 48 lags.
-- These are in-sample one-step errors. The forecast errors above are 1 to 48 steps ahead on unseen days.
+- The residuals are all finite: `{python} N['tb_res_finite']`, with standard deviation `{python} f"{N['tb_res_std']:.3f}"` kWh.
+- **The innovations are not white noise.** Ljung-Box p-values are `{python} f"{N['tb_lb10']:.1e}"` at 10 lags and `{python} f"{N['tb_lb48']:.1e}"` at 48 lags, so both tests reject independence, even though this variant already includes ARMA`{python} N['tb_arma_v3']` errors.
+- **The leftover correlation is small in size.** Lag 1 autocorrelation is `{python} f"{N['tb_acf1']:.2f}"`, the largest absolute value over lags 1 to 10 is `{python} f"{N['tb_acf_max10']:.2f}"` and lag 48 is `{python} f"{N['tb_acf48']:.2f}"`, against a 95% band of $\pm$`{python} f"{N['tb_acf_band']:.2f}"`. With `{python} N['tb_res_n']` residuals the test detects correlations of this size easily.
+- **Implication:** TBATS leaves some short-term structure (lags 1 to 10) that a model could still use; lag 48 is inside the band. That is consistent with its forecasts trailing the seasonal ARIMA, but these residuals do not show why (a hypothesis would be that a few smooth harmonics cannot follow the sharp daily peaks of this household).
+- These are in-sample one-step errors on the final window. The forecast errors above are 1 to 48 steps ahead on unseen days.
+
+## Takeaways
+
+```{python}
+#| label: takeaway-checks
+#| echo: false
+# the wording of the takeaways and diagnostics relies on these; a re-render that breaks one should fail loudly
+assert N["n_beat_sn"] == 1 and N["best_it"] == "v4-mstl-48-336-autoarima"
+assert N["n_sn_distinct"] == 0, "takeaway: no family clearly beats the weekly seasonal naive"
+assert N["theta_best_mae"] > N["sn_mae"]
+assert N["tb_lb10"] < 0.05 and N["tb_lb48"] < 0.05, "diagnostics: both Ljung-Box tests reject"
+assert N["tbats_best_mae"] > N["arima_mae"], "diagnostics: TBATS trails the seasonal ARIMA"
+assert N["theta_mult_windows"] == N["win_total"] - N["win_with_zeros"], "zeros: Theta switched in every window with zeros"
+```
+
+- **No family here clearly beats the weekly seasonal naive over 10 windows.** Only `{python} N['best_it']` has a lower mean MAE (`{python} f"{N['best_mae']:.3f}"` against `{python} f"{N['sn_mae']:.3f}"`), and `{python} N['n_sn_distinct']` of the 4 family-best runs pass the paired noise check against it.
+- **MSTL with an AutoARIMA trend forecaster is the useful result.** It is `{python} N['nz_mstl_ets']` the best ETS and `{python} N['nz_mstl_arima']` the best ARIMA on this evidence, for `{python} f"{N['mstl_cost_ratio']:.0f}"` times less fit time than the ARIMA reference. Inside MSTL the trend forecaster matters more than the choice between flat forecasters: AutoARIMA improves on SES by `{python} f"{N['mstl2_mae'] - N['mstl_best_mae']:.3f}"` kWh in MAE.
+- **Theta needs seasonal adjustment and little else.** Daily adjustment cuts MAE from `{python} f"{N['v1_theta_mae']:.3f}"` to `{python} f"{N['v2_theta_mae']:.3f}"`; the optimised and dynamic variants change it by at most `{python} f"{N['theta_s48_spread']:.4f}"` kWh. Even so, the best Theta stays above the weekly seasonal naive in mean MAE (`{python} f"{N['theta_best_mae']:.3f}"`).
+- **More TBATS components did not help.** The daily-only TBATS scored best (`{python} f"{N['tb1_mae']:.3f}"`). Box-Cox on shifted data produced one window with MAE `{python} f"{N['tb4_worst_mae']:.2f}"`, and the v3 innovations still fail the Ljung-Box test (p = `{python} f"{N['tb_lb10']:.0e}"` at 10 lags).
+- **Read the library's zero handling.** In statsforecast `{python} N['sf_version']`, the default `Theta` silently switches from multiplicative to additive decomposition, and `TBATS(use_boxcox=True)` drops Box-Cox with only a warning, in every one of our `{python} N['win_with_zeros']` windows with zeros. Set both explicitly.
+- **When to use these models in practice:** reach for MSTL with a non-seasonal ARIMA trend forecaster when a series has two or more seasonal periods and seasonal ARIMA is too slow; check it against a weekly seasonal naive before trusting it. Do not choose on one day: the single-day winner (`{python} N['s_best_it']`) ranks `{python} N['s_best_cv_rank']` of `{python} N['s_best_family_n']` in its family over 10 windows.
 
 ## Exercises
 
-1. Run `TBATS` with `use_boxcox=True` directly on the series with zeros and count how many of the ten windows actually use Box-Cox (compare with the table of zeros above). What does that do to the comparability of the ten window scores?
+1. Run `TBATS(use_boxcox=True)` with no shift on the ten windows and check `model_["BoxCox_lambda"]` in each. Compare its ten-window scores with v2. Are they identical, and why?
 2. Change the MSTL `stl_kwargs` (for example `{"robust": True}`) and check whether the remainder, and the forecast, change.
-3. Fit `MSTL` with `trend_forecaster=AutoARIMA(season_length=1)` on 4, 8 and 16 weeks. Does the best window length match the one for Theta?
+3. Fit `MSTL` with `trend_forecaster=AutoARIMA(season_length=1)` on 4, 8 and 16 weeks. Is 8 weeks a good choice, and is the difference larger than its noise (use the paired check above)?
 4. Give Prophet a `holidays` data frame built from the holiday column of the data and see whether the single-day error changes.
 
 ## Further reading

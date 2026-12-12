@@ -6,7 +6,7 @@ title: "Local forecasting: one model per household"
 
 - Until now we forecast one household. A utility has thousands. The first way to scale is the obvious one: **fit the same kind of model to every household separately**. This is **local forecasting**.
 - We use the 34 households of block 7 that report up to the common last day (`tsf.data.load_panel()`) and the `block7-h48` protocol: one forecast origin, the next 48 half hours, every household scored.
-- The new question is not "which model is best on average" but **"how much does the answer change from household to household"**. Households differ in scale by a large factor, so the choice of metric decides what the average means.
+- The new question is not "which model is best on average" but **"how much does the answer change from household to household"**. Households differ in scale (by a factor of more than 20 here, see the data section), so the choice of metric decides what the average means.
 - The next chapter fits one **global** model on all households and compares it with this one. Here we build the local reference.
 
 ```{python}
@@ -75,7 +75,7 @@ $$y_t = T_t + S^{(48)}_t + S^{(336)}_t + R_t$$
 
 ### Metrics when series differ in scale
 
-- **MAE** is in kWh per half hour, so a household that uses 50 times more energy contributes about 50 times larger errors. An average of MAE over households is dominated by the largest households.
+- **MAE** is in kWh per half hour, and errors tend to grow with the level of use. An average of MAE over households therefore gives more weight to the largest households than to the smallest.
 - **MASE** divides each household's MAE by the in-sample MAE of the daily seasonal naive. It has no unit, so households of any size count equally. A MASE below 1 means better than yesterday's copy.
 - Rule used here: **compare models across households with MASE** (mean, median and the full distribution), and report the pooled MAE only as a check on large consumers. The logged `mae` and `mase` are plain means over households, as in every other chapter.
 
@@ -85,7 +85,7 @@ $$y_t = T_t + S^{(48)}_t + S^{(336)}_t + R_t$$
 - **No information sharing.** A new household with a few days of data cannot be forecast well locally. A global model can borrow from other households.
 - **Maintenance.** $n$ households means $n$ fitted models. At a scale of thousands, refit time and monitoring become the main cost.
 - **Noisy parameter estimates.** $\hat\theta_i$ has sampling error. For a short or irregular household this can be larger than the gain from tailoring.
-- **Gaps.** We forward-fill the few missing readings (fewer than 100 per household), as in the earlier chapters.
+- **Gaps.** We forward-fill the few missing readings (`load_panel` keeps only households with fewer than 100), as in the earlier chapters.
 
 ## Implementation
 
@@ -118,10 +118,11 @@ big5 = scale.sort("mean_kwh", descending=True).head(5)["unique_id"].to_list()
 N["big5_share"] = float(
     scale.filter(pl.col("unique_id").is_in(big5))["mean_kwh"].sum() / scale["mean_kwh"].sum()
 )
+assert N["scale_ratio"] > 20  # the "more than 20" in the first section
 ```
 
 - `{python} N['n_series']` households, `{python} N['n_obs']` half-hourly readings in total, history of `{python} N['n_days_min']` to `{python} N['n_days_max']` days per household, all ending on `{python} N['last_day']`, which is the test day.
-- Mean use per half hour ranges from `{python} f"{N['scale_min']:.3f}"` to `{python} f"{N['scale_max']:.3f}"` kWh, a factor of `{python} f"{N['scale_ratio']:.0f}"`. The five largest households carry `{python} f"{100 * N['big5_share']:.0f}"`% of the summed mean use, so a plain average of MAE mostly measures them.
+- Mean use per half hour ranges from `{python} f"{N['scale_min']:.3f}"` to `{python} f"{N['scale_max']:.3f}"` kWh, a factor of `{python} f"{N['scale_ratio']:.0f}"`. The five largest households (`{python} f"{100 * 5 / N['n_series']:.0f}"`% of the households) carry `{python} f"{100 * N['big5_share']:.0f}"`% of the summed mean use, so a plain average of MAE gives them more than their share of the weight. How much more is measured in the results.
 
 ```{python}
 #| label: fig-scale
@@ -213,7 +214,7 @@ def local_xgb_cv(cfg):
 
 variants_xgb = [
     CVVariant("LocalXGB", "XGBoost", "v1-local-lags-rolling", local_xgb_cv,
-              {"lags": LAGS, "rolling_means": "48 (lag 1), 7 days (lag 48)", "date_features": "minute of day, weekday",
+              {"lags": LAGS, "rolling_means": "48 half hours (lag 1), 7 half hours (lag 48)", "date_features": "minute of day, weekday",
                "train_window_weeks": WEEKS, "scope": "one model per household", **XGB_PARAMS})
 ]
 run_xgb = run_variants(panel, variants_xgb, protocol=PROTOCOL, chapter=CHAPTER, family="ml-boosting")
@@ -232,6 +233,15 @@ N["fit_total"] = sum(SECONDS.values())
 N["fit_per_series_mstl"] = SECONDS["MSTL"] / N["n_series"]
 N["fit_per_series_xgb"] = SECONDS["LocalXGB"] / N["n_series"]
 N["fit_per_series_ets"] = SECONDS["ETS_ANA"] / N["n_series"]
+N["fit_total_ets"] = SECONDS["ETS_ANA"]
+N["fit_total_mstl"] = SECONDS["MSTL"]
+N["fit_total_xgb"] = SECONDS["LocalXGB"]
+# linear extrapolation to a larger fleet, one core, one forecast origin
+N_FLEET = 10_000
+N["fleet"] = f"{N_FLEET:,}"
+N["fleet_min_ets"] = N["fit_per_series_ets"] * N_FLEET / 60
+N["fleet_min_mstl"] = N["fit_per_series_mstl"] * N_FLEET / 60
+N["fleet_min_xgb"] = N["fit_per_series_xgb"] * N_FLEET / 60
 fit_table = pd.DataFrame(
     {"model": list(SECONDS), "fit_seconds_total": list(SECONDS.values()),
      "seconds_per_household": [v / N["n_series"] for v in SECONDS.values()]}
@@ -241,11 +251,13 @@ fit_table = pd.DataFrame(
 ```{python}
 #| label: tbl-fit-seconds
 #| tbl-cap: "Wall-clock time to fit and forecast all households, and per household (one fit each, 8-week window, one forecast origin)."
+#| output: asis
 print(fit_table.to_markdown(index=False, floatfmt=".2f"))
 ```
 
 - Fits that failed: `{python} N['failures']`. All models together took `{python} f"{N['fit_total']:.0f}"` seconds for `{python} N['n_series']` households.
-- Per household: ETS `{python} f"{N['fit_per_series_ets']:.2f}"` s, MSTL `{python} f"{N['fit_per_series_mstl']:.2f}"` s, local XGBoost `{python} f"{N['fit_per_series_xgb']:.2f}"` s. Multiply by the number of households you have to see what a local strategy costs.
+- Per household: ETS `{python} f"{N['fit_per_series_ets']:.2f}"` s (`{python} N['n_series']` households in `{python} f"{N['fit_total_ets']:.1f}"` s), MSTL `{python} f"{N['fit_per_series_mstl']:.2f}"` s (`{python} f"{N['fit_total_mstl']:.1f}"` s in total), local XGBoost `{python} f"{N['fit_per_series_xgb']:.2f}"` s (`{python} f"{N['fit_total_xgb']:.1f}"` s in total). The seasonal naive rules cost almost nothing.
+- Cost grows linearly with the number of households. Extrapolated to `{python} N['fleet']` households on one core, one refit would take about `{python} f"{N['fleet_min_ets']:.0f}"` minutes for ETS, `{python} f"{N['fleet_min_xgb']:.0f}"` for local XGBoost and `{python} f"{N['fleet_min_mstl']:.0f}"` for MSTL. This is an extrapolation from 34 timings, not a measurement, and the fits are independent, so they parallelise across cores.
 
 ## Results
 
@@ -264,6 +276,7 @@ res = (
 ```{python}
 #| label: tbl-results
 #| tbl-cap: "Local models on the 34 block 7 households (block7-h48, one test day), read from MLflow and sorted by mean MASE. mae and rmse are in kWh per half hour and are plain means over households; mase has no unit. coverage_80 is empty for models without prediction intervals."
+#| output: asis
 print(res.astype(object).where(res.notna(), None).to_markdown(index=False, floatfmt=".3f", missingval="-"))
 ```
 
@@ -299,9 +312,75 @@ assert abs(N["check_mean_mase_weekly"] - N["logged_mean_mase_weekly"]) < 1e-6
 
 - The forecast frame has `{python} N['cv_rows']` rows (expected `{python} N['cv_rows_expected']`: households times 48 steps). The mean of the per-household weekly seasonal naive MASE (`{python} f"{N['check_mean_mase_weekly']:.4f}"`) equals the value in MLflow (`{python} f"{N['logged_mean_mase_weekly']:.4f}"`), which confirms that the logged metrics are plain means over households.
 
+### Are the differences larger than the noise?
+
+With one test day there is no second window to average over. The noise in a mean over households comes from the households themselves: a different set of 34 would give different means. Every model is scored on the **same** households, so we compare two models household by household. For each pair we take the per-household difference in MASE, its mean and standard error ($\text{sd}/\sqrt{34}$), and count on how many households the first model is better. The sign test asks whether that count is far from 17 of 34, as it would be if neither model were better.
+
+```{python}
+#| label: paired
+from scipy.stats import binomtest
+
+PAIRS = [("ETS_ANA", "WeeklySN"), ("ETS_ANA", "LocalXGB"), ("ETS_ANA", "ETS_AAA"), ("LocalXGB", "WeeklySN"),
+         ("ETS_AAA", "WeeklySN"), ("MSTL", "WeeklySN"), ("WeeklySN", "DailySN"), ("ETS_AAA", "LocalXGB"),
+         ("MSTL", "DailySN")]
+rows = []
+N["paired"] = {}
+for a, b in PAIRS:
+    d = (mase_wide[a] - mase_wide[b]).to_numpy()
+    n_d = len(d)
+    mean_d, se_d = float(d.mean()), float(d.std(ddof=1) / np.sqrt(n_d))
+    a_wins = int((d < 0).sum())
+    p_sign = float(binomtest(a_wins, n_d, 0.5).pvalue)
+    clear = abs(mean_d) > 2 * se_d
+    verdict = ("lower" if mean_d < 0 else "higher") if clear else "not distinguishable"
+    rows.append(dict(comparison=f"{a} - {b}", mean_diff=mean_d, se=se_d, ratio=mean_d / se_d,
+                     median_diff=float(np.median(d)), first_better=f"{a_wins} of {n_d}", sign_p=p_sign,
+                     verdict=verdict))
+    N["paired"][(a, b)] = dict(mean=mean_d, se=se_d, ratio=abs(mean_d) / se_d, wins=a_wins, losses=n_d - a_wins,
+                               p=p_sign, verdict=verdict, clear=clear)
+paired_tab = pd.DataFrame(rows)
+P = N["paired"]
+# which models are clearly separated from the rest on this evidence
+N["n_clear"] = sum(v["clear"] for v in P.values())
+N["clear_pairs"] = ", ".join(f"{a} vs {b}" for (a, b), v in P.items() if v["clear"])
+N["xgb_borderline"] = (
+    "just over two standard errors, a borderline result" if 2 < P[("ETS_ANA", "LocalXGB")]["ratio"] < 2.5
+    else ("well beyond two standard errors" if P[("ETS_ANA", "LocalXGB")]["clear"] else "within two standard errors")
+)
+assert all("ETS_ANA" in pair for pair, v in P.items() if v["clear"])
+# every pair among the other five models, not only the ones in the table
+OTHERS = [m for m in MODELS if m != "ETS_ANA"]
+others_clear = []
+for i, a in enumerate(OTHERS):
+    for b in OTHERS[i + 1:]:
+        d = (mase_wide[a] - mase_wide[b]).to_numpy()
+        if abs(d.mean()) > 2 * d.std(ddof=1) / np.sqrt(len(d)):
+            others_clear.append(f"{a} vs {b}")
+N["others_clear"] = ", ".join(others_clear) if others_clear else "none"
+N["n_others_pairs"] = len(OTHERS) * (len(OTHERS) - 1) // 2
+N["mstl_count_dir"] = "worse" if P[("MSTL", "WeeklySN")]["wins"] < N["n_series"] / 2 else "better"
+N["mstl_mean_dir"] = "worse" if P[("MSTL", "WeeklySN")]["mean"] > 0 else "better"
+```
+
+```{python}
+#| label: tbl-paired
+#| tbl-cap: "Paired comparisons over the 34 households (block7-h48, one test day). mean_diff is the mean of the per-household MASE difference (first model minus second; negative means the first is better), se its standard error, ratio = mean_diff / se. first_better counts households where the first model has the lower MASE; sign_p is the two-sided sign test p-value. verdict is 'lower' or 'higher' when |mean_diff| exceeds two standard errors."
+#| output: asis
+print(paired_tab.to_markdown(index=False, floatfmt=".3f"))
+```
+
+- **ETS(A,N,A) against the weekly seasonal naive**: mean MASE difference `{python} f"{P[('ETS_ANA', 'WeeklySN')]['mean']:+.3f}"` (standard error `{python} f"{P[('ETS_ANA', 'WeeklySN')]['se']:.3f}"`), better on `{python} P[('ETS_ANA', 'WeeklySN')]['wins']` of `{python} N['n_series']` households (sign test p = `{python} f"{P[('ETS_ANA', 'WeeklySN')]['p']:.3f}"`). Verdict on the mean: `{python} P[('ETS_ANA', 'WeeklySN')]['verdict']`.
+- **ETS(A,N,A) against local XGBoost**: difference `{python} f"{P[('ETS_ANA', 'LocalXGB')]['mean']:+.3f}"` (standard error `{python} f"{P[('ETS_ANA', 'LocalXGB')]['se']:.3f}"`), ETS better on `{python} P[('ETS_ANA', 'LocalXGB')]['wins']` households (p = `{python} f"{P[('ETS_ANA', 'LocalXGB')]['p']:.3f}"`). Verdict: `{python} P[('ETS_ANA', 'LocalXGB')]['verdict']`, with the gap `{python} N['xgb_borderline']` (`{python} f"{P[('ETS_ANA', 'LocalXGB')]['ratio']:.1f}"` standard errors).
+- **ETS(A,N,A) against ETS(A,A,A)**: difference `{python} f"{P[('ETS_ANA', 'ETS_AAA')]['mean']:+.3f}"` (standard error `{python} f"{P[('ETS_ANA', 'ETS_AAA')]['se']:.3f}"`), the no-trend model better on `{python} P[('ETS_ANA', 'ETS_AAA')]['wins']` households (p = `{python} f"{P[('ETS_ANA', 'ETS_AAA')]['p']:.3f}"`). Verdict: `{python} P[('ETS_ANA', 'ETS_AAA')]['verdict']`.
+- **Local XGBoost against the weekly seasonal naive**: difference `{python} f"{P[('LocalXGB', 'WeeklySN')]['mean']:+.3f}"` (standard error `{python} f"{P[('LocalXGB', 'WeeklySN')]['se']:.3f}"`), better on `{python} P[('LocalXGB', 'WeeklySN')]['wins']` households. Verdict: `{python} P[('LocalXGB', 'WeeklySN')]['verdict']`.
+- **MSTL against the weekly seasonal naive**: difference `{python} f"{P[('MSTL', 'WeeklySN')]['mean']:+.3f}"` (standard error `{python} f"{P[('MSTL', 'WeeklySN')]['se']:.3f}"`, so `{python} N['mstl_mean_dir']` on the mean), and MSTL is better on only `{python} P[('MSTL', 'WeeklySN')]['wins']` of `{python} N['n_series']` households (`{python} N['mstl_count_dir']` on the count). Verdict: `{python} P[('MSTL', 'WeeklySN')]['verdict']`.
+- Of the `{python} len(PAIRS)` comparisons, `{python} N['n_clear']` pass the two-standard-error rule: `{python} N['clear_pairs']`. All of them involve ETS(A,N,A). Among the other five models (all `{python} N['n_others_pairs']` pairs, computed but not tabled), the pairs that pass the same rule are: `{python} N['others_clear']`. Apart from those, local XGBoost, ETS(A,A,A), MSTL and the two seasonal naive rules are **not distinguishable** on this evidence, so beyond those pairs their order in @tbl-results is not a ranking.
+- These are `{python} len(PAIRS)` comparisons on one day, so a single p-value near 0.05 is weak evidence on its own.
+
 ```{python}
 #| label: tbl-mase-household
 #| tbl-cap: "MASE per household and model (block7-h48, one test day), sorted by household id. Mean use is kWh per half hour. A value below 1 beats the in-sample daily seasonal naive; the lowest value in each row is the best model for that household."
+#| output: asis
 tab = mase_wide.join(scale.select("unique_id", "mean_kwh"), on="unique_id").to_pandas()
 best = tab[MODELS].idxmin(axis=1)
 tab_show = tab[["unique_id", "mean_kwh"] + MODELS].copy()
@@ -330,7 +409,8 @@ tall = mase_wide.unpivot(index=["unique_id", "WeeklySN"], variable_name="model",
 lim = float(max(tall["mase"].max(), tall["WeeklySN"].max())) * 1.05
 fig = px.scatter(tall, x="WeeklySN", y="mase", facet_col="model", facet_col_wrap=3, hover_data=["unique_id"],
                  labels={"WeeklySN": "Weekly seasonal naive MASE", "mase": "Model MASE"})
-fig.add_shape(type="line", x0=0, y0=0, x1=lim, y1=lim, line=dict(dash="dot", color="grey"), row="all", col="all")
+fig.add_shape(type="line", x0=0, y0=0, x1=lim, y1=lim, line=dict(dash="dot", color="grey"), row="all", col="all",
+              exclude_empty_subplots=True)  # 5 models in a 2 x 3 grid: no diagonal in the empty sixth panel
 fig.update_xaxes(range=[0, lim])
 fig.update_yaxes(range=[0, lim])
 fig.for_each_annotation(lambda a: a.update(text=a.text.split("=")[-1]))
@@ -358,19 +438,26 @@ N["top_all"] = max(N["wins_all"], key=N["wins_all"].get)
 N["top_all_n"] = N["wins_all"][N["top_all"]]
 N["top_stat"] = max(N["wins_stat"], key=N["wins_stat"].get)
 N["top_stat_n"] = N["wins_stat"][N["top_stat"]]
+N["wins_baseline"] = N["wins_all"]["DailySN"] + N["wins_all"]["WeeklySN"]
+N["n_winners"] = sum(v > 0 for v in N["wins_all"].values())
+N["top_all_share"] = N["top_all_n"] / N["n_series"]
 ```
 
 ```{python}
 #| label: tbl-wins
 #| tbl-cap: "Number of households (out of 34) on which each model has the lowest MASE. The first column ranks all six models, the second only the four non-baseline models."
+#| output: asis
 print(win_tab.to_markdown())
 ```
 
 - Lowest MASE over all six models: `{python} N['top_all']` in `{python} N['top_all_n']` of `{python} N['n_series']` households. Among the four non-baseline models: `{python} N['top_stat']` in `{python} N['top_stat_n']`. Counts for every model are in @tbl-wins. One test day per household means a win by a small margin is not strong evidence.
+- **No model wins everywhere.** The most frequent winner takes `{python} f"{100 * N['top_all_share']:.0f}"`% of the households, and `{python} N['n_winners']` of the six models are best somewhere. A seasonal naive rule is the best model on `{python} N['wins_baseline']` of `{python} N['n_series']` households.
+- The practical reading: if you must pick one local model for every household, the mean, the median and the win count all point to the same one, (checked in the next chunk). Picking a different model per household from one day's winner would likely chase noise; this is a hypothesis that needs a second test day to check (exercise 4).
 
 ```{python}
 #| label: tbl-pooled-vs-scale-free
 #| tbl-cap: "The same results summarised three ways. Pooled MAE is the mean of per-household MAE (kWh per half hour) and follows the large households. Mean and median MASE count every household equally. Ranks are 1 for the best model."
+#| output: asis
 summ = pd.DataFrame(
     {
         "model": MODELS,
@@ -387,13 +474,39 @@ N["best_mase"] = summ.loc[summ["mean_mase"].idxmin(), "model"]
 N["best_median"] = summ.loc[summ["median_mase"].idxmin(), "model"]
 N["ranks_agree"] = bool((summ["rank_mean_mae"] == summ["rank_mean_mase"]).all())
 N["n_rank_diff"] = int((summ["rank_mean_mae"] != summ["rank_mean_mase"]).sum())
+assert N["best_mae"] == N["best_mase"] == N["best_median"] == N["top_all"]  # "all point to the same one"
+# the models whose rank changes, and whether each swapped pair is distinguishable
+moved = summ.loc[summ["rank_mean_mae"] != summ["rank_mean_mase"], "model"].tolist()
+N["moved"] = ", ".join(moved)
+swaps = []
+for i, a in enumerate(moved):
+    for b in moved[i + 1:]:
+        ra, rb = summ.set_index("model").loc[[a, b], "rank_mean_mae"], summ.set_index("model").loc[[a, b], "rank_mean_mase"]
+        if (ra[a] - ra[b]) * (rb[a] - rb[b]) < 0:  # order flips between the two metrics
+            swaps.append((a, b))
+N["swaps"] = " and ".join(f"{a} / {b}" for a, b in swaps)
+N["swaps_all_noise"] = all(
+    abs((mase_wide[a] - mase_wide[b]).mean()) <= 2 * (mase_wide[a] - mase_wide[b]).std() / np.sqrt(N["n_series"])
+    for a, b in swaps
+)
+N["mstl_mean_rank"] = int(summ.set_index("model").loc["MSTL", "rank_mean_mase"])
+N["mstl_median_rank"] = int(summ.set_index("model").loc["MSTL", "rank_median_mase"])
+N["mstl_median"] = float(mase_wide["MSTL"].median())
+N["weekly_median"] = float(mase_wide["WeeklySN"].median())
+N["mstl_max"] = float(mase_wide["MSTL"].max())
+N["mstl_n_above_15"] = int((mase_wide["MSTL"] > 1.5).sum())
+assert N["swaps_all_noise"]  # the sentence "only where the order was noise anyway"
+assert N["mstl_median"] < N["weekly_median"] and N["mstl_median_rank"] < N["mstl_mean_rank"]
 ```
 
-- Best model by mean MAE: `{python} N['best_mae']`. By mean MASE: `{python} N['best_mase']`. By median MASE: `{python} N['best_median']`. The rank order of the six models is the same under mean MAE and mean MASE: `{python} N['ranks_agree']` (`{python} N['n_rank_diff']` models change rank).
+- Best model by mean MAE: `{python} N['best_mae']`. By mean MASE: `{python} N['best_mase']`. By median MASE: `{python} N['best_median']`. The rank order of the six models is the same under mean MAE and mean MASE: `{python} N['ranks_agree']` (`{python} N['n_rank_diff']` models change rank: `{python} N['moved']`).
+- The rank changes are swaps between `{python} N['swaps']`, and every swapped pair is within two standard errors in the paired comparison. So on this panel the choice between pooled MAE and mean MASE changes the order only where the order was noise anyway; the top model is the same under both.
+- **Mean and median disagree for MSTL.** Its median MASE (`{python} f"{N['mstl_median']:.3f}"`, rank `{python} N['mstl_median_rank']`) is below the weekly seasonal naive's (`{python} f"{N['weekly_median']:.3f}"`), but its mean ranks `{python} N['mstl_mean_rank']`: `{python} N['mstl_n_above_15']` households have MSTL MASE above 1.5, the worst `{python} f"{N['mstl_max']:.2f}"`. MSTL is fine on a typical household and occasionally very wrong.
 
 ```{python}
 #| label: tbl-scale-vs-error
 #| tbl-cap: "Share of the summed per-household MAE that comes from the five largest households, by model. A share well above 5/34 means the pooled MAE is mostly the large households."
+#| output: asis
 big5_set = set(big5)
 share = {
     m: float(mae_wide.filter(pl.col("unique_id").is_in(list(big5_set)))[m].sum() / mae_wide[m].sum())
@@ -403,9 +516,14 @@ print(pd.DataFrame({"model": list(share), "share_of_mae_from_top5": list(share.v
 N["share_min"] = min(share.values())
 N["share_max"] = max(share.values())
 N["share_equal"] = 5 / N["n_series"]
+N["share_x_min"] = N["share_min"] / N["share_equal"]
+N["share_x_max"] = N["share_max"] / N["share_equal"]
+assert N["share_max"] < 0.5 and N["share_max"] < N["big5_share"]  # "more weight, not dominated"; "less than their share of use"
 ```
 
-- The five largest households account for `{python} f"{100 * N['share_min']:.0f}"` to `{python} f"{100 * N['share_max']:.0f}"`% of the summed MAE depending on the model, against `{python} f"{100 * N['share_equal']:.0f}"`% if every household counted equally (5 of 34).
+- The five largest households account for `{python} f"{100 * N['share_min']:.0f}"` to `{python} f"{100 * N['share_max']:.0f}"`% of the summed MAE depending on the model, against `{python} f"{100 * N['share_equal']:.0f}"`% if every household counted equally (5 of 34). In the pooled MAE they weigh `{python} f"{N['share_x_min']:.1f}"` to `{python} f"{N['share_x_max']:.1f}"` times their equal share.
+- So the pooled MAE **leans towards** the large households but is **not dominated** by them: the other `{python} N['n_series'] - 5` households still contribute `{python} f"{100 * (1 - N['share_max']):.0f}"` to `{python} f"{100 * (1 - N['share_min']):.0f}"`% of it. Their MAE share is also below their `{python} f"{100 * N['big5_share']:.0f}"`% share of use, so on this day the error grows less than in proportion to the level of use.
+- This is consistent with the two summaries agreeing on the top model and differing only on noise-level swaps. With a fleet that is more skewed (a few commercial meters among homes, say) the pooled MAE could be decided by a handful of series, and MASE would be the safer summary.
 
 ### The tail of difficult households
 
@@ -427,19 +545,41 @@ N["tail_worst_mase"] = float(tail[best_col].iloc[0])
 N["tail_worst_scale_rank"] = int(
     scale.sort("mean_kwh", descending=True)["unique_id"].to_list().index(N["tail_worst_id"]) + 1
 )
+row_min = mase_wide.select(pl.min_horizontal(MODELS).alias("m"))["m"]
+N["tail_worst_best_any"] = float(
+    mase_wide.filter(pl.col("unique_id") == N["tail_worst_id"]).select(pl.min_horizontal(MODELS))[0, 0]
+)
+N["n_all_above1"] = int((row_min > 1).sum())
+N["tail_zero_max"] = float(tail["zero_share"].max())
+N["tail_n_weekly_better"] = int((tail["WeeklySN"] < tail[best_col]).sum())
+# the default household of chapters 03 to 13 is one of the 34
+d = mase_wide.filter(pl.col("unique_id") == config.DEFAULT_ID)
+N["default_in_panel"] = d.height == 1
+N["default_best"] = best_col
+N["default_mase_best"] = float(d[best_col][0])
+N["default_mase_weekly"] = float(d["WeeklySN"][0])
+N["default_mase_mstl"] = float(d["MSTL"][0])
+N["default_rank_best"] = int(mase_wide.sort(best_col, descending=True)["unique_id"].to_list().index(config.DEFAULT_ID) + 1)
+assert N["default_in_panel"] and N["default_rank_best"] <= len(tail)  # "is in this tail"
+N["default_vs_weekly"] = "worse" if N["default_mase_best"] > N["default_mase_weekly"] else "better"
 ```
 
 ```{python}
 #| label: tbl-tail
 #| tbl-cap: "The five households with the highest MASE for the best non-baseline model by mean MASE. zero_share is the fraction of exact zero readings over the full history."
+#| output: asis
 print(tail.to_markdown(index=False, floatfmt=".3f"))
 ```
 
-- The best non-baseline model by mean MASE is `{python} N['best_nonbase']`. It has MASE above 1 on `{python} N['tail_best_n_above1']` of `{python} N['n_series']` households. The worst, `{python} N['tail_worst_id']`, has MASE `{python} f"{N['tail_worst_mase']:.2f}"`, `{python} f"{N['tail_max_ratio']:.1f}"` times the median over households. It is number `{python} N['tail_worst_scale_rank']` of 34 by mean use (1 is the largest).
+- The best non-baseline model by mean MASE is `{python} N['best_nonbase']`. It has MASE above 1 on `{python} N['tail_best_n_above1']` of `{python} N['n_series']` households. The worst, `{python} N['tail_worst_id']`, has MASE `{python} f"{N['tail_worst_mase']:.2f}"`, `{python} f"{N['tail_max_ratio']:.1f}"` times the median over households. It is number `{python} N['tail_worst_scale_rank']` of 34 by mean use (1 is the largest). (`{python} N['best_nonbase']` was chosen as "best" on this same test day.)
+- **Some households are hard for every model.** On `{python} N['tail_worst_id']` the best of all six models still has MASE `{python} f"{N['tail_worst_best_any']:.2f}"`, and on `{python} N['n_all_above1']` of `{python} N['n_series']` households no model beats the in-sample daily seasonal naive. One reading (an interpretation, not tested here): on that day these households did something their own history does not predict, and no choice of local model fixes that.
+- **Zeros do not explain the tail.** The share of exact zero readings is at most `{python} f"{N['tail_zero_max']:.3f}"` among the five worst households.
+- On `{python} N['tail_n_weekly_better']` of the five, the weekly seasonal naive beats `{python} N['best_nonbase']`. A hypothesis worth testing: these households repeat a weekly pattern that the daily-season ETS cannot represent.
+- **The default household of the single-series chapters (`{python} config.DEFAULT_ID`) is in this tail**: rank `{python} N['default_rank_best']` of `{python} N['n_series']` by `{python} N['default_best']` MASE (1 is the worst), with MASE `{python} f"{N['default_mase_best']:.2f}"`, `{python} N['default_vs_weekly']` than the weekly seasonal naive (`{python} f"{N['default_mase_weekly']:.2f}"`) on this test day. Chapter 01 showed it is unusual (a late-morning peak while most of block 7 peaks in the evening), so results from that household should not be expected to carry over to the block.
 
 ```{python}
 #| label: fig-forecasts
-#| fig-cap: "Test-day forecasts of four models for the household with the highest and the lowest mean use, with the three days before. The two panels have different y axes (kWh per half hour): the same model error looks very different at the two scales."
+#| fig-cap: "Test-day forecasts of four models for the household with the highest and the lowest mean use; the black line is the actual use over the test day and the two days before. The two panels have different y axes (kWh per half hour): the same model error looks very different at the two scales."
 ids_plot = [scale.sort("mean_kwh")["unique_id"][-1], scale.sort("mean_kwh")["unique_id"][0]]
 fig = make_subplots(rows=2, cols=1, subplot_titles=[f"{ids_plot[0]} (largest)", f"{ids_plot[1]} (smallest)"],
                     vertical_spacing=0.12)
@@ -457,12 +597,55 @@ fig.update_layout(height=620, margin=dict(l=40, r=10, t=30, b=40))
 fig
 ```
 
+### Compared with the single-household chapters
+
+```{python}
+#| label: cross-chapter
+ref = tracking.latest_runs("single-h48-cv10")
+
+
+def ref_mase(chapter, iteration):
+    r = ref.filter((pl.col("chapter") == chapter) & (pl.col("iteration") == iteration))
+    return float(r["mase"][0])
+
+
+N["ref_weekly"] = ref_mase("03-baselines", "v2-weekly-s336")
+N["ref_ets"] = ref_mase("04-exponential-smoothing", "v4-ana-s48")
+N["ref_mstl_ann"] = ref_mase("07-statistical-models", "v2-mstl-48-336-ann")
+N["ref_mstl_arima"] = ref_mase("07-statistical-models", "v4-mstl-48-336-autoarima")
+N["block_ets"] = float(mase_wide["ETS_ANA"].mean())
+N["block_weekly"] = float(mase_wide["WeeklySN"].mean())
+N["block_mstl"] = float(mase_wide["MSTL"].mean())
+# directions quoted in the text
+assert N["ref_ets"] < N["ref_weekly"] and N["block_ets"] < N["block_weekly"]
+assert N["ref_mstl_ann"] > N["ref_weekly"] and N["ref_mstl_arima"] < N["ref_weekly"]
+# takeaways: only ETS_ANA is clearly separated from the weekly seasonal naive
+assert P[("ETS_ANA", "WeeklySN")]["clear"] and P[("ETS_ANA", "ETS_AAA")]["clear"]
+assert not any(P[(m, "WeeklySN")]["clear"] for m in ["LocalXGB", "ETS_AAA", "MSTL"])
+assert not P[("WeeklySN", "DailySN")]["clear"]
+```
+
+- The MASE values below are on different series and protocols (one household over 10 test days against 34 households on one day), so compare **directions**, not levels.
+- **ETS(A,N,A) beats the weekly seasonal naive in both settings**: on the default household over 10 days (chapter 04, MASE `{python} f"{N['ref_ets']:.3f}"` against `{python} f"{N['ref_weekly']:.3f}"`) and on the block here (`{python} f"{N['block_ets']:.3f}"` against `{python} f"{N['block_weekly']:.3f}"`). It is the one result of the single-household chapters that this panel confirms.
+- **MSTL is not a reversal.** The configuration used here (trend forecast by ETS(A,N,N)) also lost to the weekly seasonal naive on the default household (chapter 07, `{python} f"{N['ref_mstl_ann']:.3f}"` against `{python} f"{N['ref_weekly']:.3f}"`). The MSTL that did well in chapter 07 forecast the trend with AutoARIMA (`{python} f"{N['ref_mstl_arima']:.3f}"`), a variant not fitted here. Whether it would also do well per household is open (exercise 5).
+- The default household itself sits in the tail of this panel for ETS (previous section). One household is a weak guide to a block: check a claim on many households before generalising it.
+
+## Takeaways
+
+- **One ETS(A,N,A) per household is the best local model here, and the only one that separates from the others.** It beats ETS(A,A,A) and the weekly seasonal naive by more than two standard errors, and local XGBoost by `{python} f"{P[('ETS_ANA', 'LocalXGB')]['ratio']:.1f}"` (`{python} N['xgb_borderline']`). Mean MASE `{python} f"{N['block_ets']:.3f}"` against `{python} f"{N['block_weekly']:.3f}"` for the weekly seasonal naive; it is better on `{python} P[('ETS_ANA', 'WeeklySN')]['wins']` of `{python} N['n_series']` households, a gap of `{python} f"{P[('ETS_ANA', 'WeeklySN')]['ratio']:.1f}"` standard errors.
+- **The rest of the table is not a ranking.** Local XGBoost, ETS(A,A,A), MSTL and both seasonal naive rules are within two standard errors of the weekly seasonal naive on one test day. Adding a trend to ETS made it worse on `{python} P[('ETS_ANA', 'ETS_AAA')]['wins']` of `{python} N['n_series']` households.
+- **No model wins everywhere.** The best model wins only `{python} N['top_all_n']` of `{python} N['n_series']` households, a seasonal naive rule is best on `{python} N['wins_baseline']`, and on `{python} N['n_all_above1']` households no model beats the in-sample daily seasonal naive.
+- **Report a scale-free metric and the distribution.** Pooled MAE gives the five largest households `{python} f"{N['share_x_min']:.1f}"` to `{python} f"{N['share_x_max']:.1f}"` times their equal weight. Here it agrees with mean MASE on the top model, and only the distribution shows that MSTL is good on a typical household (median `{python} f"{N['mstl_median']:.3f}"`) but very wrong on a few (worst `{python} f"{N['mstl_max']:.2f}"`).
+- **Local is cheap at this size and linear in the fleet.** ETS took `{python} f"{N['fit_per_series_ets']:.2f}"` s per household, about `{python} f"{N['fleet_min_ets']:.0f}"` minutes per refit for `{python} N['fleet']` households on one core (extrapolated).
+- **When to use it in practice**: a local ETS(A,N,A) with a short window is a strong default when every series has several weeks of history and refits can run in parallel. For new households with little history, or when one model must be maintained instead of thousands, try the global model of the next chapter.
+
 ## Exercises
 
 1. Change `WEEKS` to 4 and to 16. Which local model gains or loses the most from more history, and does the per-household cost change in proportion?
 2. Replace the per-household `XGBRegressor` loop with one `MLForecast` fitted on all 34 households at once. That is the global model of the next chapter. What changes in the code?
 3. Pick the three households with the worst MASE for the best model. Plot their last four weeks. What do they have in common (zeros, level shifts, a holiday week)?
 4. Re-run with `block7-h48` but a different test day (change `config.PROTOCOLS` in a scratch copy, not in the repo). How stable is the count of households won by each model?
+5. Add the chapter 07 MSTL variant with an `AutoARIMA` trend forecaster. Does it close the gap to ETS(A,N,A) across households, and what does it cost per household?
 
 ## Further reading
 

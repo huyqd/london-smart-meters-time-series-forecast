@@ -95,7 +95,7 @@ $$y_t = \beta_0 + \sum_j \beta_j x_{j,t} + \eta_t, \qquad \eta_t \sim \text{ARIM
 
 - `MLForecast(models=LinearRegression(), freq=...)` with **no lag features** is plain regression: every non-id, non-date, non-target column in the data frame is a regressor. `static_features=[]` tells it the columns change over time.
 - `utilsforecast.feature_engineering.fourier` adds the sine and cosine columns. `pipeline` chains several periods.
-- `AutoARIMA` in StatsForecast treats extra columns in the data frame as regressors and searches ARIMA orders for the errors. We restrict it to `seasonal=False` and `max_d=0`, because the Fourier terms already carry the seasonality and the series needs no differencing.
+- `AutoARIMA` in StatsForecast treats extra columns in the data frame as regressors and searches ARIMA orders for the errors. We restrict it to `seasonal=False` and `max_d=0`, because the Fourier terms already carry the seasonality and the best model of the ARIMA chapter needed no non-seasonal difference ($d=0$).
 - `cross_validation` for both uses the regressor values in the data frame over the forecast window, which is why future temperature is assumed known.
 
 ## Data: temperature and use
@@ -134,6 +134,7 @@ fig
 ```{python}
 #| label: ols
 #| tbl-cap: "OLS of half-hourly energy on temperature: the same slope with naive and autocorrelation-robust (Newey-West, 48 lags) standard errors."
+#| output: asis
 X = sm.add_constant(series["temperature"].to_numpy())
 y = series["y"].to_numpy()
 naive = sm.OLS(y, X).fit()
@@ -274,12 +275,14 @@ res_single, res_cv10 = results("single-h48"), results("single-h48-cv10")
 ```{python}
 #| label: tbl-results-single
 #| tbl-cap: "Regression variants, the seasonal naive baselines and the best ETS on the single test day (single-h48). coverage_80 is empty for models without prediction intervals."
+#| output: asis
 print(blank_nan(res_single.drop(columns=["chapter"])).to_markdown(index=False, floatfmt=".3f"))
 ```
 
 ```{python}
 #| label: tbl-results-cv10
 #| tbl-cap: "The same models averaged over 10 daily windows (single-h48-cv10), sorted by MAE."
+#| output: asis
 print(blank_nan(res_cv10.drop(columns=["chapter"])).to_markdown(index=False, floatfmt=".3f"))
 ```
 
@@ -312,16 +315,56 @@ N["reg_vs_ets"] = pct(N["c6_mae"], N["c_ets"])
 N["s_best_reg"] = min(N[f"s{k}_mae"] for k in V)
 N["single_loss"] = pct(N["s_best_reg"], N["s_sn"])
 N["c_cheaper"] = get(res_cv10, "v4-ana-s48", "fit_seconds", "04-exponential-smoothing") / get(res_cv10, V[6], "fit_seconds")
+arima_cv10 = tracking.latest_runs("single-h48-cv10", chapter="05-arima").sort("mae")
+N["arima_it"], N["c_arima"] = arima_cv10["iteration"][0], float(arima_cv10["mae"][0])  # best ARIMA over 10 windows
+N["reg_vs_arima"] = pct(N["c6_mae"], N["c_arima"])
 ```
 
-- **The ranking changes with the protocol, again.** On the single test day the weekly seasonal naive (MAE `{python} f"{N['s_sn']:.3f}"`) beats every regression (best `{python} f"{N['s_best_reg']:.3f}"`, `{python} f"{N['single_loss']:.0f}"`% worse). Over 10 windows the 16-week regressions (`{python} f"{N['c6_mae']:.3f}"`) beat it (`{python} f"{N['c_sn']:.3f}"`). Decisions use the 10-window numbers.
-- **The training window matters more than anything else in this chapter.** The same static Fourier regression scores MAE `{python} f"{N['c3_mae']:.3f}"` trained on the full history (v3) and `{python} f"{N['c6_mae']:.3f}"` on the last 16 weeks (v6): `{python} f"{N['window_gain']:.0f}"`% better. Trained on everything it is `{python} f"{N['full_vs_sn']:.0f}"`% *worse* than the weekly seasonal naive; trained on the recent weeks it is `{python} f"{N['window_vs_sn']:.0f}"`% better.
+```{python}
+#| label: tbl-noise
+#| tbl-cap: "Paired check over the 10 windows: mean per-window MAE difference (first minus second, negative means the first is better), its standard error, and how many windows the first wins."
+#| output: asis
+def window_mae(chapter, iteration, protocol="single-h48-cv10"):
+    """Per-window MAE of one logged run, ordered by cutoff."""
+    run = tracking.latest_runs(protocol, chapter=chapter).filter(pl.col("iteration") == iteration)
+    fc = tracking.load_forecasts(run["run_id"][0])
+    return fc.group_by("cutoff").agg(mae=(pl.col("y") - pl.col("y_hat")).abs().mean()).sort("cutoff")["mae"].to_numpy()
+
+
+PAIRS = {  # key: (first, second) as (chapter, iteration)
+    "window": ((CHAPTER, V[6]), (CHAPTER, V[3])),
+    "v6_sn": ((CHAPTER, V[6]), ("03-baselines", "v2-weekly-s336")),
+    "v3_sn": ((CHAPTER, V[3]), ("03-baselines", "v2-weekly-s336")),
+    "temp": ((CHAPTER, V[4]), (CHAPTER, V[3])),
+    "dyn": ((CHAPTER, V[7]), (CHAPTER, V[6])),
+    "ets": ((CHAPTER, V[6]), ("04-exponential-smoothing", "v4-ana-s48")),
+    "arima": ((CHAPTER, V[6]), ("05-arima", N["arima_it"])),
+}
+noise = []
+for key, (a, b) in PAIRS.items():
+    d = window_mae(*a) - window_mae(*b)
+    se = d.std(ddof=1) / np.sqrt(len(d))
+    N[f"t_{key}"], N[f"wins_{key}"] = abs(d.mean()) / se, int((d < 0).sum())
+    N[f"verdict_{key}"] = "larger than its noise" if N[f"t_{key}"] >= 2 else "within its noise (less than two standard errors)"
+    noise.append(dict(first=a[1], second=f"{b[0]} {b[1]}", mean_diff=d.mean(), std_error=se, t=d.mean() / se,
+                      first_wins=f"{int((d < 0).sum())} of {len(d)}"))
+N["n_win"] = len(d)
+# Directions the text states without computed wording:
+assert max(N["c6_mae"], N["c7_mae"]) < N["c_sn"]  # both 16-week regressions have lower MAE than the weekly seasonal naive
+assert N["c_ets"] < N["c6_mae"] and N["c_arima"] < N["c6_mae"] and N["t_arima"] >= 2  # ETS ahead, ARIMA clearly ahead
+print(pd.DataFrame(noise).to_markdown(index=False, floatfmt=".4f"))
+```
+
+- **Noise check.** Only some of the gaps in this chapter are larger than the window-to-window noise. The training-window effect (v3 to v6) is `{python} N['verdict_window']` (`{python} f"{N['t_window']:.1f}"` standard errors, v6 wins `{python} N['wins_window']` of `{python} N['n_win']` windows). The gap between v6 and the weekly seasonal naive is `{python} N['verdict_v6_sn']` (`{python} f"{N['t_v6_sn']:.1f}"` standard errors), and the gap between static and dynamic regression is `{python} N['verdict_dyn']` (`{python} f"{N['t_dyn']:.1f}"`). The temperature loss (v4 vs v3) is `{python} N['verdict_temp']` (`{python} f"{N['t_temp']:.1f}"`).
+
+- **The ranking changes with the protocol, again.** On the single test day the weekly seasonal naive (MAE `{python} f"{N['s_sn']:.3f}"`) beats every regression (best `{python} f"{N['s_best_reg']:.3f}"`, `{python} f"{N['single_loss']:.0f}"`% worse). Over 10 windows the 16-week regressions have the lower MAE (`{python} f"{N['c6_mae']:.3f}"` against `{python} f"{N['c_sn']:.3f}"`), but by a margin `{python} N['verdict_v6_sn']` (see the noise check above). Decisions use the 10-window numbers.
+- **The training window matters more than anything else in this chapter.** The same static Fourier regression scores MAE `{python} f"{N['c3_mae']:.3f}"` trained on the full history (v3) and `{python} f"{N['c6_mae']:.3f}"` on the last 16 weeks (v6): `{python} f"{N['window_gain']:.0f}"`% better. Trained on everything it is `{python} f"{N['full_vs_sn']:.0f}"`% *worse* than the weekly seasonal naive; trained on the recent weeks it is `{python} f"{N['window_vs_sn']:.0f}"`% better (a gap `{python} N['verdict_v6_sn']`).
     - **Hypothesis:** the household's daily shape changes over the two years (season, occupancy), and a regression with fixed coefficients can only learn one average shape. We did not test the cause.
     - **Implication:** for the machine learning chapters, treat the amount of history as a tuning choice.
 - **Temperature does not help this household's MAE, even with the observed temperature.** Adding it to the Fourier regression (v3 to v4) changes MAE by `{python} f"{N['temp_mae']:+.1f}"`% and RMSE by `{python} f"{-N['temp_rmse']:+.1f}"`%. Temperature alone (v1, MAE `{python} f"{N['c1_mae']:.3f}"`) is no better than the historic average (`{python} f"{N['c_ha']:.3f}"`). The daily correlation of `{python} N['corr_daily']` is real, but at half-hourly resolution the daily rhythm dominates and a single linear slope adds little. Remember this is the *best case* for temperature.
 - **More Fourier terms are not better.** The annual terms (v5) raise MAE by `{python} f"{N['annual_mae']:.1f}"`% (and lower RMSE slightly): with about two years of data the annual curve is fitted from two cycles.
 - **Dynamic regression is not better on average error.** On the same 16-week window the ARIMA error model changes MAE by `{python} f"{N['dyn_vs_static']:+.1f}"`% over the static regression (v7 vs v6). Its advantage is that it provides prediction intervals: 80% intervals covered `{python} f"{100 * N['c7_cov']:.0f}"`% of the points, close to nominal.
-- **Against the previous chapter:** the best regression (MAE `{python} f"{N['c6_mae']:.3f}"`) is `{python} f"{N['reg_vs_ets']:.0f}"`% worse than the best ETS (`{python} f"{N['c_ets']:.3f}"`) over 10 windows, and the static regression fits about `{python} f"{N['c_cheaper']:.0f}"` times faster.
+- **Against the earlier chapters:** the best regression (MAE `{python} f"{N['c6_mae']:.3f}"`) is `{python} f"{N['reg_vs_ets']:.0f}"`% worse than the best ETS (`{python} f"{N['c_ets']:.3f}"`, a gap `{python} N['verdict_ets']`) over 10 windows, and the static regression fits about `{python} f"{N['c_cheaper']:.0f}"` times faster. Against the best seasonal ARIMA from the previous chapter (`{python} f"{N['c_arima']:.3f}"`) the regression is `{python} f"{N['reg_vs_arima']:.0f}"`% worse, a gap `{python} N['verdict_arima']` (the regression wins `{python} N['wins_arima']` of `{python} N['n_win']` windows).
 
 ```{python}
 #| label: fig-forecasts
@@ -353,7 +396,6 @@ sf = StatsForecast(models=[AutoARIMA(max_d=0, seasonal=False, nmodels=20, max_p=
 sf.fit(df=window)
 fitted_dyn = sf.fitted_[0, 0].model_
 resid_dyn = np.asarray(fitted_dyn["residuals"])
-N["arima_order"] = str(tuple(int(v) for v in fitted_dyn["arma"][:2][::-1][::-1])) if False else None
 arma = [int(v) for v in fitted_dyn["arma"]]
 N["order_p"], N["order_q"] = arma[0], arma[1]
 for tag, r in [("static", resid_static), ("dyn", resid_dyn)]:
@@ -379,6 +421,7 @@ plot_residuals_diagnostic(residuals=resid_dyn[tail4], time=time_static[tail4], n
 ```{python}
 #| label: tbl-ljungbox
 #| tbl-cap: "Ljung-Box test on in-sample residuals of both models (p-values; below 0.05 means autocorrelation remains)."
+#| output: asis
 rows = []
 for name, r in [("static regression", resid_static), ("dynamic regression", resid_dyn)]:
     lb = acorr_ljungbox(r, lags=[10, 48, 96])
@@ -406,6 +449,7 @@ The ARIMA error forecast fades towards zero as the horizon grows, so any benefit
 ```{python}
 #| label: tbl-horizon
 #| tbl-cap: "MAE by forecast step over 10 windows, static versus dynamic regression on the same 16-week window. Step 1 is the half hour after the cutoff."
+#| output: asis
 by_step = (
     run_cv10.cv.with_columns(step=pl.col("ds").rank("ordinal").over("unique_id", "cutoff"))
     .with_columns(
@@ -431,20 +475,21 @@ N["h1_static"] = float(by_step["static"][0])
 N["h1_dynamic"] = float(by_step["dynamic"][0])
 N["h36_change"] = float(by_step["change_pct"][1])
 N["h7_change"] = float(by_step["change_pct"][2])
+N["late_change"] = max(abs(N["h7_change"]), abs(N["h48_change"]))  # largest gap from hour 4 on
 ```
 
-- **The prediction failed.** If the error model helped early, the dynamic MAE would be lower in the first hour. It is not: `{python} f"{N['h1_dynamic']:.3f}"` against `{python} f"{N['h1_static']:.3f}"` for the static model (`{python} f"{N['h1_change']:+.0f}"`%), and `{python} f"{N['h36_change']:+.0f}"`% in hours 2 to 3. From hour 4 on the two are the same to within `{python} f"{abs(N['h7_change']):.2f}"`%.
+- **The prediction failed.** If the error model helped early, the dynamic MAE would be lower in the first hour. It is not: `{python} f"{N['h1_dynamic']:.3f}"` against `{python} f"{N['h1_static']:.3f}"` for the static model (`{python} f"{N['h1_change']:+.0f}"`%), and `{python} f"{N['h36_change']:+.0f}"`% in hours 2 to 3. From hour 4 on the two are the same to within `{python} f"{N['late_change']:.2f}"`%.
 - **Caveats on this test.** Every window starts at midnight, so forecast step and time of day are the same thing here; "first hour" is midnight to 00:30, not a typical hour. The first-hour figure averages only 20 points (10 windows, 2 steps), so differences of this size may be noise.
 - **What we can say:** in this setup the ARIMA error model brings no accuracy gain at any horizon step, even though it removes the lag 1 residual autocorrelation in-sample. We did not find out why. Candidates to test: the error model is estimated over the training window while the forecast origin is always at the quietest time of day, or the regression already absorbs most of the predictable part.
 
 ## Takeaways
 
 - Regression with Fourier terms is a cheap, transparent way to model several seasonalities: `{python} N['cols_daily_weekly']` columns carry a daily and a weekly cycle, with a fit that takes a fraction of a second.
-- **How much history to train on is a first-order choice.** The same regression went from `{python} f"{N['full_vs_sn']:.0f}"`% worse to `{python} f"{N['window_vs_sn']:.0f}"`% better than the weekly seasonal naive just by training on 16 weeks instead of two years (a hypothesis, untested: the daily shape drifts).
+- **How much history to train on is a first-order choice.** The same regression went from `{python} f"{N['full_vs_sn']:.0f}"`% worse to `{python} f"{N['window_vs_sn']:.0f}"`% better than the weekly seasonal naive just by training on 16 weeks instead of two years (a hypothesis, untested: the daily shape drifts). The window effect itself is `{python} N['verdict_window']`; the final gap to the seasonal naive is `{python} N['verdict_v6_sn']`.
 - Temperature, even observed and not forecast, added little for half-hourly forecasts of one household. Check a feature's value on held-out windows before adding it.
 - Plain regression errors are autocorrelated, so p-values are overstated. Use robust standard errors, or model the errors (dynamic regression), when you need inference or intervals.
 - Dynamic regression removed the in-sample short-term autocorrelation but did not improve the forecast at any horizon step in our test. What it did give is prediction intervals with close to nominal coverage.
-- In practice: use Fourier regression when you need an interpretable model with multiple seasonal cycles or known future drivers. Use dynamic regression when you need prediction intervals from a regression model. For pure point accuracy at this horizon, the ETS from the previous chapter is still ahead.
+- In practice: use Fourier regression when you need an interpretable model with multiple seasonal cycles or known future drivers. Use dynamic regression when you need prediction intervals from a regression model. For pure point accuracy at this horizon, the seasonal ARIMA from the previous chapter is clearly ahead, and the ETS from the chapter before it is ahead by a margin `{python} N['verdict_ets']`.
 
 ## Exercises
 

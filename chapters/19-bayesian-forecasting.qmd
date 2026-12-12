@@ -1,0 +1,922 @@
+---
+title: "Bayesian forecasting and Gaussian processes"
+---
+
+## Why this chapter
+
+- Every model so far returns a point forecast, and some return an interval on top. In the Bayesian view the **forecast is a probability distribution** from the start: the interval is not an add-on, it is a summary of that distribution.
+- The chapter answers two questions. What does "Bayesian" add to a forecast, in equations? And on our household, do two Bayesian models (a Gaussian process and a conjugate Bayesian linear regression on Fourier terms) give **points and intervals** as good as ETS, ARIMA and the interval methods of chapters 17 and 18?
+- It replaces the old notebook `16.3.time-series-probabilistic-forecast.ipynb`, whose model cell was empty. Its explanations are reused, its numbers are not (there were none to check).
+
+```{python}
+#| label: setup
+import time
+import warnings
+
+import numpy as np
+import pandas as pd
+import plotly.graph_objects as go
+import polars as pl
+from plotly.subplots import make_subplots
+from scipy import stats
+from scipy.special import gammaln
+from sklearn.base import clone
+from sklearn.gaussian_process import GaussianProcessRegressor
+from sklearn.gaussian_process.kernels import RBF, ConstantKernel, ExpSineSquared, Product, Sum, WhiteKernel
+from statsmodels.stats.diagnostic import acorr_ljungbox
+from utilsforecast.evaluation import evaluate
+from utilsforecast.losses import winkler_score
+
+from tsf import config, tracking
+from tsf.cvrun import CVVariant, run_variants
+from tsf.data import load_series
+from tsf.evaluation import paired_compare
+from tsf.plotting import plot_residuals_diagnostic, setup_plotly
+
+warnings.filterwarnings("ignore")
+setup_plotly()
+CHAPTER = "19-bayesian-forecasting"
+LOG = True  # log the runs to MLflow
+CV10, SINGLE = "single-h48-cv10", "single-h48"
+M, WEEK, H = config.SEASON_LENGTH, config.WEEK_LENGTH, config.H
+
+
+class Numbers(dict):
+    """Numbers quoted in the text. A missing key gives NaN, so a text line never crashes the render."""
+
+    def __missing__(self, key):
+        return float("nan")
+
+
+N = Numbers()
+series = load_series()
+y = series["y"].to_numpy()
+ds = series["ds"]
+T = np.arange(len(y), dtype=float)  # time index in half hours since the first observation
+
+
+def md(df, **kw):
+    """Markdown table with NaN shown as a dash (tabulate only treats None as missing)."""
+    return df.astype(object).where(df.notna(), None).to_markdown(missingval="-", **kw)
+```
+
+## Intuition
+
+- A classical model estimates **one** value for each parameter and forecasts with it. A Bayesian model keeps a **distribution** over the parameters: every parameter value that is compatible with the data, weighted by how compatible it is.
+- The forecast is then an average over all those parameter values. Two sources of uncertainty end up in it: we do not know the parameters exactly (**parameter uncertainty**), and even with the true parameters tomorrow's use is random (**observation uncertainty**).
+- A **Gaussian process** (GP) takes the idea one step further: it puts the distribution directly on the **function** that maps time to consumption. We never write the function down. We say what we believe about it ("it repeats every day", "the level drifts slowly", "readings are noisy") through a **kernel**, and the data narrow those beliefs down.
+- Analogy: before seeing any data, a GP is a cloud of possible curves. Each observation pins the cloud near that point. Far from the data, the cloud spreads out again, unless the kernel says that the curve repeats, in which case yesterday pins today.
+
+## The model in depth
+
+### Prior, likelihood, posterior, posterior predictive
+
+Write $\theta$ for the parameters of a model and $\mathbf y = (y_1, \dots, y_n)$ for the training data. Bayes' rule gives
+
+$$p(\theta \mid \mathbf y) = \frac{p(\mathbf y \mid \theta)\, p(\theta)}{p(\mathbf y)}, \qquad p(\mathbf y) = \int p(\mathbf y \mid \theta)\, p(\theta)\, d\theta .$$
+
+- $p(\theta)$ is the **prior**: what we believe about $\theta$ before seeing the data.
+- $p(\mathbf y \mid \theta)$ is the **likelihood**: how probable the data are for a given $\theta$.
+- $p(\theta \mid \mathbf y)$ is the **posterior**: the prior updated by the data.
+- $p(\mathbf y)$ is the **marginal likelihood** or **evidence**: how probable the data are under the model as a whole, averaged over the prior. It is used below to choose between models and to set hyperparameters.
+
+A forecast of a future value $y_*$ is the **posterior predictive distribution**
+
+$$p(y_* \mid \mathbf y) = \int p(y_* \mid \theta)\, p(\theta \mid \mathbf y)\, d\theta .$$
+
+- The inner term $p(y_* \mid \theta)$ is the observation noise for a fixed $\theta$.
+- The integral averages it over the posterior of $\theta$.
+- For Gaussian models the variance splits into the two sources from the intuition:
+
+$$\operatorname{Var}(y_* \mid \mathbf y) = \underbrace{\operatorname{Var}_{\theta \mid \mathbf y}\big(\mathbb E[y_* \mid \theta]\big)}_{\text{parameter uncertainty}} + \underbrace{\mathbb E_{\theta \mid \mathbf y}\big[\operatorname{Var}(y_* \mid \theta)\big]}_{\text{observation uncertainty}} .$$
+
+  This is the law of total variance. With little data the first term is large. With a lot of data it shrinks toward zero and the second term remains: more data cannot remove the randomness of tomorrow.
+- A **credible interval** at level 80% is any interval holding 80% of the posterior predictive probability. We use the central one, between the 10% and 90% quantiles. It is scored with the same coverage and Winkler score as every interval in the book.
+
+### Conjugate Bayesian linear regression
+
+The simplest Bayesian forecasting model is a linear regression with a prior on the coefficients. Let $\mathbf x_t \in \mathbb R^p$ be a feature vector at time $t$ (an intercept and Fourier terms of the daily cycle, as in the regression chapter):
+
+$$\mathbf x_t = \Big(1,\ \sin\tfrac{2\pi t}{48},\ \cos\tfrac{2\pi t}{48},\ \dots,\ \sin\tfrac{2\pi K t}{48},\ \cos\tfrac{2\pi K t}{48}\Big), \qquad p = 2K + 1 .$$
+
+The model, with the **Normal-inverse-gamma** prior, is
+
+$$y_t = \mathbf x_t^\top \boldsymbol\beta + \varepsilon_t, \quad \varepsilon_t \sim \mathcal N(0, \sigma^2), \qquad \boldsymbol\beta \mid \sigma^2 \sim \mathcal N(\mathbf 0, \sigma^2 \mathbf V_0), \qquad \sigma^2 \sim \text{InvGamma}(a_0, b_0) .$$
+
+- $\boldsymbol\beta$ are the coefficients and $\sigma^2$ the noise variance.
+- $\mathbf V_0 = \operatorname{diag}(10^6, 1/\lambda, \dots, 1/\lambda)$: a nearly flat prior on the intercept and a prior of precision $\lambda$ on the Fourier coefficients. A larger $\lambda$ shrinks the daily shape toward flat. This is ridge regression in Bayesian form.
+- $a_0, b_0$ set the prior on the noise variance. We use the weak values $a_0 = 1$, $b_0 = 0.1$; with more than a thousand observations they barely matter.
+
+The prior is **conjugate**: the posterior has the same form, in closed form. With the design matrix $\mathbf X$ ($n \times p$),
+
+$$\mathbf V_n = \big(\mathbf V_0^{-1} + \mathbf X^\top \mathbf X\big)^{-1}, \quad \mathbf m_n = \mathbf V_n \mathbf X^\top \mathbf y, \quad a_n = a_0 + \tfrac n2, \quad b_n = b_0 + \tfrac12\big(\mathbf y^\top \mathbf y - \mathbf m_n^\top \mathbf V_n^{-1} \mathbf m_n\big) .$$
+
+The posterior predictive of $y_*$ at features $\mathbf x_*$ is a Student-$t$ distribution with $2a_n$ degrees of freedom,
+
+$$y_* \mid \mathbf y \sim t_{2a_n}\Big(\mathbf x_*^\top \mathbf m_n,\ \tfrac{b_n}{a_n}\big(1 + \mathbf x_*^\top \mathbf V_n \mathbf x_*\big)\Big) .$$
+
+- The scale has the two sources of uncertainty side by side: $1$ is the observation noise, $\mathbf x_*^\top \mathbf V_n \mathbf x_*$ the parameter uncertainty.
+- The evidence $p(\mathbf y \mid \lambda, K)$ is also in closed form, so $\lambda$ and the number of harmonics $K$ can be chosen by maximising it, without a validation set:
+
+$$\log p(\mathbf y) = -\tfrac n2 \log 2\pi + \tfrac12 \log\frac{|\mathbf V_n|}{|\mathbf V_0|} + a_0 \log b_0 - a_n \log b_n + \log\Gamma(a_n) - \log\Gamma(a_0) .$$
+
+### Gaussian processes
+
+A Gaussian process is a distribution over functions $f$ such that the values at any finite set of times are jointly Gaussian:
+
+$$f \sim \mathcal{GP}\big(m(t),\, k(t, t')\big), \qquad \big(f(t_1), \dots, f(t_n)\big) \sim \mathcal N\big(\mathbf m, \mathbf K\big), \quad K_{ij} = k(t_i, t_j) .$$
+
+- $m(t)$ is the mean function. We use a constant equal to the training mean (scikit-learn's `normalize_y=True` centres and scales $y$).
+- $k(t, t')$ is the **kernel** or covariance function: how strongly the values at two times move together. All modelling choices live in the kernel.
+- The observations are $y_i = f(t_i) + \varepsilon_i$ with $\varepsilon_i \sim \mathcal N(0, \sigma_n^2)$ independent.
+
+Conditioning on the training data gives the posterior predictive at test times $\mathbf t_*$ in closed form. With $\mathbf K = k(\mathbf t, \mathbf t)$, $\mathbf K_* = k(\mathbf t, \mathbf t_*)$ and $\mathbf K_{**} = k(\mathbf t_*, \mathbf t_*)$:
+
+$$\boldsymbol\mu_* = \mathbf m_* + \mathbf K_*^\top (\mathbf K + \sigma_n^2 \mathbf I)^{-1} (\mathbf y - \mathbf m), \qquad \boldsymbol\Sigma_* = \mathbf K_{**} - \mathbf K_*^\top (\mathbf K + \sigma_n^2 \mathbf I)^{-1} \mathbf K_* + \sigma_n^2 \mathbf I .$$
+
+- $\boldsymbol\mu_*$ is a weighted sum of the training observations, with weights given by how strongly each training time co-varies with each test time.
+- In $\boldsymbol\Sigma_*$, the first two terms are the uncertainty about $f$ (parameter uncertainty, here "function uncertainty"), and $\sigma_n^2 \mathbf I$ is the observation noise. The forecast is Gaussian, so the 80% interval is $\mu_* \pm 1.2816\, \sigma_*$.
+- A Bayesian linear regression on features $\mathbf x_t$ is a GP with kernel $k(t, t') = \mathbf x_t^\top \mathbf V_0 \mathbf x_{t'}$. The two models of this chapter are relatives: the GP replaces a fixed list of features with a kernel.
+
+### Kernels as prior beliefs
+
+Write $\tau = t - t'$ for the gap between two times (in half hours). The kernels we use depend only on $\tau$:
+
+| Kernel | Formula | Belief it encodes | Hyperparameters |
+|:--|:--|:--|:--|
+| RBF (squared exponential) | $\sigma_f^2 \exp\!\big(-\tfrac{\tau^2}{2\ell^2}\big)$ | smooth function; values more than a few $\ell$ apart are unrelated | amplitude $\sigma_f$, length scale $\ell$ |
+| Periodic (`ExpSineSquared`) | $\sigma_f^2 \exp\!\big(-\tfrac{2 \sin^2(\pi \tau / P)}{\ell_p^2}\big)$ | repeats exactly every $P$; $\ell_p$ sets how rough the shape within one period is | amplitude, period $P$, $\ell_p$ (relative to the period) |
+| White noise | $\sigma_n^2\, \mathbb 1[\tau = 0]$ | independent measurement noise | noise variance $\sigma_n^2$ |
+
+- **Sums** add independent components: $k_{\text{daily}} + k_{\text{level}}$ says "a daily shape plus a slowly moving level".
+- **Products** combine beliefs: $k_{\text{periodic}} \times k_{\text{RBF}}$ is a **locally periodic** kernel. Days close together share their shape, days far apart less so, with the RBF length scale saying how fast the shape is forgotten.
+- The periodic kernel alone believes the daily shape is identical forever. Its uncertainty about $f$ does not grow with the horizon: day 100 is as well known as tomorrow.
+
+The figure shows what each prior "believes" by drawing random functions from it, before any data.
+
+```{python}
+#| label: fig-prior-samples
+#| fig-cap: "Three random functions drawn from each kernel prior over four days (192 half hours, unit amplitude, no noise). Look at what each kernel allows: the RBF drifts smoothly, the periodic kernel repeats exactly every 48 steps, the locally periodic kernel repeats with a shape that changes slowly from day to day."
+t_demo = np.arange(4 * M, dtype=float)[:, None]
+priors = {
+    "RBF, length 48": RBF(48.0),
+    "Periodic, P = 48, l = 0.5": ExpSineSquared(0.5, 48.0),
+    "Periodic x RBF(96)": ExpSineSquared(0.5, 48.0) * RBF(96.0),
+}
+fig = make_subplots(rows=1, cols=3, subplot_titles=list(priors), shared_yaxes=True)
+for j, (name, kern) in enumerate(priors.items(), start=1):
+    draws = GaussianProcessRegressor(kern, optimizer=None).sample_y(t_demo, n_samples=3, random_state=config.SEED)
+    for s in range(3):
+        fig.add_scatter(x=t_demo[:, 0], y=draws[:, s], mode="lines", line=dict(width=1), showlegend=False, row=1, col=j)
+fig.update_xaxes(title_text="half hours")
+fig.update_yaxes(title_text="f(t), arbitrary units", col=1)
+fig.update_layout(height=320, margin=dict(l=40, r=10, t=40, b=40))
+fig.show()
+```
+
+### Hyperparameters by marginal likelihood
+
+The kernel hyperparameters $\boldsymbol\phi$ (amplitudes, length scales, period, noise) are not integrated out. They are set by maximising the **log marginal likelihood**, the GP version of the evidence:
+
+$$\log p(\mathbf y \mid \boldsymbol\phi) = -\tfrac12 \mathbf y^\top (\mathbf K_\phi + \sigma_n^2 \mathbf I)^{-1} \mathbf y \;-\; \tfrac12 \log\big|\mathbf K_\phi + \sigma_n^2 \mathbf I\big| \;-\; \tfrac n2 \log 2\pi .$$
+
+- The first term rewards fitting the data. The second penalises flexible kernels (a large determinant means the prior spreads its probability over many possible functions). The balance is an automatic Occam's razor.
+- This is called **type II maximum likelihood** or **empirical Bayes**. It is Bayesian about the function, not about the hyperparameters: their uncertainty is not in the interval. A fully Bayesian treatment would sample them (for example with MCMC in `numpyro` or `pymc`, not installed here).
+- The surface is not convex. The period in particular has many local maxima (at multiples and fractions of the true period), so the starting value matters. The section on the learned period shows this on our data.
+
+### Cost: why only a short window fits
+
+- Every evaluation of the marginal likelihood needs a Cholesky factorisation of the $n \times n$ matrix $\mathbf K + \sigma_n^2 \mathbf I$: $O(n^3)$ time and $O(n^2)$ memory. The optimiser evaluates it tens of times.
+- Doubling the training window multiplies the cost by up to eight. Four weeks of half-hourly data is $n = 1{,}344$, two years would be $n \approx 35{,}000$ and a matrix of about 10 GB.
+- The usual ways around it (sparse or inducing-point GPs, state-space GPs with a Kalman filter, structured kernel interpolation) need libraries such as `GPyTorch` that are not used here. We stay with exact GPs on **one to four weeks**, and measure the cost below.
+
+## Assumptions and failure modes
+
+- **Gaussian, constant noise.** Both models assume $\varepsilon_t \sim \mathcal N(0, \sigma^2)$ with the same $\sigma$ at 3 a.m. and at the evening peak. Household use is skewed and spiky: the intervals will be too wide when use is low and too narrow when it is high. The diagnostics check coverage by time of day.
+- **Independent noise.** The likelihood treats residuals as independent. On half-hourly data they are not (the ARIMA chapter found strong lag 1 autocorrelation in simpler models). Correlated residuals make the posterior too confident.
+- **No lower bound.** A Gaussian predictive puts probability on negative consumption. Lower interval bounds can be below zero; we do not clip them, as for ETS and ARIMA, so that the Winkler scores stay comparable.
+- **The prior is a choice.** A kernel that cannot represent a pattern will never forecast it. Our kernels have no weekly component (see the cost section), and no temperature or calendar input.
+- **Empirical Bayes is over-confident about hyperparameters.** Their uncertainty is ignored. With one to four weeks of data that uncertainty is not small.
+- **Optimiser failures look like fits.** A GP that converged to a local optimum (for example "everything is noise") still returns a forecast and an interval. Check the learned hyperparameters, especially those at their bounds.
+
+## Implementation
+
+- **Gaussian process**: [`sklearn.gaussian_process.GaussianProcessRegressor`](https://scikit-learn.org/stable/modules/generated/sklearn.gaussian_process.GaussianProcessRegressor.html) with kernels from [`sklearn.gaussian_process.kernels`](https://scikit-learn.org/stable/modules/gaussian_process.html#kernels-for-gaussian-processes). What it does automatically:
+  - With `normalize_y=True` it subtracts the training mean and divides by the training standard deviation. Learned amplitudes and noise are in these normalised units; we convert them back to kWh in the tables.
+  - `fit` maximises the log marginal likelihood with L-BFGS-B on the log of the hyperparameters, within their bounds, from the starting values in the kernel. `n_restarts_optimizer=0` (the default, kept) means a single start.
+  - `alpha=1e-10` is a tiny jitter on the diagonal. The noise is modelled by our `WhiteKernel`, so `predict(..., return_std=True)` returns the standard deviation of a **new observation**, noise included. The next chunk checks this.
+- **Bayesian linear regression**: the closed-form formulas above in `numpy`, with the Student-$t$ quantiles from [`scipy.stats.t`](https://docs.scipy.org/doc/scipy/reference/generated/scipy.stats.t.html). `sklearn.linear_model.BayesianRidge` fits a similar model but returns a Gaussian predictive and chooses $\lambda$ by its own iterative evidence maximisation; writing the formulas keeps every step visible.
+- **Cross-validation**: one custom function produces the standard frame (`unique_id, ds, cutoff, y`, the forecast and `-lo-80`, `-hi-80`, `-lo-95`, `-hi-95`) with the same cutoffs as StatsForecast, and `tsf.cvrun.run_variants` times, scores (with `levels=config.LEVELS`) and logs it. Each window is refitted from scratch on the latest training window only.
+
+```{python}
+#| label: noise-check
+# Does predict(return_std=True) include the WhiteKernel noise? Fit on two weeks and compare the
+# predictive standard deviation at a training point with the learned noise standard deviation.
+_t = T[-2 * WEEK - H : -H, None]
+_gp = GaussianProcessRegressor(
+    ConstantKernel(1.0, (1e-3, 1e2)) * ExpSineSquared(1.0, float(M), (0.05, 20), "fixed") + WhiteKernel(0.3, (1e-4, 2)),
+    normalize_y=True,
+).fit(_t, y[-2 * WEEK - H : -H])
+_, _sd = _gp.predict(_t[-1:], return_std=True)
+_noise_sd = np.sqrt(_gp.kernel_.k2.noise_level) * _gp._y_train_std
+assert _sd[0] >= _noise_sd - 1e-9, "predictive sd is smaller than the noise sd: noise not included"
+N["check_sd"], N["check_noise_sd"] = float(_sd[0]), float(_noise_sd)
+```
+
+- At a training time the predictive standard deviation is `{python} f"{N['check_sd']:.3f}"` kWh and the learned noise standard deviation is `{python} f"{N['check_noise_sd']:.3f}"` kWh: the noise is included (asserted), so the intervals are for observations, not for the latent function.
+
+### The forecasters
+
+```{python}
+#| label: forecasters
+def amp(v=1.0):
+    return ConstantKernel(v, (1e-3, 1e2))
+
+
+def daily(fixed=True, period=float(M)):
+    return ExpSineSquared(1.0, period, length_scale_bounds=(0.05, 20), periodicity_bounds="fixed" if fixed else (20, 120))
+
+
+def noise():
+    return WhiteKernel(0.3, (1e-4, 2))
+
+
+KERNELS = {
+    # name: (kernel, labels of its leaf kernels in tree order)
+    "periodic": (amp() * daily() + noise(), ["daily amp", "daily", "noise"]),
+    "locper-level": (
+        amp() * daily() * RBF(336.0, (48, 1e5)) + amp(0.2) * RBF(96.0, (10, 1e5)) + noise(),
+        ["daily amp", "daily", "daily decay", "level amp", "level", "noise"],
+    ),
+}
+
+
+def leaves(k):
+    """Leaf kernels of a sum/product tree, left to right."""
+    return leaves(k.k1) + leaves(k.k2) if isinstance(k, (Sum, Product)) else [k]
+
+
+def describe(kernel, labels, y_std):
+    """Learned hyperparameters in readable units, and which ones sit at a bound."""
+    out, at_bound = {}, []
+    for lab, leaf in zip(labels, leaves(kernel)):
+        for hp in leaf.hyperparameters:
+            val = float(getattr(leaf, hp.name))
+            if hp.name == "constant_value":
+                out[f"{lab} sd (kWh)"] = np.sqrt(val) * y_std
+            elif hp.name == "noise_level":
+                out["noise sd (kWh)"] = np.sqrt(val) * y_std
+            elif hp.name == "length_scale" and isinstance(leaf, RBF):
+                out[f"{lab} length (days)"] = val / M
+            elif hp.name == "length_scale":
+                out[f"{lab} length (rel.)"] = val
+            elif hp.name == "periodicity":
+                out[f"{lab} period (half hours)"] = val
+            if not hp.fixed:
+                lo, hi = np.asarray(hp.bounds, dtype=float).ravel()
+                if np.isclose(val, lo, rtol=0.01) or np.isclose(val, hi, rtol=0.01):
+                    at_bound.append(f"{lab} {hp.name}")
+    return out, at_bound
+
+
+def gp_forecaster(name):
+    kernel, labels = KERNELS[name]
+
+    def forecast(t_train, y_train, t_test):
+        gp = GaussianProcessRegressor(clone(kernel), normalize_y=True, random_state=config.SEED)
+        gp.fit(t_train[:, None], y_train)
+        mu, sd = gp.predict(t_test[:, None], return_std=True)
+        hyper, at_bound = describe(gp.kernel_, labels, gp._y_train_std)
+        noise_var = hyper["noise sd (kWh)"] ** 2
+        info = dict(lml=gp.log_marginal_likelihood_value_, noise_share=float(np.mean(noise_var / sd**2)),
+                    at_bound=", ".join(at_bound) or "none", kernel=str(gp.kernel_), **hyper)
+        return mu, sd, np.inf, info
+
+    return forecast
+
+
+def fourier(t, period, K):
+    k = np.arange(1, K + 1)
+    ang = 2 * np.pi * np.outer(t, k) / period
+    return np.column_stack([np.sin(ang), np.cos(ang)])
+
+
+def blr_design(t, K):
+    return np.hstack([np.ones((len(t), 1)), fourier(t, M, K)])
+
+
+def blr_fit(X, yy, lam, a0=1.0, b0=0.1):
+    """Conjugate Normal-inverse-gamma posterior and log evidence; vague prior on the intercept."""
+    p = X.shape[1]
+    V0inv = np.diag([1e-6] + [lam] * (p - 1))
+    A = V0inv + X.T @ X
+    Vn = np.linalg.inv(A)
+    mn = Vn @ X.T @ yy
+    an = a0 + len(yy) / 2
+    bn = b0 + 0.5 * (yy @ yy - mn @ A @ mn)
+    logev = (-len(yy) / 2 * np.log(2 * np.pi) + 0.5 * (np.linalg.slogdet(V0inv)[1] - np.linalg.slogdet(A)[1])
+             + a0 * np.log(b0) - an * np.log(bn) + gammaln(an) - gammaln(a0))
+    return dict(mn=mn, Vn=Vn, an=an, bn=bn, logev=float(logev), lam=lam)
+
+
+LAMBDAS = 10.0 ** np.arange(-3, 3.01, 0.5)
+
+
+def blr_best(t_train, y_train, K):
+    X = blr_design(t_train, K)
+    return max((blr_fit(X, y_train, lam) for lam in LAMBDAS), key=lambda f: f["logev"])
+
+
+def blr_forecaster(K):
+    def forecast(t_train, y_train, t_test):
+        f = blr_best(t_train, y_train, K)
+        Xs = blr_design(t_test, K)
+        param = np.einsum("ij,jk,ik->i", Xs, f["Vn"], Xs)
+        scale = np.sqrt(f["bn"] / f["an"] * (1 + param))
+        info = dict(lml=f["logev"], noise_share=float(np.mean(1 / (1 + param))), at_bound="none",
+                    **{"lambda": f["lam"], "noise sd (kWh)": float(np.sqrt(f["bn"] / f["an"]))})
+        return Xs @ f["mn"], scale, 2 * f["an"], info
+
+    return forecast
+```
+
+```{python}
+#| label: cv-function
+def make_cv(forecaster, weeks, column, store):
+    """Cross-validation with the protocol's cutoffs; each window is refitted on the latest `weeks` weeks."""
+    n = weeks * WEEK
+
+    def cross_validate(cfg):
+        h, nw, step = cfg["h"], cfg["n_windows"], cfg["step_size"]
+        frames, infos = [], []
+        for i in range(nw):
+            end = len(y) - h - step * (nw - 1 - i)  # first test index
+            mu, scale, dof, info = forecaster(T[end - n : end], y[end - n : end], T[end : end + h])
+            cols = {"unique_id": [config.DEFAULT_ID] * h, "ds": ds[end : end + h],
+                    "cutoff": pl.Series([ds[end - 1]] * h), "y": y[end : end + h], column: mu}
+            for lv in config.LEVELS:
+                q = stats.t.ppf(0.5 + lv / 200, dof)
+                cols[f"{column}-lo-{lv}"], cols[f"{column}-hi-{lv}"] = mu - q * scale, mu + q * scale
+            frames.append(pl.DataFrame(cols))
+            infos.append(dict(cutoff=ds[end - 1], **info))
+        store[nw] = pd.DataFrame(infos)
+        return pl.concat(frames)
+
+    return cross_validate
+```
+
+## Fit on London data
+
+### Does the GP find the daily period on its own?
+
+Before fixing the period at 48 half hours, we check that the data agree. On the training window of the first cross-validation window (two weeks), we fit the periodic kernel (`periodic + white noise`) with the period **fixed** at each value from 20 to 120 half hours, the other hyperparameters optimised, and record the log marginal likelihood. Then we let the optimiser learn the period from four starting values, and once with 10 random restarts.
+
+```{python}
+#| label: period-profile
+end0 = len(y) - H * config.PROTOCOLS[CV10]["n_windows"]
+t2, y2 = T[end0 - 2 * WEEK : end0, None], y[end0 - 2 * WEEK : end0]
+start = time.perf_counter()
+profile = []
+for P in np.arange(20, 121, 2):
+    g = GaussianProcessRegressor(amp() * daily(period=float(P)) + noise(), normalize_y=True).fit(t2, y2)
+    profile.append(dict(period=P, lml=g.log_marginal_likelihood_value_))
+profile = pd.DataFrame(profile)
+N["profile_s"] = time.perf_counter() - start
+top = profile.sort_values("lml", ascending=False)
+N["profile_best"], N["profile_second"] = int(top["period"].iloc[0]), int(top["period"].iloc[1])
+N["profile_gap"] = float(top["lml"].iloc[0] - top["lml"].iloc[1])
+
+free = []
+for P0 in (30.0, 40.0, 60.0, 80.0):
+    g = GaussianProcessRegressor(amp() * daily(False, P0) + noise(), normalize_y=True).fit(t2, y2)
+    free.append(dict(start=f"{P0:.0f}", learned_period=g.kernel_.k1.k2.periodicity,
+                     noise_sd=np.sqrt(g.kernel_.k2.noise_level) * g._y_train_std, lml=g.log_marginal_likelihood_value_))
+g = GaussianProcessRegressor(amp() * daily(False, 30.0) + noise(), normalize_y=True, n_restarts_optimizer=10,
+                             random_state=config.SEED).fit(t2, y2)
+free.append(dict(start="30 + 10 random restarts", learned_period=g.kernel_.k1.k2.periodicity,
+                 noise_sd=np.sqrt(g.kernel_.k2.noise_level) * g._y_train_std, lml=g.log_marginal_likelihood_value_))
+free = pd.DataFrame(free)
+assert N["profile_best"] == M, "the text says the profile peaks at one day"
+N["lml48"] = float(profile.loc[profile["period"] == M, "lml"].iloc[0])
+N["restart_period"] = float(free["learned_period"].iloc[-1])
+N["n_free_48"] = int((np.abs(free["learned_period"].iloc[:4] - M) < 1).sum())
+N["free_best_lml"] = float(free["lml"].max())
+N["worst_free_noise"] = float(free["noise_sd"].max())
+_periods = ", ".join(f"{p:.1f}" for p in free["learned_period"].iloc[:4])
+N["free_text"] = (f"From the four starting values the learned periods are {_periods} half hours; "
+                  f"{N['n_free_48']} of 4 end near 48.")
+N["restart_text"] = (f"With 10 random restarts (log-uniform starting values within the bounds) the best fit has period "
+                     f"{N['restart_period']:.1f}: " + ("the restarts find the daily cycle." if abs(N["restart_period"] - M) < 1
+                     else "even the restarts miss the daily cycle. A plausible reason (a hypothesis): the peak at 48 in the profile is narrow, so few random starts fall close enough to climb it."))
+N["y2_sd"] = float(y2.std())
+```
+
+```{python}
+#| label: fig-period-profile
+#| fig-cap: "Log marginal likelihood of the periodic + noise GP on two weeks of data, with the period fixed at each value (half hours). Look for the highest peak and the secondary peaks at multiples and fractions of it: these are the local optima an optimiser can get stuck in."
+fig = go.Figure(go.Scatter(x=profile["period"], y=profile["lml"], mode="lines+markers"))
+fig.add_vline(x=M, line_dash="dot", annotation_text="48 = one day")
+fig.update_layout(height=340, xaxis_title="fixed period (half hours)", yaxis_title="log marginal likelihood",
+                  margin=dict(l=40, r=10, t=30, b=40))
+fig.show()
+```
+
+```{python}
+#| label: tbl-free-period
+#| tbl-cap: "Period learned by the optimiser (bounds 20 to 120 half hours) from different starting values, the learned noise standard deviation (kWh) and the log marginal likelihood reached."
+#| output: asis
+print(free.to_markdown(index=False, floatfmt=".3f"))
+```
+
+- The profile peaks at a period of **`{python} N['profile_best']`** half hours (log marginal likelihood `{python} f"{N['lml48']:.1f}"`), with the next best at `{python} N['profile_second']` (`{python} f"{N['profile_gap']:.1f}"` units lower). Given the right starting point, the marginal likelihood recognises the daily cycle.
+- **The optimiser does not find it on its own.** `{python} N['free_text']` The best of these fits reaches a log marginal likelihood of `{python} f"{N['free_best_lml']:.1f}"`, `{python} f"{N['lml48'] - N['free_best_lml']:.1f}"` units below the fixed period of 48. One of them has a noise standard deviation of `{python} f"{N['worst_free_noise']:.3f}"` kWh, close to the standard deviation of the data itself (`{python} f"{N['y2_sd']:.3f}"` kWh): that fit explains almost everything as noise. Each of these fits still returns a forecast and an interval, and nothing in the output flags the failure.
+- `{python} N['restart_text']`
+- In the variants below the period is therefore **fixed at 48**: a prior belief that the profile shows the data support, and one fewer way for the optimiser to fail. This is the practical meaning of "kernels encode prior knowledge": a good prior is not decoration, it is what makes the fit work.
+
+### Cost against training window
+
+```{python}
+#| label: tbl-cost
+#| tbl-cap: "Time to fit (maximise the marginal likelihood) and forecast one window with the locally periodic + level kernel, by training window. The last column is the growth factor against the previous row, and n^3 growth for comparison."
+#| output: asis
+cost = []
+for w in (1, 2, 4, 6):
+    n = w * WEEK
+    start = time.perf_counter()
+    gp_forecaster("locper-level")(T[end0 - n : end0], y[end0 - n : end0], T[end0 : end0 + H])
+    cost.append(dict(weeks=w, n=n, seconds=time.perf_counter() - start))
+cost = pd.DataFrame(cost)
+cost["growth"] = cost["seconds"] / cost["seconds"].shift()
+cost["n3_growth"] = (cost["n"] / cost["n"].shift()) ** 3
+slope = np.polyfit(np.log(cost["n"]), np.log(cost["seconds"]), 1)[0]
+N["cost_slope"] = float(slope)
+N["cost_1w"], N["cost_4w"], N["cost_6w"] = cost["seconds"].iloc[0], cost["seconds"].iloc[2], cost["seconds"].iloc[3]
+print(md(cost, index=False, floatfmt=".2f"))
+```
+
+- The fit time grows like $n^{`{python} f"{N['cost_slope']:.1f}"`}$ (slope of log seconds on log $n$): from `{python} f"{N['cost_1w']:.1f}"` s for one week to `{python} f"{N['cost_6w']:.1f}"` s for six. That is slower growth than $n^3$. A plausible reason (not tested): at these sizes the kernel gradients ($O(n^2)$ per hyperparameter) and the number of optimiser steps, which varies from fit to fit, weigh as much as the factorisation. The $n^3$ term dominates for larger $n$.
+- Each variant needs 11 fits (10 windows and the single day). We stop at four weeks; whether four weeks beat two is checked in the results. A weekly periodic component would need several weeks per fit and more hyperparameters, so no variant has one (see the exercises).
+
+### Variants
+
+All variants are refitted for every window on the latest training window only.
+
+| Iteration | Model | Prior (kernel or features) | Training window |
+|:--|:--|:--|:--|
+| `v1-gp-periodic-2w` | GP | daily periodic + white noise | 2 weeks |
+| `v2-gp-locper-level-2w` | GP | daily periodic $\times$ RBF (decay) + RBF (level) + white noise | 2 weeks |
+| `v3-gp-locper-level-4w` | GP | as v2 | 4 weeks |
+| `v4-blr-fourier-k10-4w` | Bayesian linear regression | intercept + 10 daily harmonics, $\lambda$ by evidence | 4 weeks |
+
+The number of harmonics of v4 was chosen by the evidence on the training data of the first window, before any test day, as the next table shows.
+
+```{python}
+#| label: tbl-blr-evidence
+#| tbl-cap: "Log evidence of the Bayesian linear regression on the 4-week training data of the first cross-validation window, by number of daily harmonics K (lambda chosen by evidence for each K). Higher is better."
+#| output: asis
+ev = []
+for K in (3, 5, 10, 15, 20):
+    f = blr_best(T[end0 - 4 * WEEK : end0], y[end0 - 4 * WEEK : end0], K)
+    ev.append(dict(K=K, parameters=2 * K + 1, best_lambda=f["lam"], log_evidence=f["logev"]))
+ev = pd.DataFrame(ev)
+assert np.isfinite(ev["log_evidence"]).all()
+N["K_best"] = int(ev.loc[ev["log_evidence"].idxmax(), "K"])
+assert N["K_best"] == 10, "the text and iteration v4 use K = 10"
+print(ev.to_markdown(index=False, floatfmt=".1f"))
+```
+
+- The evidence is highest at $K =$ `{python} N['K_best']`. More harmonics fit the training data better but the evidence penalises the extra flexibility, the same Occam's razor as in the GP marginal likelihood.
+
+```{python}
+#| label: variants
+STORE = {}
+
+
+def variants():
+    specs = [
+        ("gp1", "GaussianProcess", "v1-gp-periodic-2w", gp_forecaster("periodic"), 2, {"kernel": "C*ExpSineSquared(P=48 fixed) + White"}),
+        ("gp2", "GaussianProcess", "v2-gp-locper-level-2w", gp_forecaster("locper-level"), 2,
+         {"kernel": "C*ExpSineSquared(P=48 fixed)*RBF + C*RBF + White"}),
+        ("gp3", "GaussianProcess", "v3-gp-locper-level-4w", gp_forecaster("locper-level"), 4,
+         {"kernel": "C*ExpSineSquared(P=48 fixed)*RBF + C*RBF + White"}),
+        ("blr", "BayesianLinearRegression", "v4-blr-fourier-k10-4w", blr_forecaster(10), 4,
+         {"features": "intercept + 10 daily Fourier pairs", "prior": "Normal-inverse-gamma, a0=1, b0=0.1",
+          "lambda": "max evidence over 10^-3..10^3", "predictive": "Student-t"}),
+    ]
+    out = []
+    for col, model, it, fc, weeks, params in specs:
+        STORE.setdefault(col, {})
+        out.append(CVVariant(col, model, it, make_cv(fc, weeks, col, STORE[col]),
+                             {**params, "train_weeks": weeks, "normalize_y": model == "GaussianProcess"}, intervals=True))
+    return out
+
+
+start = time.perf_counter()
+run_single = run_variants(series, variants(), protocol=SINGLE, chapter=CHAPTER, family="bayesian", log=LOG)
+run_cv10 = run_variants(series, variants(), protocol=CV10, chapter=CHAPTER, family="bayesian", log=LOG)
+N["fit_total"] = time.perf_counter() - start
+assert not run_single.failures and not run_cv10.failures, (run_single.failures, run_cv10.failures)
+COLS = {"gp1": "v1-gp-periodic-2w", "gp2": "v2-gp-locper-level-2w", "gp3": "v3-gp-locper-level-4w", "blr": "v4-blr-fourier-k10-4w"}
+N["sec"] = {c: run_cv10.seconds[c] for c in COLS}
+```
+
+- All four variants under both protocols took `{python} f"{N['fit_total']:.0f}"` s in total. Over the 10 windows: v1 `{python} f"{N['sec']['gp1']:.1f}"` s, v2 `{python} f"{N['sec']['gp2']:.1f}"` s, v3 `{python} f"{N['sec']['gp3']:.1f}"` s, v4 `{python} f"{N['sec']['blr']:.2f}"` s.
+
+### What the GPs learned
+
+```{python}
+#| label: tbl-hyper
+#| tbl-cap: "Learned hyperparameters of the GP variants over the 10 windows of single-h48-cv10: median, with the minimum and maximum in brackets. Amplitudes and noise are standard deviations in kWh; RBF length scales in days; the periodic length scale is relative to the period. 'at bound' counts windows where at least one hyperparameter ended at a bound of its search range."
+#| output: asis
+hyper_rows = []
+for col in ("gp1", "gp2", "gp3"):
+    info = STORE[col][10]
+    num = info.drop(columns=["cutoff", "kernel", "at_bound", "lml", "noise_share"])
+    row = {"iteration": COLS[col]}
+    for c in num.columns:
+        row[c] = f"{num[c].median():.3g} [{num[c].min():.3g}, {num[c].max():.3g}]"
+    row["at bound"] = f"{(info['at_bound'] != 'none').sum()} of {len(info)}"
+    hyper_rows.append(row)
+hyper = pd.DataFrame(hyper_rows).set_index("iteration").T.reset_index(names="hyperparameter")
+print(md(hyper, index=False))
+```
+
+```{python}
+#| label: hyper-numbers
+def med(col, key):
+    return float(STORE[col][10][key].median())
+
+
+def corr_half_life(l_rel, period=M):
+    """Gap (half hours) at which the periodic kernel's correlation within one day falls to 0.5."""
+    return period / np.pi * np.arcsin(min(1.0, l_rel * np.sqrt(np.log(2) / 2)))
+
+
+for col in ("gp1", "gp2", "gp3"):
+    N[f"{col}_noise"] = med(col, "noise sd (kWh)")
+    N[f"{col}_daily_amp"] = med(col, "daily amp sd (kWh)")
+    N[f"{col}_lrel"] = med(col, "daily length (rel.)")
+    N[f"{col}_half"] = corr_half_life(N[f"{col}_lrel"])
+    N[f"{col}_noise_share"] = 100 * med(col, "noise_share")
+    N[f"{col}_bound"] = int((STORE[col][10]["at_bound"] != "none").sum())
+for col in ("gp2", "gp3"):
+    N[f"{col}_decay"] = med(col, "daily decay length (days)")
+    N[f"{col}_level_amp"] = med(col, "level amp sd (kWh)")
+    N[f"{col}_level_len"] = med(col, "level length (days)")
+    N[f"{col}_bounds_text"] = "; ".join(sorted(set(", ".join(STORE[col][10]["at_bound"]).split(", ")) - {"none"})) or "none"
+N["blr_noise_share"] = 100 * float(STORE["blr"][10]["noise_share"].median())
+N["blr_noise"] = float(STORE["blr"][10]["noise sd (kWh)"].median())
+N["blr_lambda"] = ", ".join(f"{v:g}" for v in sorted(STORE["blr"][10]["lambda"].unique()))
+```
+
+- **The daily shape is rough.** The periodic length scale of v1 has median `{python} f"{N['gp1_lrel']:.2f}"` (relative to one day). In time units, the correlation between two half hours of the same day falls to one half at a gap of about `{python} f"{N['gp1_half']:.1f}"` half hours. The GP therefore allows the daily shape to change from one hour to the next, not just a smooth wave.
+- **Most of the variance is noise.** The learned noise standard deviation of v1 is `{python} f"{N['gp1_noise']:.3f}"` kWh against a daily-shape amplitude of `{python} f"{N['gp1_daily_amp']:.3f}"` kWh. Observation noise makes up `{python} f"{N['gp1_noise_share']:.0f}"`% of the predictive variance of v1 on the test days (median over windows), `{python} f"{N['gp3_noise_share']:.0f}"`% for v3 and `{python} f"{N['blr_noise_share']:.0f}"`% for the Bayesian regression. Parameter (function) uncertainty is a small part of the interval: more data would sharpen the daily shape, but would barely narrow the interval.
+- **On two weeks the extra components of v2 are mostly switched off.** `{python} N['gp2_bound']` of 10 windows end with at least one hyperparameter at a bound of its range (among them: `{python} N['gp2_bounds_text']`). The level amplitude has median `{python} f"{N['gp2_level_amp']:.3f}"` kWh, against `{python} f"{N['gp2_daily_amp']:.3f}"` kWh for the daily shape: the slow level adds almost nothing. The decay length of the daily shape has median `{python} f"{N['gp2_decay']:.3g}"` days, much longer than the 14-day window, so within the window the shape is treated as fixed. The marginal likelihood turns v2 back into something close to v1.
+- **On four weeks (v3) they are used, a little.** The decay length has median `{python} f"{N['gp3_decay']:.3g}"` days and the level amplitude `{python} f"{N['gp3_level_amp']:.3f}"` kWh with a length scale of `{python} f"{N['gp3_level_len']:.2g}"` days, still small next to the daily amplitude. `{python} N['gp3_bound']` of 10 windows have a hyperparameter at a bound (`{python} N['gp3_bounds_text']`).
+- The Bayesian regression chose $\lambda \in \{$`{python} N['blr_lambda']`$\}$ across the windows, with a noise standard deviation of `{python} f"{N['blr_noise']:.3f}"` kWh.
+
+### Forecasts and intervals
+
+```{python}
+#| label: fig-forecast
+#| fig-cap: "The last three test days (144 half hours, full resolution): actual use, and the forecasts of the best GP variant and the Bayesian regression with their 80% and 95% intervals. Look at the evening and morning spikes outside the bands, and at the lower bands below zero at night."
+cv = run_cv10.cv
+best_gp = min(("gp1", "gp2", "gp3"), key=lambda c: run_cv10.scores.filter((pl.col("model") == c) & (pl.col("metric") == "mae"))["value"][0])
+last3 = cv.filter(pl.col("cutoff") >= cv["cutoff"].unique().sort()[-3]).sort("ds")
+fig = make_subplots(rows=2, cols=1, shared_xaxes=True, vertical_spacing=0.08,
+                    subplot_titles=[f"Gaussian process ({COLS[best_gp]})", "Bayesian linear regression (v4)"])
+for r, col in enumerate((best_gp, "blr"), start=1):
+    x = last3["ds"].to_list()
+    for lv, alpha in ((95, 0.15), (80, 0.3)):
+        fig.add_scatter(x=x + x[::-1], y=last3[f"{col}-hi-{lv}"].to_list() + last3[f"{col}-lo-{lv}"].to_list()[::-1],
+                        fill="toself", fillcolor=f"rgba(31,119,180,{alpha})", line=dict(width=0), name=f"{lv}% interval",
+                        legendgroup=str(lv), showlegend=(r == 1), row=r, col=1)
+    fig.add_scatter(x=x, y=last3[col].to_list(), name="forecast", line=dict(color="#1f77b4"), legendgroup="f",
+                    showlegend=(r == 1), row=r, col=1)
+    fig.add_scatter(x=x, y=last3["y"].to_list(), name="actual", line=dict(color="black", width=1), legendgroup="y",
+                    showlegend=(r == 1), row=r, col=1)
+fig.update_yaxes(title_text="kWh per half hour")
+fig.update_layout(height=560, margin=dict(l=40, r=10, t=40, b=40))
+fig.show()
+```
+
+## Diagnostics
+
+### Calibration by time of day
+
+A single coverage number can hide two errors that cancel: intervals that are too wide at night and too narrow at the peaks. The table splits the 80% coverage of the 10 test days by four-hour block, for the best GP, the Bayesian regression and the best ARIMA (whose logged forecasts are read back from MLflow).
+
+```{python}
+#| label: tbl-coverage-hour
+#| tbl-cap: "Share of actual values inside the 80% interval by four-hour block of the day, over the 10 test days of single-h48-cv10 (80 half hours per block). Nominal is 0.80. The last row is the mean interval width (kWh)."
+#| output: asis
+def logged(chapter, iteration, protocol=CV10):
+    runs = tracking.latest_runs(protocol, chapter=chapter).filter(pl.col("iteration") == iteration)
+    return tracking.load_forecasts(runs["run_id"][0]) if runs.height else None
+
+
+arima_fc = logged("05-arima", "v4-sarima-200-011-s48")
+ets_fc = logged("04-exponential-smoothing", "v4-ana-s48")
+frames = {f"GP {COLS[best_gp][:2]}": tracking.forecast_frame(cv, best_gp), "BLR v4": tracking.forecast_frame(cv, "blr")}
+if arima_fc is not None:
+    frames["ARIMA (ch. 05)"] = arima_fc
+cov_rows = {}
+for name, f in frames.items():
+    f = f.with_columns(block=(pl.col("ds").dt.hour() // 4), inside=((pl.col("y") >= pl.col("y_hat-lo-80")) & (pl.col("y") <= pl.col("y_hat-hi-80"))).cast(pl.Float64))
+    by = f.group_by("block").agg(pl.col("inside").mean()).sort("block")
+    cov_rows[name] = dict(zip([f"{4 * b:02d}:00-{4 * b + 4:02d}:00" for b in by["block"]], by["inside"]))
+    cov_rows[name]["mean width 80%"] = float((f["y_hat-hi-80"] - f["y_hat-lo-80"]).mean())
+cov_hour = pd.DataFrame(cov_rows)
+print(md(cov_hour.reset_index(names="block"), index=False, floatfmt=".2f"))
+gpname = f"GP {COLS[best_gp][:2]}"
+blocks = cov_hour.drop(index="mean width 80%")
+N["gp_cov_min"], N["gp_cov_max"] = float(blocks[gpname].min()), float(blocks[gpname].max())
+N["gp_cov_min_block"], N["gp_cov_max_block"] = blocks[gpname].idxmin(), blocks[gpname].idxmax()
+N["blr_cov_min"], N["blr_cov_max"] = float(blocks["BLR v4"].min()), float(blocks["BLR v4"].max())
+N["arima_cov_min"] = float(blocks["ARIMA (ch. 05)"].min()) if "ARIMA (ch. 05)" in blocks else float("nan")
+N["arima_cov_max"] = float(blocks["ARIMA (ch. 05)"].max()) if "ARIMA (ch. 05)" in blocks else float("nan")
+```
+
+```{python}
+#| label: standardised
+def z_scores(col):
+    f = cv.select("cutoff", "y", col, f"{col}-hi-80")
+    sd = (f[f"{col}-hi-80"] - f[col]).to_numpy() / stats.norm.ppf(0.9)  # GP scale; for BLR the t quantile is ~ normal
+    return (f["y"].to_numpy() - f[col].to_numpy()) / sd
+
+
+for col in (best_gp, "blr"):
+    z = z_scores(col)
+    N[f"z_sd_{col}"] = float(z.std())
+    N[f"z_skew_{col}"] = float(stats.skew(z))
+    N[f"z_tail_{col}"] = 100 * float(np.mean(z > stats.norm.ppf(0.975)))
+    N[f"z_low_{col}"] = 100 * float(np.mean(z < stats.norm.ppf(0.025)))
+N["z_sd_gp"], N["z_skew_gp"], N["z_tail_gp"], N["z_low_gp"] = (N[f"z_sd_{best_gp}"], N[f"z_skew_{best_gp}"],
+                                                              N[f"z_tail_{best_gp}"], N[f"z_low_{best_gp}"])
+N["neg_lo80"] = 100 * float((cv[f"{best_gp}-lo-80"] < 0).mean())
+```
+
+- **Coverage depends on the time of day.** The best GP's 80% intervals cover between `{python} f"{N['gp_cov_min']:.2f}"` (`{python} N['gp_cov_min_block']`) and `{python} f"{N['gp_cov_max']:.2f}"` (`{python} N['gp_cov_max_block']`) of points by block. The Bayesian regression ranges from `{python} f"{N['blr_cov_min']:.2f}"` to `{python} f"{N['blr_cov_max']:.2f}"`, ARIMA from `{python} f"{N['arima_cov_min']:.2f}"` to `{python} f"{N['arima_cov_max']:.2f}"`. All three use one noise variance for every half hour, and all three show the pattern from the assumptions section: intervals too wide at night, too narrow in the late morning, the block that holds this household's daily peak (10:30, see the EDA chapter). The two Bayesian models are no better calibrated by time of day than ARIMA. Each block has only 80 points, so a block's coverage has a standard error of about 0.045 at the nominal 0.80.
+- **The forecast errors are skewed, not Gaussian.** Divided by the predictive standard deviation, the best GP's test errors have standard deviation `{python} f"{N['z_sd_gp']:.2f}"` (1 for a calibrated Gaussian) and skewness `{python} f"{N['z_skew_gp']:.2f}"` (0 for a Gaussian). `{python} f"{N['z_tail_gp']:.1f}"`% of actual values lie above the 97.5% quantile and `{python} f"{N['z_low_gp']:.1f}"`% below the 2.5% quantile, against 2.5% each for a calibrated forecast.
+- **Negative lower bounds.** `{python} f"{N['neg_lo80']:.0f}"`% of the best GP's 80% lower bounds are below zero, an impossible consumption. A log or other positive transform, or a non-Gaussian likelihood, would avoid it (chapter 10 discusses transforms).
+
+### Residuals of the fitted models
+
+The independent-noise assumption can be checked on the training residuals of the last window. For the Bayesian regression these are ordinary regression residuals. For the GP, the residuals $y_i - \mu(t_i)$ at the training times are smoothed by the posterior (the fit uses $y_i$ itself), so their autocorrelation is only indicative.
+
+```{python}
+#| label: residuals
+end_last = len(y) - H
+n4 = 4 * WEEK
+t4, y4 = T[end_last - n4 : end_last], y[end_last - n4 : end_last]
+f_blr = blr_best(t4, y4, 10)
+res_blr = y4 - blr_design(t4, 10) @ f_blr["mn"]
+weeks_gp = 2 if best_gp in ("gp1", "gp2") else 4
+kern = KERNELS["periodic" if best_gp == "gp1" else "locper-level"][0]
+tg, yg = T[end_last - weeks_gp * WEEK : end_last], y[end_last - weeks_gp * WEEK : end_last]
+gp_last = GaussianProcessRegressor(clone(kern), normalize_y=True, random_state=config.SEED).fit(tg[:, None], yg)
+res_gp = yg - gp_last.predict(tg[:, None])
+lb = pd.concat({
+    "BLR v4": acorr_ljungbox(res_blr, lags=[1, 10, M], model_df=0),
+    f"GP {COLS[best_gp][:2]}": acorr_ljungbox(res_gp, lags=[1, 10, M], model_df=0),
+}).reset_index(names=["model", "lags"])
+N["acf1_blr"] = float(pd.Series(res_blr).autocorr(1))
+N["acf1_gp"] = float(pd.Series(res_gp).autocorr(1))
+N["lb10_blr"] = float(lb.loc[(lb.model == "BLR v4") & (lb.lags == 10), "lb_pvalue"].iloc[0])
+```
+
+```{python}
+#| label: fig-residuals
+#| fig-cap: "Training residuals of the Bayesian linear regression (v4) on the 4 weeks before the last test day. Look at the autocorrelation at lag 1 and at the right-skewed histogram: neither fits the independent Gaussian noise the model assumes."
+plot_residuals_diagnostic(residuals=res_blr, time=ds.to_numpy()[end_last - n4 : end_last], nlags=100, width=1000, height=600)
+```
+
+```{python}
+#| label: tbl-ljungbox
+#| tbl-cap: "Ljung-Box test on the training residuals of the last window, at 1, 10 and 48 lags. Small p-values reject independent residuals."
+#| output: asis
+print(lb.to_markdown(index=False, floatfmt=".4g"))
+```
+
+- Lag 1 autocorrelation of the training residuals is `{python} f"{N['acf1_blr']:.2f}"` for the Bayesian regression and `{python} f"{N['acf1_gp']:.2f}"` for the GP. The Ljung-Box p-value at 10 lags for the regression is `{python} f"{N['lb10_blr']:.2g}"`. The likelihood both models maximise assumes independent noise; the data do not have it.
+
+## Results
+
+Read back from MLflow, next to the weekly and daily seasonal naive, the best ETS and the best ARIMA, the best regression of chapter 06 (the frequentist cousin of v4), and the best interval method of chapters 17 and 18 when those chapters have logged runs.
+
+```{python}
+#| label: results
+def results(protocol):
+    runs = tracking.latest_runs(protocol)
+    ref = (
+        ((pl.col("chapter") == "03-baselines") & pl.col("iteration").is_in(["v1-daily-s48", "v2-weekly-s336"]))
+        | ((pl.col("chapter") == "04-exponential-smoothing") & (pl.col("iteration") == "v4-ana-s48"))
+        | ((pl.col("chapter") == "05-arima") & (pl.col("iteration") == "v4-sarima-200-011-s48"))
+    )
+    keep = runs.filter((pl.col("chapter") == CHAPTER) | ref)
+    # closest frequentist relative: best chapter 06 regression on single-h48-cv10, same iteration on both protocols
+    reg = tracking.latest_runs(CV10, chapter="06-regression")
+    if reg.height:
+        it = reg.sort("mae")["iteration"][0]
+        keep = pl.concat([keep, runs.filter((pl.col("chapter") == "06-regression") & (pl.col("iteration") == it))], how="diagonal")
+    # chapters 17 and 18 (interval methods): best by winkler_80 on single-h48-cv10, if logged
+    for prefix in ("17-", "18-"):
+        other = tracking.latest_runs(CV10)
+        other = other.filter(pl.col("chapter").str.starts_with(prefix)) if other.height else other
+        if other.height and "winkler_80" in other.columns:
+            other = other.filter(pl.col("winkler_80").is_not_null() & pl.col("winkler_80").is_not_nan())
+        if other.height:
+            b = other.sort("winkler_80").row(0, named=True)
+            keep = pl.concat([keep, runs.filter((pl.col("chapter") == b["chapter"]) & (pl.col("model") == b["model"])
+                                                & (pl.col("iteration") == b["iteration"]))], how="diagonal")
+    cols = ["chapter", "model", "iteration", "mae", "rmse", "mase", "coverage_80", "coverage_95", "winkler_80", "winkler_95", "fit_seconds"]
+    return keep.select([c for c in cols if c in keep.columns]).sort("mae").to_pandas()
+
+
+res_single, res_cv10 = results(SINGLE), results(CV10)
+N["has_17_18"] = bool(res_cv10.chapter.str[:3].isin(["17-", "18-"]).any())
+```
+
+```{python}
+#| label: tbl-results-cv10
+#| tbl-cap: "Bayesian variants (chapter 19) with reference models over 10 daily windows (single-h48-cv10), sorted by MAE. Coverage is the share of actual values inside the interval (nominal 0.80 and 0.95); the Winkler score is the interval width plus a penalty for misses (kWh, lower is better). fit_seconds is the total for 10 windows."
+#| output: asis
+print(md(res_cv10, index=False, floatfmt=".3f"))
+```
+
+```{python}
+#| label: tbl-results-single
+#| tbl-cap: "The same models on the single test day (single-h48), sorted by MAE."
+#| output: asis
+print(md(res_single, index=False, floatfmt=".3f"))
+```
+
+```{python}
+#| label: note-17-18
+#| output: asis
+if not N["has_17_18"]:
+    print("*Chapters 17 and 18 have no logged runs in this MLflow store yet, so they are missing from the tables. "
+          "Re-render this chapter after them to add their best interval method.*")
+```
+
+```{python}
+#| label: numbers
+def get(df, chapter, iteration, col):
+    row = df.loc[(df.chapter == chapter) & (df.iteration == iteration), col]
+    return float(row.iloc[0]) if len(row) else float("nan")
+
+
+B, E, A = "03-baselines", "04-exponential-smoothing", "05-arima"
+mine = res_cv10[res_cv10.chapter == CHAPTER]
+for col, it in COLS.items():
+    for m in ("mae", "rmse", "coverage_80", "coverage_95", "winkler_80", "winkler_95"):
+        N[f"{col}_{m}"] = get(res_cv10, CHAPTER, it, m)
+        N[f"s_{col}_{m}"] = get(res_single, CHAPTER, it, m)
+for key, (ch, it) in {"sn": (B, "v2-weekly-s336"), "snd": (B, "v1-daily-s48"), "ets": (E, "v4-ana-s48"),
+                      "arima": (A, "v4-sarima-200-011-s48")}.items():
+    for m in ("mae", "coverage_80", "coverage_95", "winkler_80", "winkler_95"):
+        N[f"{key}_{m}"] = get(res_cv10, ch, it, m)
+    N[f"s_{key}_mae"] = get(res_single, ch, it, "mae")
+reg_rows = res_cv10[res_cv10.chapter == "06-regression"]
+N["reg_it"] = reg_rows["iteration"].iloc[0] if len(reg_rows) else "none"
+N["reg_mae"] = float(reg_rows["mae"].iloc[0]) if len(reg_rows) else float("nan")
+N["best_gp"] = COLS[best_gp]
+N["best_gp_mae"], N["best_gp_w80"], N["best_gp_c80"] = N[f"{best_gp}_mae"], N[f"{best_gp}_winkler_80"], N[f"{best_gp}_coverage_80"]
+N["best_gp_c95"], N["best_gp_w95"] = N[f"{best_gp}_coverage_95"], N[f"{best_gp}_winkler_95"]
+best_mine = mine.loc[mine["mae"].idxmin()]
+N["best_it"], N["best_mae"] = best_mine["iteration"], float(best_mine["mae"])
+w_mine = mine.loc[mine["winkler_80"].idxmin()]
+N["best_w_it"], N["best_w80"] = w_mine["iteration"], float(w_mine["winkler_80"])
+others = res_cv10[res_cv10.chapter != CHAPTER].dropna(subset=["winkler_80"])
+N["best_ref_w_name"] = f"{others.loc[others['winkler_80'].idxmin(), 'model']} ({others.loc[others['winkler_80'].idxmin(), 'chapter']})"
+N["best_ref_w80"] = float(others["winkler_80"].min())
+N["w_dir"] = "lower" if N["best_w80"] < N["best_ref_w80"] else "higher"
+N["n_beat_sn"] = int((mine["mae"] < N["sn_mae"]).sum())
+N["n_beat_arima"] = int((mine["mae"] < N["arima_mae"]).sum())
+pct = lambda a, b: 100 * (1 - a / b)  # positive when a is lower than b
+N["gain_sn"], N["gain_arima"], N["gain_ets"] = pct(N["best_mae"], N["sn_mae"]), pct(N["best_mae"], N["arima_mae"]), pct(N["best_mae"], N["ets_mae"])
+N["s_best_it"] = res_single[res_single.chapter == CHAPTER].sort_values("mae")["iteration"].iloc[0]
+N["s_best_mae"] = float(res_single[res_single.chapter == CHAPTER]["mae"].min())
+N["single_agrees"] = "agrees" if N["s_best_it"] == N["best_it"] else "disagrees"
+N["v2_vs_v1"] = "higher" if N["gp2_mae"] > N["gp1_mae"] else "lower"
+N["v3_vs_v2"] = "lower" if N["gp3_mae"] < N["gp2_mae"] else "higher"
+```
+
+### Is the gap larger than its noise?
+
+Point forecasts are compared with `tsf.evaluation.paired_compare` on the per-window MAE. Intervals are compared the same way on the per-window Winkler score at 80%: the mean difference over the 10 windows against its standard error. Below two standard errors the two forecasts are not distinguishable on this evidence.
+
+```{python}
+#| label: tbl-noise
+#| tbl-cap: "Paired per-window comparisons over the 10 windows of single-h48-cv10 (first minus second; negative means the first is better). |t| below 2: not distinguishable."
+#| output: asis
+def window_winkler(frame, level=80):
+    f = frame.select("unique_id", "cutoff", "y", "y_hat", f"y_hat-lo-{level}", f"y_hat-hi-{level}")
+    return evaluate(f, metrics=[winkler_score], models=["y_hat"], level=[level]).select("cutoff", pl.col("y_hat").alias("w"))
+
+
+def paired_winkler(a, b):
+    j = window_winkler(a).join(window_winkler(b), on="cutoff", suffix="_b")
+    d = (j["w"] - j["w_b"]).to_numpy()
+    se = d.std(ddof=1) / np.sqrt(len(d))
+    t = d.mean() / se
+    return dict(mean_diff=d.mean(), se=se, t=t, a_wins=int((d < 0).sum()), n=len(d),
+                verdict="not distinguishable" if abs(t) < 2 else ("a better" if t < 0 else "b better"))
+
+
+mine_fc = {c: tracking.forecast_frame(cv, c) for c in COLS}
+refs = {"weekly seasonal naive": logged(B, "v2-weekly-s336"), "ETS v4": ets_fc, "ARIMA v4": arima_fc}
+if N["reg_it"] != "none":
+    refs[f"regression {N['reg_it']}"] = logged("06-regression", N["reg_it"])
+pairs = [(f"GP {N['best_gp']}", mine_fc[best_gp], name, f) for name, f in refs.items() if f is not None and name != f"regression {N['reg_it']}"]
+pairs += [("BLR v4", mine_fc["blr"], name, f) for name, f in refs.items() if f is not None]
+pairs += [("BLR v4", mine_fc["blr"], f"GP {N['best_gp']}", mine_fc[best_gp]),
+          ("GP v3", mine_fc["gp3"], "GP v1", mine_fc["gp1"])]
+noise_rows = []
+for an, a, bn, b in pairs:
+    pm = paired_compare(a, b)
+    row = dict(first=an, second=bn, mae_diff=pm["mean_diff"], mae_t=pm["t"], mae_verdict=pm["verdict"])
+    if "y_hat-lo-80" in b.columns:
+        pw = paired_winkler(a, b)
+        row.update(w80_diff=pw["mean_diff"], w80_t=pw["t"], w80_verdict=pw["verdict"])
+    noise_rows.append(row)
+noise_tbl = pd.DataFrame(noise_rows)
+print(md(noise_tbl, index=False, floatfmt=".3f"))
+
+
+def nz(first, second, col):
+    r = noise_tbl[(noise_tbl["first"] == first) & (noise_tbl["second"] == second)]
+    return r[col].iloc[0] if len(r) and col in r else float("nan")
+
+
+G = f"GP {N['best_gp']}"
+for key, (a, b) in {"gp_arima": (G, "ARIMA v4"), "gp_ets": (G, "ETS v4"), "gp_sn": (G, "weekly seasonal naive"),
+                    "blr_arima": ("BLR v4", "ARIMA v4"), "blr_ets": ("BLR v4", "ETS v4"), "blr_sn": ("BLR v4", "weekly seasonal naive"),
+                    "blr_gp": ("BLR v4", G), "blr_reg": ("BLR v4", f"regression {N['reg_it']}"), "v3_v1": ("GP v3", "GP v1")}.items():
+    for c in ("mae_diff", "mae_t", "mae_verdict", "w80_diff", "w80_t", "w80_verdict"):
+        N[f"{key}_{c}"] = nz(a, b, c)
+```
+
+```{python}
+#| label: words
+def phrase(key, metric, a, b):
+    v, t = N[f"{key}_{metric}_verdict"], abs(N[f"{key}_{metric}_t"])
+    if v == "not distinguishable":
+        return f"not distinguishable (|t| = {t:.1f})"
+    return f"{a if v == 'a better' else b} better (|t| = {t:.1f})"
+
+
+G = f"GP {N['best_gp'][:2]}"
+for key, a, b in [("gp_sn", G, "seasonal naive"), ("blr_sn", "BLR", "seasonal naive"), ("gp_ets", G, "ETS"),
+                  ("gp_arima", G, "ARIMA"), ("blr_ets", "BLR", "ETS"), ("blr_arima", "BLR", "ARIMA"),
+                  ("blr_gp", "BLR", G), ("blr_reg", "BLR", "regression"), ("v3_v1", "v3", "v1")]:
+    N[f"p_{key}_mae"] = phrase(key, "mae", a, b)
+    N[f"p_{key}_w80"] = phrase(key, "w80", a, b) if isinstance(N[f"{key}_w80_verdict"], str) else "-"
+N["cov80_lo"], N["cov80_hi"] = float(mine["coverage_80"].min()), float(mine["coverage_80"].max())
+N["cov95_lo"], N["cov95_hi"] = float(mine["coverage_95"].min()), float(mine["coverage_95"].max())
+N["cov95_text"] = "below" if N["cov95_hi"] < 0.95 else "around"
+N["single_v1_v2"] = ("v1 and v2 give the same forecast on that day: v2's extra components were switched off."
+                     if abs(N["s_gp1_mae"] - N["s_gp2_mae"]) < 1e-4 else "")
+N["s_ours_vs_sn"] = "worse" if N["s_best_mae"] > N["s_sn_mae"] else "better"
+N["sec_ratio"] = N["sec"]["gp3"] / N["sec"]["gp1"]
+N["best_gp_sec"] = N["sec"][best_gp]
+N["sn_mae_any_dist"] = any(N[f"{k}_mae_verdict"] != "not distinguishable" for k in ("gp_sn", "blr_sn"))
+N["sn_head"] = ("but the MAE gap to the weekly seasonal naive is within its noise" if not N["sn_mae_any_dist"]
+                else "and the MAE gap to the weekly seasonal naive is larger than its noise")
+N["arima_head"] = ("ARIMA keeps a small, measurable edge on points" if N["blr_arima_mae_verdict"] == "b better"
+                   else "No Bayesian variant is distinguishable from ARIMA on points")
+```
+
+- **Lower MAE than the weekly seasonal naive, `{python} N['sn_head']`.** `{python} N['n_beat_sn']` of 4 variants have a lower MAE than the weekly seasonal naive (`{python} f"{N['sn_mae']:.3f}"`). The best is `{python} N['best_it']`, MAE `{python} f"{N['best_mae']:.3f}"` (`{python} f"{N['gain_sn']:.0f}"`% lower). Paired check: BLR against the seasonal naive is `{python} N['p_blr_sn_mae']`, the best GP `{python} N['p_gp_sn_mae']`. On the interval score the gain is clearer: Winkler 80% BLR against seasonal naive `{python} N['p_blr_sn_w80']`, best GP `{python} N['p_gp_sn_w80']`.
+- **Level with ETS and ARIMA, not better.** Best ETS MAE `{python} f"{N['ets_mae']:.3f}"`, best ARIMA `{python} f"{N['arima_mae']:.3f}"`, best GP `{python} f"{N['best_gp_mae']:.3f}"` (`{python} N['best_gp']`), BLR `{python} f"{N['blr_mae']:.3f}"`. `{python} N['arima_head']`: BLR against ARIMA is `{python} N['p_blr_arima_mae']`, the best GP against ARIMA `{python} N['p_gp_arima_mae']`. Against ETS: BLR `{python} N['p_blr_ets_mae']`, GP `{python} N['p_gp_ets_mae']`.
+- **Intervals as good as the classical ones, with the same miscalibration.** The 80% intervals of the four variants cover `{python} f"{N['cov80_lo']:.3f}"` to `{python} f"{N['cov80_hi']:.3f}"` of points, the 95% intervals `{python} f"{N['cov95_lo']:.3f}"` to `{python} f"{N['cov95_hi']:.3f}"`, `{python} N['cov95_text']` nominal. The best Winkler 80% score here is `{python} f"{N['best_w80']:.3f}"` (`{python} N['best_w_it']`), `{python} N['w_dir']` than the best reference, `{python} N['best_ref_w_name']` (`{python} f"{N['best_ref_w80']:.3f}"`). The paired checks on Winkler 80%: BLR against ETS `{python} N['p_blr_ets_w80']`, against ARIMA `{python} N['p_blr_arima_w80']`; best GP against ARIMA `{python} N['p_gp_arima_w80']`. Our reading (an interpretation, consistent with the diagnostics above): a principled posterior does not buy better intervals when its likelihood (Gaussian, constant variance, independent) is wrong in the same way as the classical models' assumptions.
+- **A richer kernel did not help.** v2 (locally periodic + level, two weeks) has `{python} N['v2_vs_v1']` MAE than the plain periodic v1 (`{python} f"{N['gp2_mae']:.3f}"` against `{python} f"{N['gp1_mae']:.3f}"`). Four weeks (v3, `{python} f"{N['gp3_mae']:.3f}"`) against v1: `{python} N['p_v3_v1_mae']` on MAE and `{python} N['p_v3_v1_w80']` on Winkler 80%, at `{python} f"{N['sec_ratio']:.0f}"` times the fit time.
+- **The GP and the Bayesian regression are interchangeable here.** BLR against the best GP: `{python} N['p_blr_gp_mae']` on MAE, `{python} N['p_blr_gp_w80']` on Winkler 80%. BLR fits the 10 windows in `{python} f"{N['sec']['blr']:.2f}"` s, the best GP in `{python} f"{N['best_gp_sec']:.1f}"` s. Both encode "a fixed daily shape plus noise"; the GP's flexibility is not used on this data. The best GP was chosen on the same 10 windows it is scored on, which flatters it slightly.
+- **Against its frequentist cousin.** BLR against the best regression of chapter 06 (`{python} N['reg_it']`, MAE `{python} f"{N['reg_mae']:.3f}"`): `{python} N['p_blr_reg_mae']`. The two differ in training window (4 against 16 weeks) and features as well as in the prior, so this does not isolate the effect of the prior.
+- **The single test day says something else again.** On `single-h48` the weekly seasonal naive has MAE `{python} f"{N['s_sn_mae']:.3f}"`, and the best Bayesian variant (`{python} N['s_best_it']`, `{python} f"{N['s_best_mae']:.3f}"`) is `{python} N['s_ours_vs_sn']`. `{python} N['single_v1_v2']` One day is not evidence; use the 10-window table.
+
+## Takeaways
+
+- **A Bayesian forecast is a distribution by construction.** The posterior predictive combines parameter and observation uncertainty. On this household observation noise is `{python} f"{N['gp1_noise_share']:.0f}"`% of the GP's predictive variance (`{python} f"{N['blr_noise_share']:.0f}"`% for the Bayesian regression), so the interval width is set by the noise model, not by how well the daily shape is known.
+- **Kernels are priors, and a good prior is needed for the fit to work.** The marginal likelihood peaks at a period of `{python} N['profile_best']` half hours, but the optimiser started from 4 values (and from 10 random restarts) found it `{python} N['n_free_48']` times. Fix what you know (the daily period) and check learned hyperparameters for values at their bounds.
+- **Points: on a par with ETS and ARIMA.** The best Bayesian variant has MAE `{python} f"{N['best_mae']:.3f}"`, against `{python} f"{N['arima_mae']:.3f}"` for ARIMA (`{python} N['p_blr_arima_mae']` for BLR) and `{python} f"{N['ets_mae']:.3f}"` for ETS.
+- **Intervals: not better calibrated than the classical ones.** 80% coverage is `{python} f"{N['cov80_lo']:.2f}"` to `{python} f"{N['cov80_hi']:.2f}"` overall but `{python} f"{N['gp_cov_min']:.2f}"` to `{python} f"{N['gp_cov_max']:.2f}"` by time of day for the best GP, and `{python} f"{N['neg_lo80']:.0f}"`% of its lower 80% bounds are negative. The Gaussian, constant-variance, independent likelihood is the weak point: the training residuals have lag 1 autocorrelation `{python} f"{N['acf1_blr']:.2f}"`.
+- **Cost: exact GPs only fit short windows.** Fit time grew from `{python} f"{N['cost_1w']:.1f}"` s (one week) to `{python} f"{N['cost_6w']:.1f}"` s (six weeks) per window, and four weeks did not beat two (`{python} N['p_v3_v1_mae']`). The conjugate Bayesian regression gives the same accuracy in milliseconds.
+- **When to use it:** when you need a full predictive distribution from a small amount of data and a structure you can state as a prior (cycles, smoothness), or as a component of a larger probabilistic system. For this kind of series, start with the conjugate Bayesian regression; move to a GP when the structure is not easy to write as features, and change the likelihood (transform, heteroscedastic noise) before adding kernel terms.
+
+## Exercises
+
+1. Add a weekly periodic component (`ConstantKernel * ExpSineSquared(periodicity=336)`) to v3. How much does the fit time grow, and does the learned weekly amplitude end at its lower bound?
+2. Fit the GP to $\log(1 + y)$ and transform the predictive quantiles back with $e^q - 1$. How do the negative lower bounds, the coverage by time of day and the Winkler score change?
+3. Give the Bayesian regression a separate noise variance per four-hour block (fit one $\sigma^2$ per block from the residuals). Does the coverage table flatten?
+4. Replace the single best $\lambda$ of the Bayesian regression by a weighted average of the predictives over the $\lambda$ grid, with weights proportional to the evidence. This integrates over a hyperparameter instead of fixing it. Do the intervals widen?
+5. Let the GP learn the period starting from 47. Does it stay at 48 over the 10 windows?
+
+## Further reading
+
+- Rasmussen & Williams, [*Gaussian Processes for Machine Learning*](https://gaussianprocess.org/gpml/) (2006, free online), chapters 2 (regression), 4 (kernels) and 5 (marginal likelihood).
+- Roberts, Osborne, Ebden, Reece, Gibson & Aigrain, [Gaussian processes for time-series modelling](https://doi.org/10.1098/rsta.2011.0550), *Phil. Trans. R. Soc. A* (2013).
+- Duvenaud, [The kernel cookbook](https://www.cs.toronto.edu/~duvenaud/cookbook/): how sums and products of kernels shape the prior.
+- Bishop, *Pattern Recognition and Machine Learning* (2006), chapter 3 (Bayesian linear regression and the evidence) and chapter 6 (Gaussian processes).
+- scikit-learn user guide, [Gaussian processes](https://scikit-learn.org/stable/modules/gaussian_process.html).
+- Hyndman & Athanasopoulos, [*Forecasting: Principles and Practice* (3rd ed.), prediction intervals](https://otexts.com/fpp3/prediction-intervals.html).

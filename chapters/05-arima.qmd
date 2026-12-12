@@ -10,6 +10,7 @@ title: "ARIMA and seasonal ARIMA"
 
 ```{python}
 #| label: setup
+#| output: asis
 import time
 import warnings
 
@@ -148,6 +149,7 @@ N["kpss_orig"], N["kpss_d1"] = tests["kpss_stat"].iloc[0], tests["kpss_stat"].il
 ```{python}
 #| label: tbl-stationarity
 #| tbl-cap: "Stationarity tests on the default series and four differenced versions. KPSS p-values are clipped by the tables to the range 0.01 to 0.10."
+#| output: asis
 print(tests.to_markdown(index=False, floatfmt=".3f"))
 ```
 
@@ -189,6 +191,7 @@ plot_acf_pacf(d48, nlags=3 * M, title_acf="ACF of the daily difference", title_p
 ```{python}
 #| label: window-check
 #| tbl-cap: "One ARIMA(2,0,1)(1,1,1)[48] fit and forecast of the test day with different training windows."
+#| output: asis
 cand = ARIMA(order=(2, 0, 1), seasonal_order=(1, 1, 1), season_length=M, alias="cand")
 rows = []
 for weeks in (2, 4, 8, 16):
@@ -246,6 +249,7 @@ N["n_failures"] = len(run_single.failures) + len(run_cv10.failures)
 ```{python}
 #| label: coefficients
 #| tbl-cap: "Estimated coefficients of ARIMA(2,0,1)(1,1,1)[48] (variant v3) fitted on the latest 8 weeks."
+#| output: asis
 def fit_model(estimator, data=None):
     sf = StatsForecast(models=[estimator], freq=config.FREQ)
     sf.fit(df=series.tail(WINDOW) if data is None else data)
@@ -270,6 +274,7 @@ N["gamma_equiv"] = 1 + N["sma1"]
 ```{python}
 #| label: failure-demo
 #| tbl-cap: "Two specifications that look reasonable but misbehave on this data. Neither is logged to MLflow."
+#| output: asis
 bad = ARIMA(order=(1, 0, 3), seasonal_order=(1, 1, 1), season_length=M, alias="bad")
 m_bad = fit_model(bad)
 cv_bad = StatsForecast(models=[bad], freq=config.FREQ).cross_validation(
@@ -322,6 +327,7 @@ N["auto_D"] = int(orders.D.iloc[0])
 ```{python}
 #| label: tbl-auto-orders
 #| tbl-cap: "Orders chosen by the two AutoARIMA searches on the latest 8 weeks, and their AICc. AICc is only comparable between models with the same d and D."
+#| output: asis
 print(md(orders, index=False, floatfmt=".1f"))
 ```
 
@@ -352,12 +358,14 @@ res_cv10_all = tracking.latest_runs("single-h48-cv10").select("chapter", "iterat
 ```{python}
 #| label: tbl-results-single
 #| tbl-cap: "ARIMA variants with reference models on the single test day (single-h48), sorted by MAE."
+#| output: asis
 print(res_single.to_markdown(index=False, floatfmt=".3f"))
 ```
 
 ```{python}
 #| label: tbl-results-cv10
 #| tbl-cap: "The same models averaged over 10 daily windows (single-h48-cv10), sorted by MAE. fit_seconds is the total for 10 windows."
+#| output: asis
 print(res_cv10.to_markdown(index=False, floatfmt=".3f"))
 ```
 
@@ -390,10 +398,37 @@ N["s_sn_mae"] = get(res_single, B, "v2-weekly-s336", "mae")
 N["s_loss"] = 100 * (N["s_best_mae"] / N["s_sn_mae"] - 1)
 ```
 
+```{python}
+#| label: tbl-noise
+#| tbl-cap: "Paired check over the 10 windows: mean per-window MAE difference (best ARIMA minus the reference, negative means ARIMA is better), its standard error, and how many windows ARIMA wins."
+#| output: asis
+def window_mae(chapter, iteration, protocol="single-h48-cv10"):
+    """Per-window MAE of one logged run, ordered by cutoff."""
+    run = tracking.latest_runs(protocol, chapter=chapter).filter(pl.col("iteration") == iteration)
+    fc = tracking.load_forecasts(run["run_id"][0])
+    return fc.group_by("cutoff").agg(mae=(pl.col("y") - pl.col("y_hat")).abs().mean()).sort("cutoff")["mae"].to_numpy()
+
+
+assert N["best_it"] == "v4-sarima-200-011-s48" and N["extra_terms"] > 0  # the text names v4 as best and v3 as worse
+best_w = window_mae(A, N["best_it"])
+REFS = {"sn": (B, "v2-weekly-s336"), "ets": (E, "v4-ana-s48"), "v3": (A, "v3-sarima-201-111-s48")}
+noise = []
+for key, (ch, it) in REFS.items():
+    d = best_w - window_mae(ch, it)
+    se = d.std(ddof=1) / np.sqrt(len(d))
+    N[f"t_{key}"], N[f"wins_{key}"] = abs(d.mean()) / se, int((d < 0).sum())
+    N[f"verdict_{key}"] = "larger than its noise" if N[f"t_{key}"] >= 2 else "within its noise (less than two standard errors)"
+    noise.append(dict(reference=f"{ch} {it}", mean_diff=d.mean(), std_error=se, t=d.mean() / se,
+                      arima_wins=f"{int((d < 0).sum())} of {len(d)}"))
+N["n_win"] = len(d)
+print(pd.DataFrame(noise).to_markdown(index=False, floatfmt=".4f"))
+```
+
 - **Seasonal differencing is what matters.** Without it, AR(2) and ARIMA(2,1,2) reach MAE `{python} f"{N['v1_mae']:.3f}"` and `{python} f"{N['v2_mae']:.3f}"` over 10 windows: better than the flat-forecast ETS models (`{python} f"{N['ets_flat_mae']:.3f}"`) but worse than the historic average from the baselines chapter (`{python} f"{N['ha_mae']:.3f}"`). The seasonal models in the ARIMA family score `{python} f"{N['v4_mae']:.3f}"` (v4) to `{python} f"{N['v3_mae']:.3f}"` (v3), about `{python} f"{100 * N['v4_mae'] / N['v1_mae']:.0f}"`% of the non-seasonal error.
-- **The best variant is `{python} N['best_it']`**: MAE `{python} f"{N['best_mae']:.3f}"`, RMSE `{python} f"{N['best_rmse']:.3f}"`. That is `{python} f"{N['gain_sn']:.0f}"`% lower MAE than the weekly seasonal naive (`{python} f"{N['sn_mae']:.3f}"`).
+- **The best variant is `{python} N['best_it']`**: MAE `{python} f"{N['best_mae']:.3f}"`, RMSE `{python} f"{N['best_rmse']:.3f}"`. That is `{python} f"{N['gain_sn']:.0f}"`% lower MAE than the weekly seasonal naive (`{python} f"{N['sn_mae']:.3f}"`). It was chosen as the best of six variants on the same windows, which flatters it slightly.
 - **ARIMA edges out ETS, narrowly.** Against the best ETS model (MAE `{python} f"{N['ets_mae']:.3f}"`) the gain is `{python} f"{N['gain_ets']:.0f}"`% in MAE and `{python} f"{N['gain_ets_rmse']:.0f}"`% in RMSE. Both are seasonal smoothing models in disguise (see the coefficient section), so a small gap is expected.
-- **Extra terms did not help.** The richer model v3 (two more terms) has MAE `{python} f"{N['extra_terms']:.1f}"`% higher than the simple v4. Its total fit time was `{python} f"{N['v3_s']:.0f}"` s against `{python} f"{N['v4_s']:.0f}"` s for v4, so more terms did not mean a slower fit here: optimiser iterations, not term count, drove the cost. Start with the simplest seasonal specification.
+- **Noise check (@tbl-noise).** Against the weekly seasonal naive the MAE gain is `{python} N['verdict_sn']` (`{python} f"{N['t_sn']:.1f}"` standard errors, ARIMA wins `{python} N['wins_sn']` of `{python} N['n_win']` windows). Against the best ETS the gain is small but `{python} N['verdict_ets']` (`{python} f"{N['t_ets']:.1f}"` standard errors, `{python} N['wins_ets']` of `{python} N['n_win']` windows): the per-window errors of the two models move together, so a small average gap can still be consistent.
+- **Extra terms did not help.** The richer model v3 (two more terms) has MAE `{python} f"{N['extra_terms']:.1f}"`% higher than the simple v4 (the difference is `{python} N['verdict_v3']`; either way the extra terms did not improve the forecast). Its total fit time was `{python} f"{N['v3_s']:.0f}"` s against `{python} f"{N['v4_s']:.0f}"` s for v4, so more terms did not mean a slower fit here: optimiser iterations, not term count, drove the cost. Start with the simplest seasonal specification.
 - **Automatic search lost, and cost more.** Default AutoARIMA (v5, MAE `{python} f"{N['v5_mae']:.3f}"`) chose no seasonal differencing and scores worse than the daily seasonal naive (`{python} f"{N['sn_daily_mae']:.3f}"`). With $D=1$ forced (v6, `{python} f"{N['v6_mae']:.3f}"`) it still trails the hand-picked models, and takes `{python} f"{N['v6_s']:.0f}"` s against `{python} f"{N['v4_s']:.0f}"` s for v4.
 - **The single-day ranking differs again.** On the one test day the best ARIMA (MAE `{python} f"{N['s_best_mae']:.3f}"`) is `{python} f"{N['s_loss']:.0f}"`% worse than the weekly seasonal naive (`{python} f"{N['s_sn_mae']:.3f}"`); over 10 windows it is better. Another reminder to decide on `single-h48-cv10`.
 - **Intervals:** the best variant's nominal 80% intervals covered `{python} f"{100 * N['best_cov']:.0f}"`% of points over 10 windows, close to nominal.
@@ -425,22 +460,23 @@ plot_residuals_diagnostic(residuals=resid, time=series["ds"].to_numpy()[-len(res
 ```{python}
 #| label: tbl-ljungbox
 #| tbl-cap: "Ljung-Box test on the residuals of v4, with degrees of freedom reduced by the 3 estimated ARMA parameters."
+#| output: asis
 print(lb.reset_index().to_markdown(index=False, floatfmt=".4g"))
 ```
 
 - **The short-term autocorrelation is gone.** Lag 1 autocorrelation of the residuals is `{python} N['acf1']`, against 0.48 for the seasonal naive and ETS residuals. Lag 48 is `{python} N['acf48']`. This is the improvement ARIMA was meant to deliver.
 - **The test is mostly satisfied.** Ljung-Box p-values are `{python} f"{N['lb10']:.3f}"` at 10 lags (a mild rejection) and `{python} f"{N['lb48']:.2f}"` at 48 lags (no rejection). With `{python} N['res_n']` residuals even small leftover structure is detectable, and the 10-lag result is not large.
-- **What is left:** the errors are not explained by temperature, holidays or the weekly cycle. The regression chapter adds temperature, and dynamic regression combines it with ARIMA errors.
+- **What is left:** the errors are not explained by temperature, holidays or the weekly cycle. The regression chapter tests temperature (it did not lower the 10-window error there) and dynamic regression (Fourier terms with ARIMA errors, which did not beat this model).
 - **Caveat:** these residuals are in-sample, one step ahead, on the training window. The forecast errors in the table above are 1 to 48 steps ahead on unseen days.
 
 ## Takeaways
 
 - ARIMA fixes what ETS and the baselines left behind: short-term autocorrelation. Lag 1 autocorrelation of the residuals falls from 0.48 to `{python} N['acf1']`.
-- **The seasonal difference does the heavy lifting.** Non-seasonal ARIMA scores MAE about `{python} f"{N['v1_mae']:.2f}"`; seasonal variants score `{python} f"{N['v4_mae']:.2f}"` to `{python} f"{N['v3_mae']:.2f}"`.
-- The best ARIMA beats the best ETS by only `{python} f"{N['gain_ets']:.0f}"`% in MAE. Seasonal ARIMA with $\Theta_1 \approx -1$ is a close relative of seasonal exponential smoothing.
+- **The seasonal difference does the heavy lifting.** Non-seasonal ARIMA scores MAE about `{python} f"{N['v1_mae']:.2f}"`; seasonal variants score `{python} f"{N['v4_mae']:.3f}"` to `{python} f"{N['v3_mae']:.3f}"`.
+- The best ARIMA beats the best ETS by only `{python} f"{N['gain_ets']:.0f}"`% in MAE, a gap `{python} N['verdict_ets']` (ARIMA wins `{python} N['wins_ets']` of `{python} N['n_win']` windows). Seasonal ARIMA with $\Theta_1 \approx -1$ is a close relative of seasonal exponential smoothing.
 - **Do not trust automation here.** `nsdiffs` advised no seasonal difference, AutoARIMA followed it and lost, and AICc cannot compare models with different differencing. Choose $D$ from the forecast results, not from the test.
 - **Check the fit, not just the forecast.** One specification returned a NaN likelihood and still produced a competitive-looking MAE.
-- Keep the seasonal period at 48 and the training window short (8 weeks). Fit cost rises quickly with the period and the window length (66 to 80 seconds per fit at period 336, against about 5 seconds at period 48).
+- Keep the seasonal period at 48 and the training window short (8 weeks). Fit cost rises quickly with the period and the window length (`{python} f"{N['w8_s']:.0f}"` to `{python} f"{N['w16_s']:.0f}"` seconds per fit at period 336, against about `{python} f"{N['win8_s']:.0f}"` seconds at period 48).
 - In practice: start from $(2,0,0)(0,1,1)_{m}$ for strongly seasonal series with one cycle, look at the residual ACF, and add terms only if it shows structure.
 
 ## Exercises

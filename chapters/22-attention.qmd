@@ -1,0 +1,798 @@
+---
+title: "Attention and transformers"
+---
+
+## Why this chapter
+
+- Chapter 21 built recurrent networks that read a week of half hours one step at a time and squeeze it into one hidden state. Whatever the forecast needs about "the same time last Tuesday" has to survive 336 updates of that state.
+- **Attention** removes that squeeze: at every forecast step the model looks back at all the encoded input positions and takes a weighted average of them, with weights it computes on the fly. Attention is also the building block of the **transformer**, the architecture behind most recent sequence models.
+- The questions of this chapter: how does attention work (additive, dot-product, scaled, multi-head, self-attention), how do transformers for time series (PatchTST, the Temporal Fusion Transformer) use it, and does any of it beat ETS, ARIMA and the earlier networks on our household? We also look inside a small hand-written model: when it forecasts tomorrow, does it look at the same time yesterday or last week?
+- Neural network basics (layers, losses, scaling, the `neuralforecast` workflow) are in chapter 20, recurrent cells and the LSTM in chapter 21. They are not repeated here.
+
+```{python}
+#| label: setup
+import logging
+import os
+import time
+import warnings
+
+import numpy as np
+import pandas as pd
+import plotly.graph_objects as go
+import polars as pl
+import torch
+import torch.nn.functional as F
+from neuralforecast import NeuralForecast
+from neuralforecast.models import TFT, PatchTST
+from plotly.subplots import make_subplots
+from torch import nn
+
+from tsf import config, tracking
+from tsf.cvrun import CVVariant, run_variants
+from tsf.data import load_series
+from tsf.evaluation import paired_compare, window_mae
+from tsf.plotting import setup_plotly
+torch.set_num_threads(config.TORCH_THREADS)  # fixed thread count: repeatable numbers between renders
+
+warnings.filterwarnings("ignore")
+for name in ("lightning", "lightning.pytorch", "lightning_fabric", "pytorch_lightning"):
+    logging.getLogger(name).setLevel(logging.ERROR)
+os.environ["MLFLOW_ENABLE_ARTIFACTS_PROGRESS_BAR"] = "false"
+setup_plotly()
+torch.manual_seed(config.SEED)
+CHAPTER = "22-attention"
+FAMILY = "deep-learning"
+LOG = True  # log the runs of this chapter to MLflow
+CV10, SINGLE = "single-h48-cv10", "single-h48"
+assert FAMILY in tracking.FAMILIES, "tsf.tracking.FAMILIES needs a 'deep-learning' family"
+N = {}  # numbers quoted in the text
+series = load_series()
+y_all = series["y"].to_numpy().astype(np.float32)
+
+
+def md(df, **kw):
+    """Markdown table with NaN shown as a dash (tabulate only treats None as missing)."""
+    return df.astype(object).where(df.notna(), None).to_markdown(missingval="-", **kw)
+```
+
+## Intuition
+
+- **The bottleneck.** An encoder-decoder network reads the input window (the encoder) and then writes the forecast (the decoder). In the plain version the decoder only receives the encoder's **final** state, a vector of a few dozen numbers. Imagine reading a week of meter readings and then having to forecast tomorrow from one sentence of notes.
+- **Looking back instead of remembering.** With attention the decoder keeps access to the notes taken at **every** input position. Before writing each forecast value it asks a question ("what was happening around 7 pm on similar days?"), scores every input position for how well it answers, and reads a weighted average of the positions that score highest.
+- **A soft lookup.** Think of a dictionary: a **query** is compared with every **key**, and the **value** stored under the best-matching key is returned. Attention does the same, but softly: every value is returned, weighted by how well its key matches the query. Because the weights are smooth functions of the inputs, the whole lookup can be learned by gradient descent.
+- **Transformers** drop the recurrent network altogether and let every position attend to every other position (self-attention), stacked in layers. Order then has to be added explicitly, because a weighted average does not care in which order its terms come.
+
+## The model in depth
+
+### The bottleneck of a fixed-size encoder state
+
+An encoder reads inputs $x_1, \dots, x_L$ and produces hidden states $h_1, \dots, h_L \in \mathbb{R}^{d}$, where $L$ is the input length and $d$ the hidden size. A decoder produces the forecasts $\hat y_{T+1}, \dots, \hat y_{T+H}$ for the $H$ steps after the forecast origin $T$, with decoder states $s_1, \dots, s_H$.
+
+- Without attention the decoder starts from $s_0 = h_L$ and sees nothing else of the input. All information about the window must pass through $d$ numbers (here $d = 32$ against $L = 336$ inputs), and through $L$ recurrent updates that each overwrite part of the state (chapter 21 shows how fast gradients through those updates fade).
+- With attention, decoder step $j$ also receives a **context vector** $c_j$ built from all of $h_1, \dots, h_L$.
+
+### Queries, keys, values, scores and weights
+
+Every form of attention has the same four steps. For one query vector $q$ and $L$ key-value pairs $(k_i, v_i)$:
+
+$$e_i = \operatorname{score}(q, k_i), \qquad \alpha_i = \frac{\exp(e_i)}{\sum_{l=1}^{L} \exp(e_l)}, \qquad c = \sum_{i=1}^{L} \alpha_i \, v_i .$$
+
+- $q$ (the **query**) describes what the current step is looking for, $k_i$ (the **key**) describes what position $i$ offers, and $v_i$ (the **value**) is what position $i$ hands over if chosen.
+- $e_i$ is the **score**, a real number. The **softmax** turns the scores into **attention weights** $\alpha_i \ge 0$ with $\sum_i \alpha_i = 1$.
+- $c$ is the **context vector**: a convex combination of the values. If one score is much larger than the rest, $c$ is close to that one value (a hard lookup). If all scores are equal, $c$ is the plain average.
+- In the encoder-decoder with attention, the query is the decoder state, $q = s_{j-1}$, and keys and values are both the encoder states, $k_i = v_i = h_i$.
+
+### Additive (Bahdanau) attention
+
+Bahdanau, Cho and Bengio (2015) score with a small one-hidden-layer network:
+
+$$e_{j,i} = w^\top \tanh\!\big(W_q \, s_{j-1} + W_k \, h_i + b\big) .$$
+
+- $W_q, W_k \in \mathbb{R}^{d_a \times d}$ project the query and the key into a common space of size $d_a$, $b \in \mathbb{R}^{d_a}$ is a bias, and $w \in \mathbb{R}^{d_a}$ maps the result to one number. All are learned.
+- $W_k h_i$ does not depend on the decoder step, so it is computed once per window; only $W_q s_{j-1}$ changes with $j$.
+- The decoder then uses $c_j$ next to its own input to update its state and produce $\hat y_{T+j}$.
+
+### Dot-product (Luong) attention
+
+Luong, Pham and Manning (2015) replace the network by a similarity:
+
+$$e_{j,i} = s_{j-1}^\top h_i \quad \text{(dot)}, \qquad e_{j,i} = s_{j-1}^\top W h_i \quad \text{(general)} ,$$
+
+with $W \in \mathbb{R}^{d \times d}$ learned. The dot form has no parameters and needs query and key of the same size. Dot products are matrix multiplications, which are much faster on modern hardware than the $\tanh$ network, and this is why the transformer uses them.
+
+### Scaled dot-product attention
+
+Stack $n$ queries as the rows of $Q \in \mathbb{R}^{n \times d_k}$, and the $L$ keys and values as $K \in \mathbb{R}^{L \times d_k}$ and $V \in \mathbb{R}^{L \times d_v}$. Vaswani and others (2017) define
+
+$$\operatorname{Attention}(Q, K, V) = \operatorname{softmax}\!\left(\frac{Q K^\top}{\sqrt{d_k}}\right) V ,$$
+
+where the softmax is applied to each row of the $n \times L$ score matrix, $d_k$ is the size of queries and keys and $d_v$ the size of values.
+
+- **Why divide by $\sqrt{d_k}$.** If the components of $q$ and $k$ are independent with mean 0 and variance 1, then $q^\top k = \sum_{m=1}^{d_k} q_m k_m$ has mean 0 and variance $d_k$. With $d_k = 64$ typical scores are about $\pm 8$, the softmax puts almost all weight on one position, and its gradient with respect to the other scores is close to zero. Dividing by $\sqrt{d_k}$ brings the variance back to 1.
+- **Masks.** Adding $-\infty$ to a score sets its weight to 0. A **causal mask** blocks position $i$ from attending to positions after $i$, which keeps the future out when a model reads a sequence that includes the forecast period.
+
+The next chunk checks both facts by simulation and checks that our one-line formula equals PyTorch's built-in [`scaled_dot_product_attention`](https://docs.pytorch.org/docs/stable/generated/torch.nn.functional.scaled_dot_product_attention.html).
+
+```{python}
+#| label: scaling-demo
+#| tbl-cap: "Dot products of random vectors with independent standard normal components (100,000 pairs per row). The variance grows like d_k; after scaling by the square root of d_k it stays near 1. The last two columns are the mean largest softmax weight over 336 positions, without and with scaling."
+#| output: asis
+gen = torch.Generator().manual_seed(config.SEED)
+rows = []
+for d_k in (4, 16, 64, 256):
+    q, k = torch.randn(100_000, d_k, generator=gen), torch.randn(100_000, d_k, generator=gen)
+    dots = (q * k).sum(1)
+    scores = torch.randn(200, 336, d_k, generator=gen) @ torch.randn(200, d_k, 1, generator=gen)
+    rows.append(dict(d_k=d_k, var_dot=dots.var().item(), var_scaled=(dots / d_k**0.5).var().item(),
+                     max_weight=F.softmax(scores.squeeze(-1), dim=1).max(1).values.mean().item(),
+                     max_weight_scaled=F.softmax(scores.squeeze(-1) / d_k**0.5, dim=1).max(1).values.mean().item()))
+scaling = pd.DataFrame(rows)
+assert np.allclose(scaling["var_dot"], scaling["d_k"], rtol=0.05) and np.allclose(scaling["var_scaled"], 1, atol=0.05)
+print(scaling.to_markdown(index=False, floatfmt=".3f"))
+
+# our formula against PyTorch's fused implementation, with and without a causal mask
+Qt, Kt, Vt = (torch.randn(2, 10, 8, generator=gen) for _ in range(3))
+manual = F.softmax(Qt @ Kt.transpose(1, 2) / 8**0.5, dim=-1) @ Vt
+assert torch.allclose(manual, F.scaled_dot_product_attention(Qt, Kt, Vt), atol=1e-5)
+mask = torch.triu(torch.full((10, 10), float("-inf")), 1)
+manual_c = F.softmax(Qt @ Kt.transpose(1, 2) / 8**0.5 + mask, dim=-1) @ Vt
+assert torch.allclose(manual_c, F.scaled_dot_product_attention(Qt, Kt, Vt, is_causal=True), atol=1e-5)
+N["maxw_64"], N["maxw_64_scaled"] = scaling.set_index("d_k").loc[64, ["max_weight", "max_weight_scaled"]]
+```
+
+- With $d_k = 64$ and no scaling, the largest of 336 softmax weights is `{python} f"{N['maxw_64']:.2f}"` on average: the attention is almost a hard pick. With scaling it is `{python} f"{N['maxw_64_scaled']:.2f}"`, so many positions keep a share of the weight and of the gradient.
+- The manual formula matches PyTorch's fused function to $10^{-5}$, with and without a causal mask (asserted).
+
+### Multi-head attention
+
+One attention computes one weighted average, so it can follow one kind of relation at a time. **Multi-head** attention runs $M$ attentions in parallel on different learned projections and concatenates the results:
+
+$$\operatorname{head}_m = \operatorname{Attention}\big(Q W_m^{Q},\, K W_m^{K},\, V W_m^{V}\big), \qquad \operatorname{MultiHead}(Q, K, V) = \big[\operatorname{head}_1, \dots, \operatorname{head}_M\big] \, W^{O} .$$
+
+- $W_m^Q, W_m^K \in \mathbb{R}^{d \times d_k}$ and $W_m^V \in \mathbb{R}^{d \times d_v}$ are the projections of head $m$, usually with $d_k = d_v = d / M$ so the total cost equals one full-size head. $W^O \in \mathbb{R}^{M d_v \times d}$ mixes the heads back to size $d$.
+- One head might track the same time of day, another the last few hours. Nothing forces that split; it is whatever training finds useful.
+
+### Self-attention and positional information
+
+- In **self-attention** queries, keys and values all come from the same sequence: $Q = X W^Q$, $K = X W^K$, $V = X W^V$, where row $i$ of $X$ is the representation of position $i$. Every position builds its new representation from all the others in one step, so the path between two positions 336 steps apart has length 1, not 336 as in a recurrent network.
+- The cost is a score matrix of size $L \times L$: memory and time grow with $L^2$. For a week of half hours that is $336^2 \approx 113{,}000$ scores per head and layer.
+- **Self-attention ignores order.** Permuting the input rows permutes the output rows in the same way and changes nothing else (the next chunk checks this). A model that should know that position 288 is "the same time yesterday" needs the position added to its input. The original transformer adds a fixed **sinusoidal encoding**
+
+$$\operatorname{PE}(p, 2m) = \sin\!\big(p / 10000^{2m/d}\big), \qquad \operatorname{PE}(p, 2m+1) = \cos\!\big(p / 10000^{2m/d}\big),$$
+
+  where $p$ is the position and $m$ indexes pairs of the $d$ embedding dimensions. Many time series models instead **learn** one embedding vector per position, or add calendar features (hour of day, day of week), which give the model positions that mean the same thing in every window.
+
+```{python}
+#| label: permutation-check
+# self-attention without positional information is permutation-equivariant
+Xs = torch.randn(1, 12, 8, generator=gen)
+Wq, Wk, Wv = (torch.randn(8, 8, generator=gen) for _ in range(3))
+self_attn = lambda X: F.scaled_dot_product_attention(X @ Wq, X @ Wk, X @ Wv)
+perm = torch.randperm(12, generator=gen)
+assert torch.allclose(self_attn(Xs)[:, perm], self_attn(Xs[:, perm]), atol=1e-5)
+```
+
+### Transformers for time series
+
+A transformer **encoder layer** is self-attention followed by a small feed-forward network applied to each position, each wrapped in a residual connection and a normalisation layer. Two designs used below show how time series models adapt it.
+
+- **PatchTST** (Nie and others, 2023) cuts the input window into **patches** of $P$ consecutive values with stride $S$, giving $\lfloor (L - P)/S \rfloor + 1$ patches (the implementation adds one more by padding the end). Each patch is linearly embedded into one token, a learned position embedding is added, and a transformer encoder runs self-attention over the patch tokens. A linear head maps all tokens to the $H$ forecasts.
+  - Patching shortens the sequence, so the $L^2$ cost falls by a factor of about $S^2$, and each token carries local shape (a ramp, a peak) instead of one noisy reading.
+  - **Channel independence:** each series is modelled separately with shared weights. PatchTST takes no exogenous inputs.
+  - **RevIN** (reversible instance normalisation) subtracts each window's mean and divides by its standard deviation before the network, and undoes it on the output, so the network sees windows on a common scale.
+- **The Temporal Fusion Transformer, TFT** (Lim and others, 2021) is a hybrid. **Variable selection networks** learn a weight per input variable, an **LSTM encoder-decoder** handles local order (so no positional encoding is needed), and one layer of **interpretable multi-head attention** with a causal mask looks back over the encoded sequence of $L + H$ positions. Its heads share one value projection, $\operatorname{head}_m = \operatorname{Attention}(Q W_m^Q, K W_m^K, V W^V)$, and are averaged instead of concatenated. The average of the head weights is then a single set of weights over positions that can be read directly, which we do below.
+- Other designs (Informer, Autoformer, FEDformer) change the attention to make long inputs cheaper. Zeng and others (2023) showed that a simple linear model (DLinear) outperformed several of them on standard long-horizon benchmarks, which is a reason to compare any transformer with simple references, as we do.
+
+## Assumptions and failure modes
+
+- **Attention weights are not explanations.** In the encoder-decoder below, the weights are over encoder **states** $h_i$, and $h_i$ summarises everything up to position $i$, not just the reading at $i$. A high weight at position $i$ means "the state at $i$ was useful", not "the reading at $i$ caused the forecast". Jain and Wallace (2019) showed that quite different weight patterns can give the same predictions.
+- **Data hunger.** A transformer has no built-in notion of seasonality or locality. It must learn from data that the same time yesterday matters. One household gives one year of training windows here, which is small for a model with tens of thousands of weights.
+- **Cost grows with $L^2$** in self-attention, and with $L \times H$ in encoder-decoder attention. Long inputs must be patched, shortened or attended to sparsely.
+- **Training noise.** Results depend on the seed, the learning rate and the number of steps. We fix all of them and run each model once, so differences of a few percent between networks may be within what a different seed would produce (not measured here; see the exercises).
+- **Scaling.** Each window is normalised before it enters the network (below). Without that, the absolute level of consumption would dominate the loss.
+
+## Implementation
+
+### A hand-written LSTM encoder-decoder with additive attention
+
+This is the model of the old notebook, rewritten in plain PyTorch so that every line of the equations above is visible. It builds on the LSTM of chapter 21.
+
+- **Encoder:** an [`nn.LSTM`](https://docs.pytorch.org/docs/stable/generated/torch.nn.LSTM.html) with hidden size 32 reads the last $L = 336$ half hours (one week). Each input step carries the standardised reading and four calendar features (sine and cosine of the half hour of the day and of the day of the week), so encoder states know where in the day and week they are.
+- **Decoder:** an [`nn.LSTMCell`](https://docs.pytorch.org/docs/stable/generated/torch.nn.LSTMCell.html) starts from the encoder's final state. At step $j$ it computes the additive attention of $s_{j-1}$ over the 336 encoder states, then updates its state from the previous value, the calendar features of the target half hour and the context $c_j$. A linear layer maps $[s_j, c_j]$ to $\hat y_{T+j}$.
+- **Feeding back:** the decoder's input "previous value" is its own previous forecast at prediction time. During training it is the true value with probability 0.5 per step (**teacher forcing**), the setting of the old notebook.
+- **Scaling:** each window is standardised with the mean and standard deviation of its 336 inputs, and forecasts are transformed back. The loss is the MAE on the standardised scale.
+
+```{python}
+#| label: hand-model
+L, H = config.WEEK_LENGTH, config.H
+HAND = dict(hidden=32, steps=600, batch=64, lr=3e-3, teacher_prob=0.5, train_weeks=52)
+N_CAL = 4
+
+
+def calendar(ds):
+    """Sine and cosine of the half hour of the day and of the day of the week (known in advance)."""
+    hh = (ds.dt.hour() * 2 + ds.dt.minute() // 30).to_numpy() / config.SEASON_LENGTH * 2 * np.pi
+    dw = (ds.dt.weekday().to_numpy() - 1) / 7 * 2 * np.pi
+    return np.stack([np.sin(hh), np.cos(hh), np.sin(dw), np.cos(dw)], 1).astype(np.float32)
+
+
+class AdditiveAttention(nn.Module):
+    """e_i = w' tanh(W_q q + W_k k_i + b), alpha = softmax(e), context = sum alpha_i v_i (here v_i = k_i)."""
+
+    def __init__(self, d):
+        super().__init__()
+        self.W_q = nn.Linear(d, d, bias=False)
+        self.W_k = nn.Linear(d, d)  # its bias is b
+        self.w = nn.Linear(d, 1, bias=False)
+
+    def forward(self, query, keys, keys_proj):
+        e = self.w(torch.tanh(self.W_q(query).unsqueeze(1) + keys_proj)).squeeze(-1)  # [B, L]
+        alpha = F.softmax(e, dim=-1)
+        return torch.bmm(alpha.unsqueeze(1), keys).squeeze(1), alpha
+
+
+class Seq2SeqAttention(nn.Module):
+    def __init__(self, hidden=HAND["hidden"], horizon=H):
+        super().__init__()
+        self.horizon = horizon
+        self.encoder = nn.LSTM(1 + N_CAL, hidden, batch_first=True)
+        self.attention = AdditiveAttention(hidden)
+        self.decoder = nn.LSTMCell(1 + N_CAL + hidden, hidden)
+        self.out = nn.Linear(2 * hidden, 1)
+
+    def forward(self, x, cal_in, cal_out, y_teacher=None, teacher_prob=0.0):
+        enc, (h, c) = self.encoder(torch.cat([x.unsqueeze(-1), cal_in], dim=-1))  # enc: [B, L, d]
+        s, c = h[-1], c[-1]
+        keys_proj = self.attention.W_k(enc)  # computed once per window
+        y_prev, preds, weights = x[:, -1:], [], []
+        for j in range(self.horizon):
+            ctx, alpha = self.attention(s, enc, keys_proj)
+            s, c = self.decoder(torch.cat([y_prev, cal_out[:, j], ctx], dim=-1), (s, c))
+            y_hat = self.out(torch.cat([s, ctx], dim=-1))
+            preds.append(y_hat)
+            weights.append(alpha)
+            teacher = y_teacher is not None and torch.rand(()) < teacher_prob
+            y_prev = y_teacher[:, j:j + 1] if teacher else y_hat
+        return torch.cat(preds, dim=-1), torch.stack(weights, dim=1)  # [B, H], [B, H, L]
+
+
+def standardise(x):
+    return x.mean(-1, keepdim=True), x.std(-1, keepdim=True) + 1e-3
+
+
+def train_hand(values, cal, seed=config.SEED):
+    """Random windows of L + H values from the training span, Adam, MAE on standardised windows."""
+    torch.manual_seed(seed)
+    rng = np.random.default_rng(seed)
+    model = Seq2SeqAttention()
+    opt = torch.optim.Adam(model.parameters(), lr=HAND["lr"])
+    v, cv_ = torch.tensor(values), torch.tensor(cal)
+    starts = len(values) - L - H + 1
+    losses = []
+    for _ in range(HAND["steps"]):
+        idx = rng.integers(0, starts, HAND["batch"])
+        win = torch.stack([v[i:i + L + H] for i in idx])
+        cw = torch.stack([cv_[i:i + L + H] for i in idx])
+        x, y = win[:, :L], win[:, L:]
+        mu, sd = standardise(x)
+        pred, _ = model((x - mu) / sd, cw[:, :L], cw[:, L:], (y - mu) / sd, HAND["teacher_prob"])
+        loss = (pred - (y - mu) / sd).abs().mean()
+        opt.zero_grad()
+        loss.backward()
+        nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        opt.step()
+        losses.append(loss.item())
+    return model, losses
+
+
+@torch.no_grad()
+def predict_hand(model, x, cal_in, cal_out):
+    x = torch.tensor(x).unsqueeze(0)
+    mu, sd = standardise(x)
+    model.eval()
+    pred, alpha = model((x - mu) / sd, torch.tensor(cal_in).unsqueeze(0), torch.tensor(cal_out).unsqueeze(0))
+    return (pred * sd + mu).squeeze(0).numpy(), alpha.squeeze(0).numpy()
+
+
+N["hand_params"] = sum(p.numel() for p in Seq2SeqAttention().parameters())
+_, a_check = predict_hand(Seq2SeqAttention(), y_all[:L], calendar(series["ds"][:L]), calendar(series["ds"][L:L + H]))
+assert a_check.shape == (H, L) and np.allclose(a_check.sum(1), 1, atol=1e-5)  # one weight per input, summing to 1
+```
+
+- The model has `{python} f"{N['hand_params']:,}"` weights. The check above confirms that every decoder step produces 336 weights that sum to 1.
+
+### Library models from `neuralforecast`
+
+- [`PatchTST`](https://nixtlaverse.nixtla.io/neuralforecast/models.patchtst.html) and [`TFT`](https://nixtlaverse.nixtla.io/neuralforecast/models.tft.html) take the same `NeuralForecast` / `cross_validation` workflow as in chapters 20 and 21. What the library does automatically: it samples training windows of `input_size + h` values from the training span, normalises each window with `scaler_type`, trains for `max_steps` steps with Adam, and for prediction feeds the last `input_size` observed values before each cutoff.
+- **Settings shared by both:** input size 336 (one week), horizon 48, MAE loss, `random_seed` = `config.SEED`, `accelerator="cpu"`, learning rate $10^{-3}$, no validation split and no early stopping (a fixed number of steps).
+- **PatchTST:** patch length 24 and stride 24 (half-day patches, no overlap), 2 encoder layers, 4 heads, hidden size 64, `revin=True` with `scaler_type="identity"` (RevIN does the normalisation, as in the paper), 500 steps of 256 windows. Default dropout (0.2).
+- **TFT:** hidden size 32, 4 heads, `scaler_type="robust"` (median and interquartile range of each window), 300 steps of 64 windows. TFT accepts **future-known exogenous inputs**, and we give it the same four calendar features as the hand-written model. Without them, `neuralforecast` fills the future inputs by repeating the last observed value (read in the TFT source), which leaves the decoder without any information about the time of day it forecasts.
+- **Settings were chosen for the CPU budget, not tuned.** A trial TFT with 256 windows per step took several minutes per fit on CPU, so the batch was reduced to 64.
+
+```{python}
+#| label: nf-settings
+CAL_COLS = ["hh_sin", "hh_cos", "dow_sin", "dow_cos"]
+COMMON = dict(h=H, input_size=L, max_steps=300, learning_rate=1e-3, random_seed=config.SEED, accelerator="cpu",
+              enable_progress_bar=False, enable_model_summary=False, logger=False, val_check_steps=10_000)
+PATCH = dict(patch_len=24, stride=24, encoder_layers=2, n_heads=4, hidden_size=64, linear_hidden_size=128,
+             revin=True, scaler_type="identity", max_steps=500, windows_batch_size=256)
+TFT_ARGS = dict(hidden_size=32, n_head=4, scaler_type="robust", windows_batch_size=64, futr_exog_list=CAL_COLS)
+cal_frame = series.with_columns(pl.Series(c, v) for c, v in zip(CAL_COLS, calendar(series["ds"]).T))
+N["n_patches"] = (L - PATCH["patch_len"]) // PATCH["stride"] + 1 + 1  # + 1 for the end padding
+```
+
+## Fit on London data
+
+### Settings and protocol
+
+- **Training span:** the 52 weeks of data before the first forecast origin of each protocol. The series has `{python} f"{len(series) / config.WEEK_LENGTH:.0f}"` weeks in total; one year keeps a full annual cycle in the training windows.
+- **Trained once per protocol** (the `refit=False` setting of `neuralforecast.cross_validation`, and the same for the hand-written model). On `single-h48-cv10` each model is trained on the year before the first of the 10 cutoffs and then predicts all 10 windows, each from the week of actual data before its cutoff. The statistical chapters refit at every window, so their last windows use up to 9 more days of training data. On `single-h48` each model is trained separately on the year before the test day.
+- `fit_seconds` is the wall-clock time of training plus prediction for all windows of one protocol.
+
+```{python}
+#| label: variants
+def window_span(cfg):
+    return cfg["h"] + (cfg["n_windows"] - 1) * cfg["step_size"]
+
+
+STORE = {}  # protocol windows -> trained models and attention weights, for the plots below
+
+
+def hand_cv(cfg):
+    cal = calendar(series["ds"])
+    first = len(y_all) - window_span(cfg)
+    lo = first - HAND["train_weeks"] * L
+    model, losses = train_hand(y_all[lo:first], cal[lo:first])
+    frames, alphas = [], []
+    for w in range(cfg["n_windows"]):
+        cut = first + w * cfg["step_size"]
+        pred, alpha = predict_hand(model, y_all[cut - L:cut], cal[cut - L:cut], cal[cut:cut + H])
+        frames.append(series[cut:cut + H].with_columns(cutoff=series["ds"][cut - 1],
+                                                       LSTMAttention=pl.Series(pred, dtype=pl.Float64)))
+        alphas.append(alpha)
+    STORE.setdefault(cfg["n_windows"], {})["hand"] = dict(model=model, losses=losses, alphas=alphas)
+    return pl.concat(frames).select("unique_id", "ds", "cutoff", "y", "LSTMAttention")
+
+
+def nf_cv(name, make):
+    def run(cfg):
+        df = cal_frame.tail(HAND["train_weeks"] * L + window_span(cfg))
+        nf = NeuralForecast(models=[make()], freq=config.FREQ)
+        cv = nf.cross_validation(df, n_windows=cfg["n_windows"], step_size=cfg["step_size"], refit=False)
+        STORE.setdefault(cfg["n_windows"], {})[name] = nf.models[0]
+        return cv.select("unique_id", "ds", "cutoff", "y", name)
+    return run
+
+
+base = dict(input_size=L, train_weeks=HAND["train_weeks"], refit=False, loss="MAE", seed=config.SEED)
+VARIANTS = [
+    CVVariant("LSTMAttention", "LSTMAttention", "v1-hand-bahdanau-in336", hand_cv,
+              {**base, **{k: v for k, v in HAND.items() if k != "train_weeks"}, "attention": "additive",
+               "exogenous": "calendar sin/cos (half hour, weekday)", "scaling": "per-window standardisation"}),
+    CVVariant("PatchTST", "PatchTST", "v2-patchtst-p24-in336",
+              nf_cv("PatchTST", lambda: PatchTST(**{**COMMON, **PATCH})),
+              {**base, **PATCH, "learning_rate": 1e-3, "exogenous": "none"}),
+    CVVariant("TFT", "TFT", "v3-tft-calendar-in336",
+              nf_cv("TFT", lambda: TFT(**COMMON, **TFT_ARGS)),
+              {**base, **TFT_ARGS, "max_steps": COMMON["max_steps"], "learning_rate": 1e-3,
+               "exogenous": "calendar sin/cos (half hour, weekday), future-known"}),
+]
+COLS = [v.column for v in VARIANTS]
+```
+
+```{python}
+#| label: fit
+#| output: false
+t0 = time.perf_counter()
+res_s = run_variants(series, VARIANTS, protocol=SINGLE, chapter=CHAPTER, family=FAMILY, log=LOG)
+res_c = run_variants(series, VARIANTS, protocol=CV10, chapter=CHAPTER, family=FAMILY, log=LOG)
+assert not res_s.failures and not res_c.failures, (res_s.failures, res_c.failures)
+N["total_seconds"] = time.perf_counter() - t0
+N["secs_c"], N["secs_s"] = res_c.seconds, res_s.seconds
+patch_model = STORE[1]["PatchTST"]
+assert patch_model.model.head_nf == PATCH["hidden_size"] * N["n_patches"]  # patch count as computed above
+losses = STORE[config.PROTOCOLS[CV10]["n_windows"]]["hand"]["losses"]
+N["loss_first"], N["loss_last"] = float(np.mean(losses[:50])), float(np.mean(losses[-50:]))
+```
+
+- Three models, each trained once per protocol: `{python} 2 * len(VARIANTS)` logged runs, `{python} f"{N['total_seconds']:.0f}"` seconds in total. On `single-h48-cv10` the hand-written model took `{python} f"{N['secs_c']['LSTMAttention']:.0f}"` s, PatchTST `{python} f"{N['secs_c']['PatchTST']:.0f}"` s and TFT `{python} f"{N['secs_c']['TFT']:.0f}"` s.
+- PatchTST reads the week as `{python} N['n_patches']` patch tokens of 24 half hours (asserted against the fitted model), so its attention matrix is `{python} N['n_patches']` by `{python} N['n_patches']`, not 336 by 336.
+- The hand-written model's training loss (MAE on standardised windows, mean of 50 steps) fell from `{python} f"{N['loss_first']:.3f}"` at the start to `{python} f"{N['loss_last']:.3f}"` at the end of training.
+
+## Diagnostics: where do the models look?
+
+### The hand-written model on the test day
+
+```{python}
+#| label: attn-data
+cut_test = len(y_all) - H
+input_ds = series["ds"][cut_test - L:cut_test].to_list()
+target_ds = series["ds"][cut_test:].to_list()
+A_hand = STORE[1]["hand"]["alphas"][-1]  # [H, L] attention of the single-h48 model on the test day
+```
+
+```{python}
+#| label: fig-attn-heatmap
+#| fig-cap: "Attention weights of the hand-written LSTM encoder-decoder on the test day. Each row is one forecast half hour, each column one of the 336 input positions (the week before the test day). The colour scale is relative to a uniform weight of 1/336. Look for diagonal stripes: a stripe 48 columns from the right edge of a row would be 'the same time yesterday', a stripe at the left edge 'the same time last week'."
+fig = go.Figure(go.Heatmap(z=A_hand * L, x=input_ds, y=target_ds, colorscale="Blues",
+                           colorbar=dict(title="weight x 336"),
+                           hovertemplate="input %{x}<br>target %{y}<br>weight x 336 %{z:.2f}<extra></extra>"))
+fig.update_layout(height=430, xaxis_title="input position (time)", yaxis_title="forecast half hour",
+                  margin=dict(l=40, r=10, t=30, b=40))
+fig.show()
+```
+
+To read the weights with numbers, we measure for each forecast step $j$ (lag measured from the target half hour back to the input position):
+
+- the share of weight within one half hour of **lag 48** (same time yesterday) and of **lag 336** (same time last week), each against the share a uniform weighting would give (3 of 336 positions);
+- the share on **all seven** earlier days at the same time of day (within one half hour), against its uniform share;
+- the share on the **last 48** input positions (the most recent day);
+- the **effective number of positions**, $\exp\big(-\sum_i \alpha_i \log \alpha_i\big)$, which is 336 for uniform weights and 1 for a single position.
+
+A ratio to uniform above 1 means the model looks there more than chance.
+
+```{python}
+#| label: attn-profile
+def attention_profile(A):
+    """A: [H, L] weights of each forecast step over the L input positions (rows sum to 1)."""
+    Hh, Ll = A.shape
+    out = {"yday": [], "week": [], "tod": [], "last_day": [], "eff_n": []}
+    base = {"yday": [], "week": [], "tod": [], "last_day": []}
+    for j in range(Hh):
+        lag = j + Ll - np.arange(Ll)  # lag from target step j to input position i
+        sets = {
+            "yday": np.abs(lag - 48) <= 1,
+            "week": np.abs(lag - 336) <= 1,
+            "tod": np.isin(lag % 48, [47, 0, 1]),
+            "last_day": np.arange(Ll) >= Ll - 48,
+        }
+        for k, m in sets.items():
+            out[k].append(A[j, m].sum())
+            base[k].append(m.mean())
+        p = A[j][A[j] > 0]
+        out["eff_n"].append(np.exp(-(p * np.log(p)).sum()))
+    prof = {k: float(np.mean(v)) for k, v in out.items()}
+    prof |= {f"{k}_lift": float(np.mean(out[k]) / np.mean(base[k])) for k in base}
+    return prof
+
+
+def lag_curve(A):
+    """Mean weight by lag (1 to L + H - 1) over forecast steps, times L (1 = uniform)."""
+    Hh, Ll = A.shape
+    acc, cnt = np.zeros(Ll + Hh), np.zeros(Ll + Hh)
+    for j in range(Hh):
+        lag = j + Ll - np.arange(Ll)
+        np.add.at(acc, lag, A[j])
+        np.add.at(cnt, lag, 1)
+    lags = np.nonzero(cnt)[0]
+    return lags, acc[lags] / cnt[lags] * Ll
+
+
+P_hand = attention_profile(A_hand)
+assert np.isclose(attention_profile(np.full((H, L), 1 / L))["tod_lift"], 1)  # uniform weights give lift 1
+for k, v in P_hand.items():
+    N[f"hand_{k}"] = v
+```
+
+### TFT's interpretable attention
+
+TFT's attention layer runs over the $L + H = 384$ encoded positions with a causal mask, and its heads share one value projection, so the head average is one weight per position (`TFT.attention_weights()` returns it, averaged over the windows of the last prediction batch, which for `single-h48` is the test day). For the forecast rows we keep the weights on the 336 past positions, report how much of the total they hold, and renormalise them to sum to 1 so the measures above apply.
+
+```{python}
+#| label: tft-attn
+tft_model = STORE[1]["TFT"]
+A_tft_full = tft_model.attention_weights()  # [L + H, L + H]
+assert A_tft_full.shape == (L + H, L + H)
+A_tft_rows = A_tft_full[L:, :]  # forecast positions as queries
+N["tft_past_share"] = float(A_tft_rows[:, :L].sum(1).mean())
+A_tft = A_tft_rows[:, :L] / A_tft_rows[:, :L].sum(1, keepdims=True)
+P_tft = attention_profile(A_tft)
+for k, v in P_tft.items():
+    N[f"tft_{k}"] = v
+```
+
+```{python}
+#| label: fig-lag-curve
+#| fig-cap: "Mean attention weight by lag (half hours from the forecast target back to the input position), averaged over the 48 forecast steps of the test day, as a multiple of the uniform weight (dashed line at 1). Dotted vertical lines mark whole days (lag 48, 96, ..., 336). Look for peaks at the dotted lines: those would be attention to the same time on earlier days."
+fig = go.Figure()
+for name, A in (("hand-written LSTM + attention", A_hand), ("TFT (past positions, renormalised)", A_tft)):
+    lags, w = lag_curve(A)
+    fig.add_scatter(x=lags, y=w, name=name, mode="lines")
+fig.add_hline(y=1, line_dash="dash", line_color="grey")
+for d in range(1, 8):
+    fig.add_vline(x=48 * d, line_dash="dot", line_color="lightgrey")
+fig.update_layout(height=380, xaxis_title="lag (half hours)", yaxis_title="weight relative to uniform",
+                  margin=dict(l=40, r=10, t=30, b=40))
+fig.show()
+```
+
+```{python}
+#| label: tbl-attn
+#| tbl-cap: "Where the attention goes on the test day, averaged over the 48 forecast steps. Shares are of the weight on the 336 past positions; 'lift' is the share divided by what uniform weights would give (1 = no preference). Effective positions: 336 for uniform weights, 1 for a single position."
+#| output: asis
+attn_tbl = pd.DataFrame([
+    {"model": name, "same time yesterday (lift)": P["yday_lift"], "same time last week (lift)": P["week_lift"],
+     "same time of day, any day (lift)": P["tod_lift"], "last 48 positions (share)": P["last_day"],
+     "last 48 positions (lift)": P["last_day_lift"], "effective positions": P["eff_n"]}
+    for name, P in (("LSTM + additive attention", P_hand), ("TFT", P_tft))
+])
+print(md(attn_tbl, index=False, floatfmt=".2f"))
+```
+
+```{python}
+#| label: attn-words
+def look(lift):
+    return "more than" if lift > 1.2 else "less than" if lift < 1 / 1.2 else "about as much as"
+
+
+for m in ("hand", "tft"):
+    for k in ("yday", "week", "tod", "last_day"):
+        N[f"{m}_{k}_word"] = look(N[f"{m}_{k}_lift"])
+N["hand_eff_pct"] = 100 * N["hand_eff_n"] / L
+N["hand_spread"] = "spread out" if N["hand_eff_pct"] > 50 else "concentrated"
+N["tft_eff_pct"] = 100 * N["tft_eff_n"] / L
+```
+
+- **Hand-written model.** It weights the same time yesterday `{python} N['hand_yday_word']` uniform (lift `{python} f"{N['hand_yday_lift']:.2f}"`), the same time last week `{python} N['hand_week_word']` uniform (lift `{python} f"{N['hand_week_lift']:.2f}"`), and the same time of day on any earlier day `{python} N['hand_tod_word']` uniform (lift `{python} f"{N['hand_tod_lift']:.2f}"`). Its weights are `{python} N['hand_spread']`: the effective number of positions is `{python} f"{N['hand_eff_n']:.0f}"` of 336 (`{python} f"{N['hand_eff_pct']:.0f}"`%). The last 48 positions get `{python} f"{100 * N['hand_last_day']:.0f}"`% of the weight (lift `{python} f"{N['hand_last_day_lift']:.2f}"`).
+- **TFT.** On the test day `{python} f"{100 * N['tft_past_share']:.0f}"`% of the forecast rows' weight goes to the 336 past positions (the rest to earlier forecast positions, which the causal mask allows). Within the past it weights the same time yesterday `{python} N['tft_yday_word']` uniform (lift `{python} f"{N['tft_yday_lift']:.2f}"`), last week `{python} N['tft_week_word']` uniform (lift `{python} f"{N['tft_week_lift']:.2f}"`), the same time of day on any day `{python} N['tft_tod_word']` uniform (lift `{python} f"{N['tft_tod_lift']:.2f}"`), and the last day `{python} N['tft_last_day_word']` uniform (lift `{python} f"{N['tft_last_day_lift']:.2f}"`), with `{python} f"{N['tft_eff_n']:.0f}"` effective positions.
+- **How to read this.** "Same time yesterday" and "same time last week" are what a seasonal naive uses, so they are the natural hypothesis for where a forecaster should look. Both models also receive the time of day as an input feature, and their encoder states (LSTM states in both cases) already summarise earlier positions, so they do not need to point at a seasonal lag to use it. The weights describe which **states** were read, not which readings mattered (see the failure modes). This is one day and one trained model per architecture.
+
+### Forecasts on the test day
+
+```{python}
+#| label: fig-test-day
+#| fig-cap: "Actual use and the three attention models on the single test day (single-h48), with the weekly seasonal naive for reference (read from MLflow). Look at whether the networks place the peaks at the right half hours and at the right height."
+runs_s = tracking.latest_runs(SINGLE)
+sn_s = runs_s.filter((pl.col("chapter") == "03-baselines") & (pl.col("iteration") == "v2-weekly-s336"))
+fig = go.Figure()
+d = res_s.cv.sort("ds")
+fig.add_scatter(x=d["ds"].to_list(), y=d["y"].to_list(), name="actual", line=dict(color="black", width=2))
+if sn_s.height:
+    f = tracking.load_forecasts(sn_s["run_id"][0]).sort("ds")
+    fig.add_scatter(x=f["ds"].to_list(), y=f["y_hat"].to_list(), name="weekly seasonal naive",
+                    line=dict(dash="dot", color="grey"))
+for c in COLS:
+    fig.add_scatter(x=d["ds"].to_list(), y=d[c].to_list(), name=c, mode="lines")
+fig.update_layout(height=400, xaxis_title="time", yaxis_title="kWh per half hour", margin=dict(l=40, r=10, t=30, b=40))
+fig.show()
+```
+
+## Results
+
+Read back from MLflow, next to the references: weekly and daily seasonal naive (chapter 03), the best ETS (`v4-ana-s48`, chapter 04), the best ARIMA (`v4-sarima-200-011-s48`, chapter 05), the best machine learning run (lowest MAE of chapters 11 and 12), and, when their runs exist, the best runs of chapters 20 (feed-forward networks) and 21 (recurrent networks). The ARIMA, machine learning and chapter 20/21 references are each the best of several variants on these same windows, which flatters them.
+
+```{python}
+#| label: results
+REFS = {
+    "weekly seasonal naive": ("03-baselines", "v2-weekly-s336"),
+    "daily seasonal naive": ("03-baselines", "v1-daily-s48"),
+    "best ETS": ("04-exponential-smoothing", "v4-ana-s48"),
+    "best ARIMA": ("05-arima", "v4-sarima-200-011-s48"),
+}
+
+
+def ref_rows(runs):
+    """One row per reference: fixed iterations, then the best run of the ML chapters and of chapters 20 and 21."""
+    out = {}
+    for name, (chapter, iteration) in REFS.items():
+        r = runs.filter((pl.col("chapter") == chapter) & (pl.col("iteration") == iteration))
+        if r.height:
+            out[name] = r.head(1)
+    groups = {"best ML": pl.col("chapter").is_in(["11-machine-learning", "12-ml-strategies"]),
+              "best chapter 20": pl.col("chapter").str.starts_with("20-"),
+              "best chapter 21": pl.col("chapter").str.starts_with("21-")}
+    for name, cond in groups.items():
+        r = runs.filter(cond & pl.col("mae").is_not_nan())
+        if r.height:
+            out[name] = r.sort("mae").head(1)
+    return out
+
+
+def results(protocol):
+    runs = tracking.latest_runs(protocol)
+    refs = ref_rows(runs)
+    cols = ["chapter", "model", "iteration", "mae", "rmse", "mase", "fit_seconds"]
+    parts = [runs.filter(pl.col("chapter") == CHAPTER).select(cols)] + [r.select(cols) for r in refs.values()]
+    return pl.concat(parts).unique(["chapter", "model", "iteration"]).sort("mae").to_pandas(), refs
+
+
+res_cv10, REF_CV10 = results(CV10)
+res_single, REF_SINGLE = results(SINGLE)
+N["has_ch20"], N["has_ch21"] = "best chapter 20" in REF_CV10, "best chapter 21" in REF_CV10
+```
+
+```{python}
+#| label: tbl-results-cv10
+#| tbl-cap: "Attention models (chapter 22) and references over 10 daily windows (single-h48-cv10), sorted by MAE. MAE and RMSE in kWh per half hour. fit_seconds is the total for all 10 windows: one training run for the networks of this chapter, 10 refits for ETS and ARIMA. Trust this table over the single-day one."
+#| output: asis
+print(md(res_cv10, index=False, floatfmt=".3f"))
+```
+
+```{python}
+#| label: tbl-results-single
+#| tbl-cap: "The same models on the single test day (single-h48), sorted by MAE. One day only: noisy."
+#| output: asis
+print(md(res_single, index=False, floatfmt=".3f"))
+```
+
+```{python}
+#| label: numbers
+def mae_of(df, chapter, iteration, model=None):
+    m = (df["chapter"] == chapter) & (df["iteration"] == iteration)
+    if model is not None:
+        m &= df["model"] == model
+    return float(df.loc[m, "mae"].iloc[0])
+
+
+ITER = {v.column: v.iteration for v in VARIANTS}
+for tag, df in (("c", res_cv10), ("s", res_single)):
+    for c in COLS:
+        N[f"{tag}_{c}"] = mae_of(df, CHAPTER, ITER[c], c)
+    for name, (chapter, iteration) in REFS.items():
+        N[f"{tag}_{name}"] = mae_of(df, chapter, iteration)
+for name in ("best ML", "best chapter 20", "best chapter 21"):
+    if name in REF_CV10:
+        r = REF_CV10[name]
+        N[f"{name}_label"] = f"{r['model'][0]} ({r['chapter'][0]}, {r['iteration'][0]})"
+        N[f"c_{name}"] = float(r["mae"][0])
+
+ours = {c: N[f"c_{c}"] for c in COLS}
+N["order"] = sorted(ours, key=ours.get)
+BEST = N["order"][0]
+N["best"], N["best_mae"] = BEST, ours[BEST]
+N["worst"], N["worst_mae"] = N["order"][-1], ours[N["order"][-1]]
+N["order_text"] = ", ".join(f"{c} ({ours[c]:.3f})" for c in N["order"])
+pct = lambda a, b: 100 * (a / b - 1)  # positive: a has the higher (worse) MAE
+N["best_vs_sn"] = pct(N["best_mae"], N["c_weekly seasonal naive"])
+N["best_vs_ets"] = pct(N["best_mae"], N["c_best ETS"])
+N["best_vs_arima"] = pct(N["best_mae"], N["c_best ARIMA"])
+N["n_beat_sn"] = sum(v < N["c_weekly seasonal naive"] for v in ours.values())
+ours_s = {c: N[f"s_{c}"] for c in COLS}
+N["s_best"] = min(ours_s, key=ours_s.get)
+N["s_order_text"] = ", ".join(f"{c} ({ours_s[c]:.3f})" for c in sorted(ours_s, key=ours_s.get))
+N["s_same_best"] = "the same model as" if N["s_best"] == BEST else "a different model from"
+N["s_n_beat_sn"] = sum(v < N["s_weekly seasonal naive"] for v in ours_s.values())
+N["fit_best"] = N["secs_c"][BEST]
+N["fit_ets"] = float(res_cv10.loc[(res_cv10.chapter == "04-exponential-smoothing"), "fit_seconds"].iloc[0])
+N["fit_arima"] = float(res_cv10.loc[(res_cv10.chapter == "05-arima"), "fit_seconds"].iloc[0])
+```
+
+- **Ranking of this chapter's models on 10 windows** (MAE, kWh): `{python} N['order_text']`. `{python} N['n_beat_sn']` of 3 have a lower MAE than the weekly seasonal naive (`{python} f"{N['c_weekly seasonal naive']:.3f}"`).
+- The best, **`{python} N['best']`**, is `{python} f"{N['best_vs_sn']:+.1f}"`% against the weekly seasonal naive, `{python} f"{N['best_vs_ets']:+.1f}"`% against the best ETS (`{python} f"{N['c_best ETS']:.3f}"`) and `{python} f"{N['best_vs_arima']:+.1f}"`% against the best ARIMA (`{python} f"{N['c_best ARIMA']:.3f}"`); negative means lower MAE. The noise check below decides whether any of these gaps is real.
+- **Single test day:** `{python} N['s_order_text']`. The single-day winner is `{python} N['s_same_best']` the 10-window winner; `{python} N['s_n_beat_sn']` of 3 beat the weekly seasonal naive on that day. One day is not evidence.
+- **Cost:** `{python} N['best']` took `{python} f"{N['fit_best']:.0f}"` s for one training and 10 predictions, against `{python} f"{N['fit_ets']:.0f}"` s for ETS and `{python} f"{N['fit_arima']:.0f}"` s for ARIMA with 10 refits each.
+
+### Is a difference larger than its noise?
+
+Per-window MAE differences over the 10 windows, with `tsf.evaluation.paired_compare`: a verdict needs the mean difference to be at least two standard errors from zero. Reference forecasts are read from their logged `forecasts.parquet`.
+
+```{python}
+#| label: noise
+REF_FRAMES = {name: tracking.load_forecasts(r["run_id"][0]) for name, r in REF_CV10.items()}
+OURS = {c: res_c.cv.select("unique_id", "ds", "cutoff", "y", pl.col(c).alias("y_hat")) for c in COLS}
+cut_ref = window_mae(OURS[BEST])["cutoff"].to_list()
+assert all(window_mae(f)["cutoff"].to_list() == cut_ref for f in REF_FRAMES.values()), "windows differ between runs"
+
+ref_names = [n for n in ("weekly seasonal naive", "best ETS", "best ARIMA", "best ML", "best chapter 20",
+                         "best chapter 21") if n in REF_FRAMES]
+PAIRS = [(c, r) for c in COLS for r in ref_names]
+PAIRS += [(a, b) for i, a in enumerate(N["order"]) for b in N["order"][i + 1:]]
+noise_rows = []
+for a, b in PAIRS:
+    fa = OURS[a]
+    fb = OURS[b] if b in OURS else REF_FRAMES[b]
+    noise_rows.append(dict(a=a, b=b, **paired_compare(fa, fb)))
+noise = pd.DataFrame(noise_rows)
+NZ = {(r.a, r.b): r for r in noise.itertuples()}
+```
+
+```{python}
+#| label: tbl-noise
+#| tbl-cap: "Paired per-window comparisons on the 10 windows of single-h48-cv10. mean_diff is the mean of MAE(a) minus MAE(b) in kWh (negative: a is better), se its standard error, t = mean_diff / se, a_wins the number of windows where a has the lower MAE. A verdict other than 'not distinguishable' needs |t| of at least 2."
+#| output: asis
+print(md(noise[["a", "b", "mean_diff", "se", "t", "a_wins", "n", "verdict"]], index=False, floatfmt=".4f"))
+```
+
+```{python}
+#| label: verdict-words
+def says(a, b):
+    """Plain-language verdict of a against b."""
+    v = NZ[(a, b)].verdict
+    return {"a better": "lower than", "b better": "higher than"}.get(v, "not distinguishable from")
+
+
+for r in ref_names:
+    N[f"best_vs_{r}_word"] = says(BEST, r)
+    N[f"best_vs_{r}_t"] = abs(NZ[(BEST, r)].t)
+N["n_beat_sn_2se"] = sum(NZ[(c, "weekly seasonal naive")].verdict == "a better" for c in COLS)
+N["n_worse_sn_2se"] = sum(NZ[(c, "weekly seasonal naive")].verdict == "b better" for c in COLS)
+N["n_level_ets_arima"] = sum(NZ[(c, r)].verdict == "not distinguishable" for c in COLS for r in ("best ETS", "best ARIMA"))
+N["n_worse_arima"] = sum(NZ[(c, "best ARIMA")].verdict == "b better" for c in COLS)
+N["best_vs_second_word"] = says(N["order"][0], N["order"][1])
+N["best_vs_worst_word"] = says(N["order"][0], N["order"][-1])
+N["best_vs_second_t"] = abs(NZ[(N["order"][0], N["order"][1])].t)
+N["best_vs_worst_t"] = abs(NZ[(N["order"][0], N["order"][-1])].t)
+N["second"] = N["order"][1]
+
+
+def says_any(a, b):
+    """Verdict of a against b whichever order the pair was computed in."""
+    if (a, b) in NZ:
+        return says(a, b)
+    flip = {"lower than": "higher than", "higher than": "lower than"}
+    w = says(b, a)
+    return flip.get(w, w)
+
+
+for r in ("best ETS", "best ARIMA"):
+    N[f"worst_vs_{r}_word"] = says(N["worst"], r)
+    N[f"worst_vs_{r}_t"] = abs(NZ[(N["worst"], r)].t)
+others = [c for c in COLS if c != N["worst"]]
+N["others_vs_worst"] = " and ".join(f"{c}'s MAE is {says_any(c, N['worst'])} it (|t| = {abs((NZ.get((c, N['worst'])) or NZ[(N['worst'], c)]).t):.1f})" for c in others)
+N["hand_vs_ets_word"] = says("LSTMAttention", "best ETS")
+N["hand_vs_ets_t"] = abs(NZ[("LSTMAttention", "best ETS")].t)
+N["hand_vs_tft_word"] = says_any("LSTMAttention", "TFT")
+pair = NZ.get(("LSTMAttention", "TFT")) or NZ[("TFT", "LSTMAttention")]
+N["hand_vs_tft_t"] = abs(pair.t)
+N["map_text"] = ("Two models with different attention maps forecast equally well on this evidence: a readable map is neither "
+                 "needed for a good forecast nor an explanation of it." if pair.verdict == "not distinguishable" else
+                 "The model with the more seasonal map is not automatically the better forecaster: compare the maps with the ranking above.")
+# the takeaways recommend ETS or ARIMA over the attention models: fail loudly if a model beats them by the noise rule
+assert not any(NZ[(c, r)].verdict == "a better" for c in COLS for r in ("best ETS", "best ARIMA"))
+N["dl_refs_text"] = "; ".join(
+    f"against {r} ({N[f'{r}_label']}, MAE {N[f'c_{r}']:.3f}) its MAE is {N[f'best_vs_{r}_word']} it "
+    f"(|t| = {N[f'best_vs_{r}_t']:.1f})" for r in ("best chapter 20", "best chapter 21") if r in ref_names
+) or "chapters 20 and 21 have no runs in MLflow yet, so the comparison with them is skipped"
+N["ml_text"] = (f"against the best machine learning run, {N['best ML_label']} (MAE {N['c_best ML']:.3f}), it is "
+                f"{N['best_vs_best ML_word']} it (|t| = {N['best_vs_best ML_t']:.1f})") if "best ML" in ref_names else ""
+```
+
+- **Best attention model against the references.** `{python} N['best']` has an MAE `{python} N['best_vs_weekly seasonal naive_word']` the weekly seasonal naive (|t| = `{python} f"{N['best_vs_weekly seasonal naive_t']:.1f}"`), `{python} N['best_vs_best ETS_word']` the best ETS (|t| = `{python} f"{N['best_vs_best ETS_t']:.1f}"`) and `{python} N['best_vs_best ARIMA_word']` the best ARIMA (|t| = `{python} f"{N['best_vs_best ARIMA_t']:.1f}"`); `{python} N['ml_text']`.
+- **Earlier networks:** `{python} N['dl_refs_text']`.
+- **Across all three models:** `{python} N['n_beat_sn_2se']` of 3 beat the weekly seasonal naive by more than two standard errors, and `{python} N['n_worse_sn_2se']` are worse by that margin. `{python} N['n_level_ets_arima']` of the 6 comparisons with ETS and ARIMA are not distinguishable, and `{python} N['n_worse_arima']` of the 3 models are measurably worse than ARIMA.
+- **Within the chapter:** `{python} N['best']` is `{python} N['best_vs_second_word']` `{python} N['second']` (|t| = `{python} f"{N['best_vs_second_t']:.1f}"`) and `{python} N['best_vs_worst_word']` `{python} N['worst']` (|t| = `{python} f"{N['best_vs_worst_t']:.1f}"`).
+
+```{python}
+#| label: fig-window-mae
+#| fig-cap: "MAE of each of the 10 windows (kWh) for the three attention models, the best ETS and the best ARIMA. Look at whether the networks lose on the same days as the statistical models (hard days for everyone) or on different ones."
+fig = go.Figure()
+for c in COLS:
+    w = window_mae(OURS[c])
+    fig.add_scatter(x=w["cutoff"].to_list(), y=w["mae"].to_list(), name=c, mode="lines+markers")
+for r in ("best ETS", "best ARIMA"):
+    if r in REF_FRAMES:
+        w = window_mae(REF_FRAMES[r])
+        fig.add_scatter(x=w["cutoff"].to_list(), y=w["mae"].to_list(), name=r, mode="lines+markers",
+                        line=dict(dash="dot"))
+fig.update_layout(height=400, xaxis_title="window cutoff", yaxis_title="MAE (kWh)", margin=dict(l=40, r=10, t=30, b=40))
+fig.show()
+```
+
+## Takeaways
+
+- **The attention models reach the level of the statistical and machine learning models, not beyond it.** The best on 10 windows, `{python} N['best']` (MAE `{python} f"{N['best_mae']:.3f}"`), is `{python} N['best_vs_best ETS_word']` the best ETS (|t| = `{python} f"{N['best_vs_best ETS_t']:.1f}"`), `{python} N['best_vs_best ARIMA_word']` the best ARIMA (|t| = `{python} f"{N['best_vs_best ARIMA_t']:.1f}"`) and `{python} N['best_vs_best ML_word']` the best machine learning run (|t| = `{python} f"{N['best_vs_best ML_t']:.1f}"`).
+- **Ten windows cannot separate them from the weekly seasonal naive either.** `{python} N['n_beat_sn']` of 3 have a lower MAE than the weekly seasonal naive, but `{python} N['n_beat_sn_2se']` of 3 by more than two standard errors (best: `{python} f"{N['best_vs_sn']:+.1f}"`%, |t| = `{python} f"{N['best_vs_weekly seasonal naive_t']:.1f}"`). The day-to-day variation of this household is large compared with the gaps between good models.
+- **The weakest model is `{python} N['worst']`** (MAE `{python} f"{N['worst_mae']:.3f}"`): `{python} N['worst_vs_best ETS_word']` the best ETS (|t| = `{python} f"{N['worst_vs_best ETS_t']:.1f}"`) and `{python} N['worst_vs_best ARIMA_word']` the best ARIMA (|t| = `{python} f"{N['worst_vs_best ARIMA_t']:.1f}"`); `{python} N['others_vs_worst']`. The small hand-written model (`{python} f"{N['hand_params']:,}"` weights) is `{python} N['hand_vs_ets_word']` ETS (|t| = `{python} f"{N['hand_vs_ets_t']:.1f}"`).
+- **Attention weights only partly follow the seasonal intuition.** On the test day TFT weights the same time of day on earlier days at `{python} f"{N['tft_tod_lift']:.2f}"` times the uniform share and the same time yesterday at `{python} f"{N['tft_yday_lift']:.2f}"` times; the hand-written model's lifts are `{python} f"{N['hand_tod_lift']:.2f}"` and `{python} f"{N['hand_yday_lift']:.2f}"`, with weights `{python} N['hand_spread']` over `{python} f"{N['hand_eff_n']:.0f}"` effective positions. The hand-written model's 10-window MAE is `{python} N['hand_vs_tft_word']` TFT's (|t| = `{python} f"{N['hand_vs_tft_t']:.1f}"`). `{python} N['map_text']`
+- **Cost:** `{python} N['best']` needed `{python} f"{N['fit_best']:.0f}"` s for one training and 10 predictions, against `{python} f"{N['fit_ets']:.0f}"` s for ETS with 10 refits. Each network was run with one seed and untuned settings, so its error has an extra source of variation that the statistical models do not have.
+- **When to use attention models:** for a single household with only calendar information, prefer ETS or ARIMA: no attention model beats them by the noise rule (asserted in the code), and they need no seeds, step counts or learning rates. Attention models are designed to learn from many series and many covariates at once; whether they pay off when trained on all households together is a hypothesis for the global deep learning chapter, not something this chapter shows.
+
+## Exercises
+
+1. **Seeds.** Train TFT with three more values of `random_seed` and compute the spread of its 10-window MAE. Is it larger than the gap between TFT and ETS?
+2. **Ablate the attention.** Replace the additive attention of the hand-written model by uniform weights (`alpha = 1/L`) and retrain. If the MAE does not change, what did the attention add?
+3. **Calendar features.** Retrain TFT without `futr_exog_list`. How much of its accuracy comes from knowing the time of day of each forecast step?
+4. **Dot-product attention.** Change `AdditiveAttention` to the scaled dot-product score $s^\top W h_i / \sqrt{d}$ and compare the attention maps.
+5. **Patches.** Run PatchTST with `patch_len=48, stride=24` (overlapping day-long patches). How many tokens does the encoder see, and does the MAE move by more than its noise?
+6. **Refit.** Run the 10-window protocol with `refit=True` for PatchTST (it is the cheapest model) and compare with the single training used here.
+
+## Further reading
+
+- Bahdanau, Cho and Bengio (2015), [Neural machine translation by jointly learning to align and translate](https://arxiv.org/abs/1409.0473): additive attention.
+- Luong, Pham and Manning (2015), [Effective approaches to attention-based neural machine translation](https://arxiv.org/abs/1508.04025): dot-product and general scores.
+- Vaswani and others (2017), [Attention is all you need](https://arxiv.org/abs/1706.03762): scaled dot-product, multi-head attention and the transformer.
+- Lim, Arik, Loeff and Pfister (2021), [Temporal Fusion Transformers for interpretable multi-horizon time series forecasting](https://arxiv.org/abs/1912.09363).
+- Nie, Nguyen, Sinthong and Kalagnanam (2023), [A time series is worth 64 words: long-term forecasting with transformers](https://arxiv.org/abs/2211.14730) (PatchTST).
+- Zeng, Chen, Zhang and Xu (2023), [Are transformers effective for time series forecasting?](https://arxiv.org/abs/2205.13504) (DLinear).
+- Jain and Wallace (2019), [Attention is not explanation](https://arxiv.org/abs/1902.10186).
+- `neuralforecast` documentation: [PatchTST](https://nixtlaverse.nixtla.io/neuralforecast/models.patchtst.html), [TFT](https://nixtlaverse.nixtla.io/neuralforecast/models.tft.html).

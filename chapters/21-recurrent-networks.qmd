@@ -1,0 +1,716 @@
+---
+title: "Recurrent neural networks: RNN, LSTM and GRU"
+---
+
+## Why this chapter
+
+- Chapter 20 introduced neural networks for forecasting with models that read a fixed input window all at once (MLP, NBEATS, NHITS): training by gradient descent, scaling, input windows and the `neuralforecast` workflow. This chapter does not repeat those basics.
+- A **recurrent** network reads the input window one step at a time and carries a memory, the hidden state, from step to step. It is the neural analogue of a state space model such as ETS, whose level and season are also updated one observation at a time.
+- The questions: how do the three classic recurrent cells (the Elman RNN, the LSTM and the GRU) work, why were gates needed, how does a recurrent model turn its memory into a 48-step forecast, and do they beat ETS, ARIMA and the machine learning models on our household?
+
+```{python}
+#| label: setup
+import logging
+import os
+import time
+import warnings
+from datetime import timedelta
+
+import numpy as np
+import pandas as pd
+import plotly.graph_objects as go
+import polars as pl
+import torch
+from neuralforecast import NeuralForecast
+from neuralforecast.models import GRU, LSTM, RNN
+from torch import nn
+
+from tsf import config, tracking
+from tsf.data import load_series
+from tsf.evaluation import metrics_dict, paired_compare, score, window_mae
+from tsf.plotting import setup_plotly
+torch.set_num_threads(config.TORCH_THREADS)  # fixed thread count: repeatable numbers between renders
+
+warnings.filterwarnings("ignore")
+for name in ("lightning", "lightning.pytorch", "lightning_fabric", "pytorch_lightning"):
+    logging.getLogger(name).setLevel(logging.ERROR)
+os.environ["MLFLOW_ENABLE_ARTIFACTS_PROGRESS_BAR"] = "false"
+setup_plotly()
+torch.manual_seed(config.SEED)
+CHAPTER = "21-recurrent-networks"
+FAMILY = "deep-learning"
+LOG = True  # log the runs of this chapter to MLflow
+CV10, SINGLE = "single-h48-cv10", "single-h48"
+assert FAMILY in tracking.FAMILIES, "tsf.tracking.FAMILIES needs a 'deep-learning' family"
+N = {}  # numbers quoted in the text
+series = load_series()
+y = series["y"].to_numpy().astype(np.float32)
+
+
+def md(df, **kw):
+    """Markdown table with NaN shown as a dash (tabulate only treats None as missing)."""
+    return df.astype(object).where(df.notna(), None).to_markdown(missingval="-", **kw)
+```
+
+## Intuition
+
+- **Reading with a notebook.** Picture someone reading a week of half-hourly meter readings, one number at a time, keeping short notes: "usage is at its overnight low", "the morning peak has started", "today looks like a weekend". After each reading they update the notes. The notes are the **hidden state**; the rule for updating them is the **cell**.
+- **The same rule at every step.** The update rule does not depend on the position in the window. A recurrent network has one set of weights that it applies 336 times to read a week, which keeps the number of parameters small however long the window is.
+- **Forgetting is the hard part.** A plain recurrent cell overwrites its notes a little at every step, so after a few dozen steps almost nothing of the start of the window is left, and training cannot learn to keep it. Gated cells (LSTM, GRU) add learned switches that decide, at each step, how much of the old notes to keep and how much to replace.
+- **From notes to a forecast.** After reading the window, the network must produce 48 numbers. It can predict one step and feed the prediction back in (recursive), read all 48 from its final notes at once (multi-output), or use the notes from several positions (the setup used by `neuralforecast`, described below).
+
+## The model in depth
+
+### The Elman RNN
+
+The simplest recurrent cell (Elman, 1990) updates a hidden state $h_t$ from the previous state and the current input:
+
+$$
+h_t = \tanh\left(W_x x_t + W_h h_{t-1} + b\right), \qquad \hat{y}_t = V h_t + c,
+$$
+
+- $x_t \in \mathbb{R}^{d}$: the input at step $t$. Here $d = 1$: the scaled energy reading (more if exogenous inputs are added).
+- $h_t \in \mathbb{R}^{n}$: the hidden state, a vector of $n$ numbers (the hidden size). $h_0 = 0$.
+- $W_x \in \mathbb{R}^{n \times d}$, $W_h \in \mathbb{R}^{n \times n}$, $b \in \mathbb{R}^{n}$: the input weights, recurrent weights and bias, shared by every step.
+- $\tanh$: applied element-wise, squashes each unit into $(-1, 1)$.
+- $V$, $c$: an output layer that maps the state to a prediction $\hat{y}_t$.
+
+Stacking layers means feeding the sequence of states $h_1, \dots, h_L$ of one layer as the inputs of the next. The models below use two layers.
+
+### Backpropagation through time
+
+- Training minimises a loss $\mathcal{L}$ (here the mean absolute error of the forecast) by gradient descent, as in chapter 20. Because the same $W_h$ is used at every step, the network is unrolled into a chain of $L$ copies (one per input step) and the chain rule is applied backwards through all of them. This is **backpropagation through time** (BPTT).
+- The gradient of the loss with respect to a state $k$ steps back contains a product of $k$ Jacobians:
+
+$$
+\frac{\partial h_t}{\partial h_{t-k}} = \prod_{j=t-k+1}^{t} \frac{\partial h_j}{\partial h_{j-1}} = \prod_{j=t-k+1}^{t} \operatorname{diag}\!\left(1 - h_j^2\right) W_h ,
+$$
+
+  where $\operatorname{diag}(1 - h_j^2)$ is the derivative of $\tanh$ at step $j$, a diagonal matrix with entries in $(0, 1]$.
+- Each factor has norm at most $\lVert W_h \rVert$ (its largest singular value). If that is below 1, the product shrinks roughly like $\lVert W_h \rVert^{k}$: the **vanishing gradient**. A reading 48 steps (one day) or 336 steps (one week) back then has almost no influence on the weight updates, so the network cannot learn to use it. If the factors are larger than 1 the product can grow exponentially instead: the **exploding gradient**, which makes training unstable. A common guard against explosion is to clip the gradient norm, as the hand-written model below does.
+- Truncating the unrolled chain (training on windows of fixed length $L$, here one week) bounds the cost of BPTT; the cost of one pass grows linearly in $L$ and cannot be parallelised over time, unlike the MLP of chapter 20.
+
+The next figure measures this at initialisation, before any training: the size of the gradient of the final state with respect to each input, as a function of how far back the input is.
+
+```{python}
+#| label: grad-profile
+def grad_profile(make, n_seq=16, length=config.WEEK_LENGTH):
+    """Mean |d sum(h_L) / d x_{L-k}| over random input sequences, for k = 0 .. length-1 steps back."""
+    torch.manual_seed(config.SEED)
+    net = make()
+    x = torch.randn(n_seq, length, 1, requires_grad=True)
+    out, _ = net(x)
+    out[:, -1].sum().backward()
+    return x.grad.abs().mean(0)[:, 0].numpy()[::-1]
+
+
+def lstm_forget_bias(bias):
+    """LSTM whose forget gate starts open: the forget-gate slice of the bias is set to ``bias``."""
+    net = nn.LSTM(1, 64, batch_first=True)
+    with torch.no_grad():
+        net.bias_ih_l0[64:128].fill_(bias)  # PyTorch gate order: input, forget, cell, output
+        net.bias_hh_l0[64:128].fill_(0.0)
+    return net
+
+
+GRAD_NETS = {
+    "Elman RNN": lambda: nn.RNN(1, 64, batch_first=True),
+    "LSTM (default init)": lambda: nn.LSTM(1, 64, batch_first=True),
+    "LSTM (forget bias 3)": lambda: lstm_forget_bias(3.0),
+    "GRU": lambda: nn.GRU(1, 64, batch_first=True),
+}
+GRAD = {k: grad_profile(f) for k, f in GRAD_NETS.items()}
+N["grad"] = {k: {lag: float(g[lag] / g[0]) for lag in (1, 12, 48)} for k, g in GRAD.items()}
+```
+
+```{python}
+#| label: fig-grad-profile
+#| fig-cap: "Gradient of the last hidden state with respect to each input, by how many steps back the input is (untrained single-layer cells, hidden size 64, 16 random sequences). Log scale on the vertical axis: the values span many orders of magnitude. Look at how fast each curve falls, and how opening the LSTM forget gate changes it."
+fig = go.Figure()
+for name, g in GRAD.items():
+    fig.add_scatter(x=np.arange(len(g)), y=np.maximum(g, 1e-30), mode="lines", name=name)
+fig.update_layout(height=380, xaxis_title="steps back from the end of the window (half hours)",
+                  yaxis_title="mean |gradient|", yaxis_type="log", margin=dict(l=40, r=10, t=10, b=40))
+fig
+```
+
+- At initialisation the gradient of the Elman RNN falls to `{python} f"{N['grad']['Elman RNN'][12]:.1e}"` of its value at lag 0 after 12 steps and `{python} f"{N['grad']['Elman RNN'][48]:.1e}"` after 48 steps (one day).
+- The default LSTM also loses almost all of its gradient within a day at initialisation (`{python} f"{N['grad']['LSTM (default init)'][48]:.1e}"` at lag 48): with a zero bias the forget gate starts near 0.5, so the cell state is halved at every step. With the forget-gate bias set to 3 (gate near 0.95) the gradient at lag 48 is still `{python} f"{N['grad']['LSTM (forget bias 3)'][48]:.1e}"` of its lag-0 value.
+- The point: gates do not remember by default, they make long memory **learnable**. Training can move the forget gate towards 1 when the data reward it, which an Elman cell cannot do. This figure is at initialisation only; it does not show what the trained models below learned.
+
+### The LSTM cell
+
+The long short-term memory cell (Hochreiter and Schmidhuber, 1997, with the forget gate of Gers et al., 2000) keeps two vectors: a **cell state** $c_t$ (the long-term memory) and a hidden state $h_t$ (what the cell shows to the next layer and to the output). At each step:
+
+$$
+\begin{aligned}
+f_t &= \sigma\left(W_f x_t + U_f h_{t-1} + b_f\right) && \text{forget gate}\\
+i_t &= \sigma\left(W_i x_t + U_i h_{t-1} + b_i\right) && \text{input gate}\\
+g_t &= \tanh\left(W_g x_t + U_g h_{t-1} + b_g\right) && \text{candidate values}\\
+o_t &= \sigma\left(W_o x_t + U_o h_{t-1} + b_o\right) && \text{output gate}\\
+c_t &= f_t \odot c_{t-1} + i_t \odot g_t && \text{cell state update}\\
+h_t &= o_t \odot \tanh(c_t) && \text{hidden state}
+\end{aligned}
+$$
+
+- $\sigma(z) = 1 / (1 + e^{-z})$: the logistic function, so every gate lies in $(0, 1)$ element-wise. A gate value near 0 blocks, near 1 lets through.
+- $\odot$: element-wise multiplication.
+- $W_\bullet \in \mathbb{R}^{n \times d}$, $U_\bullet \in \mathbb{R}^{n \times n}$, $b_\bullet \in \mathbb{R}^{n}$: input weights, recurrent weights and bias of each gate. Four sets in total, so an LSTM has four times the parameters of an Elman cell with the same $n$.
+- **Forget gate** $f_t$: how much of each unit of the old cell state to keep. **Input gate** $i_t$: how much of the candidate $g_t$ to write. **Output gate** $o_t$: how much of the (squashed) cell state to expose as $h_t$.
+- Why it helps: along the cell state, $\partial c_t / \partial c_{t-1} = \operatorname{diag}(f_t)$ (ignoring the paths through the gates). There is no weight matrix and no $\tanh$ derivative in this product, so if the network learns $f_t \approx 1$ the gradient passes back through many steps almost unchanged. This additive path is often called the "constant error carousel".
+
+### The GRU cell
+
+The gated recurrent unit (Cho et al., 2014) merges the cell state and the hidden state and uses two gates:
+
+$$
+\begin{aligned}
+z_t &= \sigma\left(W_z x_t + U_z h_{t-1} + b_z\right) && \text{update gate}\\
+r_t &= \sigma\left(W_r x_t + U_r h_{t-1} + b_r\right) && \text{reset gate}\\
+\tilde{h}_t &= \tanh\left(W_h x_t + U_h (r_t \odot h_{t-1}) + b_h\right) && \text{candidate state}\\
+h_t &= (1 - z_t) \odot h_{t-1} + z_t \odot \tilde{h}_t && \text{hidden state}
+\end{aligned}
+$$
+
+- **Update gate** $z_t$: the share of each unit that is replaced by the candidate. $z_t \approx 0$ copies the old state forward, which plays the role of the LSTM's forget gate near 1 (the two are tied: what is not kept is replaced).
+- **Reset gate** $r_t$: how much of the old state is used when forming the candidate. $r_t \approx 0$ lets the cell start "fresh" from the current input.
+- Three weight sets instead of four, so about 25% fewer parameters than an LSTM of the same size. Neither cell is better in general; empirical comparisons (Chung et al., 2014; Greff et al., 2017) find them close, with the winner depending on the task.
+- PyTorch's `nn.GRU` applies the reset gate after the matrix product, $r_t \odot (U_h h_{t-1} + b_{hn})$, a minor variant of the equation above ([docs](https://pytorch.org/docs/stable/generated/torch.nn.GRU.html)).
+
+### From hidden states to a 48-step forecast
+
+A recurrent network reads $L$ inputs and has to output $H = 48$ values. Three designs:
+
+1. **Recursive decoding.** Train the cell to predict one step ahead from each state, $\hat{y}_{t+1} = V h_t + c$. To forecast, append $\hat{y}_{t+1}$ to the input, advance the cell one step, predict $\hat{y}_{t+2}$, and repeat 48 times. Errors are fed back and can compound, as with the recursive machine learning models of chapter 12. In `neuralforecast` this is `recurrent=True`.
+2. **Multi-output head on the final state.** Read the whole window, then map the last state $h_t$ to all 48 values at once with a linear layer, $\hat{\mathbf{y}}_{t+1:t+48} = V h_t + c$ with $V \in \mathbb{R}^{48 \times n}$. This is the direct multi-output strategy of chapter 12, and it is what the hand-written LSTM below does.
+3. **Encoder-decoder.** An encoder cell summarises the window into its final state, and a second (decoder) network produces the 48 outputs from that summary, either another recurrent cell run for 48 steps or an MLP.
+
+**What `neuralforecast` does by default** (`recurrent=False`, version 3.4): the encoder runs over the $L$ inputs, and the states of the **last $H$ positions**, $h_{t-H+1}, \dots, h_t$, each go through a shared MLP decoder; the state at position $t-H+k$ produces the forecast for step $t+k$ ([source of `LSTM.forward`](https://github.com/Nixtla/neuralforecast/blob/main/neuralforecast/models/lstm.py)). So the forecast for step $k$ is computed from a state that has read the input only up to $H - k$ steps before the forecast origin. With $H = 48$ the step-1 forecast never sees the last 47 readings (except through the scaling statistics of the window), and only the step-48 forecast uses the full window. One reading of this design: each output is a function of the reading exactly one day earlier and its context, a learned daily-seasonal mapping. The chunk below checks this behaviour directly on an untrained model.
+
+```{python}
+#| label: decoder-check
+def first_affected_step(position, size=config.WEEK_LENGTH):
+    """Perturb one input of an untrained neuralforecast LSTM and return the first forecast step that changes."""
+    model = LSTM(h=config.H, input_size=size, encoder_hidden_size=16, decoder_hidden_size=16,
+                 scaler_type="identity", random_seed=config.SEED)  # no scaling, so only the network is tested
+    model.eval()
+    torch.manual_seed(config.SEED)
+    x = torch.randn(1, size, 1)
+
+    def forecast(inp):
+        batch = dict(insample_y=inp, futr_exog=torch.zeros(1, size, 0), hist_exog=None, stat_exog=None)
+        with torch.no_grad():
+            return model(batch)[0, :, 0]
+
+    x2 = x.clone()
+    x2[0, position, 0] += 5.0
+    changed = ((forecast(x2) - forecast(x)).abs() > 0).nonzero().flatten().tolist()
+    return changed[0] + 1 if changed else None
+
+
+N["affect_last"] = first_affected_step(config.WEEK_LENGTH - 1)  # the most recent reading
+N["affect_12"] = first_affected_step(config.WEEK_LENGTH - 12)  # 12 readings before the origin
+assert N["affect_last"] == config.H and N["affect_12"] == config.H - 11
+```
+
+- Changing only the most recent input changes the forecast first at step `{python} N['affect_last']`; changing the input 12 readings before the origin changes it first at step `{python} N['affect_12']`. This confirms the per-position decoder described above.
+
+## Assumptions and failure modes
+
+- **Enough windows to learn from.** A recurrent model learns its weights from many overlapping training windows. One household gives `{python} f"{len(series):,}"` half hours, so tens of thousands of (heavily overlapping) windows: enough for a small network, few for a large one. Global models trained across many households are the subject of a later chapter.
+- **Scale.** Gates and $\tanh$ saturate for large inputs. Every window is therefore scaled before it enters the network and the forecast is scaled back (`scaler_type` below).
+- **Stationarity within a window.** With per-window scaling the network sees the shape of the last week, not its absolute level, so a level shift between training and test is handled by the scaler, not by the network.
+- **Long memory is learnable, not guaranteed.** BPTT through 336 steps is still hard; with a limited training budget the network may use mainly recent inputs.
+- **Randomness.** Initial weights and the order of training windows are random. Results move with the seed; with a fixed seed and CPU training they are reproducible.
+- **Cost.** The recursion over time is sequential, so training is slower than an MLP with the same input window, and cost grows linearly in the window length.
+
+## Implementation
+
+### The library models
+
+We use [`neuralforecast`](https://nixtlaverse.nixtla.io/neuralforecast/docs/getting-started/introduction.html) `RNN`, `LSTM` and `GRU` ([model docs](https://nixtlaverse.nixtla.io/neuralforecast/models.lstm.html)) with the settings below, identical for the three cells. What the library does automatically:
+
+- **Windows.** At every training step it samples `windows_batch_size` windows of `input_size` inputs plus the 48 targets that follow, from anywhere in the training data.
+- **Scaling.** `scaler_type="robust"` subtracts the median of each input window and divides by its mean absolute deviation from the median; forecasts are scaled back.
+- **Optimiser.** Adam with learning rate `learning_rate`, MAE loss, `max_steps` gradient steps. With `val_size=0` there is no validation set and no early stopping: training simply stops after `max_steps`.
+- **Cross-validation.** `NeuralForecast.cross_validation(..., refit=False)` trains **once** on the data before the first cutoff and then forecasts every window, each from its own last `input_size` observations.
+
+Choices for this chapter, set for the 10-minute budget of the book and not tuned on test scores:
+
+```{python}
+#| label: nf-settings
+COMMON = dict(
+    h=config.H,
+    input_size=config.WEEK_LENGTH,  # one week of half hours as input
+    encoder_n_layers=2,
+    encoder_hidden_size=64,
+    decoder_hidden_size=64,
+    decoder_layers=2,
+    max_steps=300,
+    learning_rate=1e-3,
+    windows_batch_size=128,
+    scaler_type="robust",
+    random_seed=config.SEED,
+    accelerator="cpu",
+    devices=1,
+    enable_progress_bar=False,
+    enable_model_summary=False,
+    logger=False,
+    enable_checkpointing=False,
+)
+PARAMS = {k: v for k, v in COMMON.items() if k in (
+    "input_size", "encoder_n_layers", "encoder_hidden_size", "decoder_hidden_size", "decoder_layers",
+    "max_steps", "learning_rate", "windows_batch_size", "scaler_type", "random_seed", "accelerator")}
+N["input_size"], N["hidden"], N["max_steps"] = COMMON["input_size"], COMMON["encoder_hidden_size"], COMMON["max_steps"]
+```
+
+- Input window: `{python} N['input_size']` half hours (one week), so the weekly lag is inside the window. Two recurrent layers of `{python} N['hidden']` units, a two-layer MLP decoder, `{python} N['max_steps']` training steps on CPU, seed `config.SEED`.
+- **One training run per model, used for both protocols.** The model is trained once on the data before the first of the 10 cutoffs, and forecasts all 10 windows (`refit=False`). The `single-h48` run is the last of those windows. Two consequences: (a) unlike ETS and ARIMA, which refit at every window, the network does not see the 9 days between the first cutoff and the test day; (b) the `single-h48` score is not an independent experiment, it is one window of the 10-window run. Refitting per window would multiply the cost by 10.
+
+### A hand-written LSTM (teaching implementation)
+
+To show that nothing in the equations is hidden, here is an LSTM cell written from the equations above, checked against PyTorch's `nn.LSTM`, and trained with a plain loop. It reads one week and maps the **final** hidden state to 48 outputs (design 2 above). It is deliberately small (one layer of 32 units) and trained briefly; it is a teaching implementation, not a tuned model. It uses the same training data and windows as the library models, so it is logged as its own model (`HandLSTM`) and appears in the results.
+
+```{python}
+#| label: hand-cell
+class HandLSTMCell(nn.Module):
+    """One LSTM step, written from the equations. W x + U h for the four gates in one matrix product each."""
+
+    def __init__(self, n_in, n_hidden):
+        super().__init__()
+        self.n_hidden = n_hidden
+        self.W = nn.Linear(n_in, 4 * n_hidden)  # W_i, W_f, W_g, W_o stacked, with the biases b
+        self.U = nn.Linear(n_hidden, 4 * n_hidden, bias=False)  # U_i, U_f, U_g, U_o stacked
+
+    def forward(self, x_t, state):
+        h, c = state
+        i, f, g, o = (self.W(x_t) + self.U(h)).chunk(4, dim=-1)
+        i, f, o, g = torch.sigmoid(i), torch.sigmoid(f), torch.sigmoid(o), torch.tanh(g)
+        c = f * c + i * g  # cell state update
+        h = o * torch.tanh(c)  # hidden state
+        return h, c
+
+
+class HandLSTM(nn.Module):
+    """Read the window step by step, then map the final hidden state to all 48 outputs."""
+
+    def __init__(self, n_hidden, horizon):
+        super().__init__()
+        self.cell = HandLSTMCell(1, n_hidden)
+        self.head = nn.Linear(n_hidden, horizon)
+
+    def forward(self, x):  # x: [batch, L, 1]
+        h = x.new_zeros(x.shape[0], self.cell.n_hidden)
+        c = torch.zeros_like(h)
+        for t in range(x.shape[1]):
+            h, c = self.cell(x[:, t], (h, c))
+        return self.head(h)
+
+
+# same weights in nn.LSTM must give the same final state
+torch.manual_seed(config.SEED)
+cell, ref = HandLSTMCell(1, 8), nn.LSTM(1, 8, batch_first=True)
+with torch.no_grad():
+    ref.weight_ih_l0.copy_(cell.W.weight)
+    ref.bias_ih_l0.copy_(cell.W.bias)
+    ref.weight_hh_l0.copy_(cell.U.weight)
+    ref.bias_hh_l0.zero_()
+    xs = torch.randn(4, 50, 1)
+    h, c = torch.zeros(4, 8), torch.zeros(4, 8)
+    for t in range(xs.shape[1]):
+        h, c = cell(xs[:, t], (h, c))
+    N["hand_max_diff"] = float((ref(xs)[1][0][0] - h).abs().max())
+assert N["hand_max_diff"] < 1e-5
+```
+
+- With the weights copied into `nn.LSTM`, the final hidden states agree to `{python} f"{N['hand_max_diff']:.0e}"` (floating-point rounding), so the cell implements the same equations as the library.
+
+The training loop: sample windows, standardise each by its own mean and standard deviation, minimise the MAE, clip the gradient norm at 1 against exploding gradients.
+
+```{python}
+#| label: hand-train
+HAND = dict(input_size=config.WEEK_LENGTH, hidden_size=32, layers=1, steps=600, batch=64, learning_rate=3e-3,
+            clip_norm=1.0, scaler="per-window mean and std", head="linear on final state", seed=config.SEED)
+
+
+def standardise(windows, inputs):
+    mu, sd = inputs.mean(1, keepdims=True), inputs.std(1, keepdims=True) + 1e-3
+    return (windows - mu) / sd, mu, sd
+
+
+def train_hand(train):
+    """Train a HandLSTM on windows drawn from ``train`` (numpy array); return the model and the loss curve."""
+    torch.manual_seed(config.SEED)
+    rng = np.random.default_rng(config.SEED)
+    L, H = HAND["input_size"], config.H
+    starts = np.arange(len(train) - L - H + 1)
+    model = HandLSTM(HAND["hidden_size"], H)
+    opt = torch.optim.Adam(model.parameters(), lr=HAND["learning_rate"])
+    losses = []
+    for _ in range(HAND["steps"]):
+        w = np.stack([train[s:s + L + H] for s in rng.choice(starts, HAND["batch"])])
+        z, _, _ = standardise(w, w[:, :L])
+        loss = (model(torch.tensor(z[:, :L, None])) - torch.tensor(z[:, L:])).abs().mean()
+        opt.zero_grad()
+        loss.backward()
+        nn.utils.clip_grad_norm_(model.parameters(), HAND["clip_norm"])
+        opt.step()
+        losses.append(float(loss))
+    return model, losses
+
+
+def hand_cross_validation(cutoffs):
+    """Train once on the data up to the first cutoff, then forecast 48 steps from every cutoff."""
+    ds = series["ds"]
+    idx = {c: int(np.searchsorted(ds.to_numpy(), np.datetime64(c))) for c in cutoffs}
+    model, losses = train_hand(y[: idx[cutoffs[0]] + 1])
+    L, rows = HAND["input_size"], []
+    model.eval()
+    for c in cutoffs:
+        i = idx[c]
+        x = y[i - L + 1: i + 1][None, :]
+        z, mu, sd = standardise(x, x)
+        with torch.no_grad():
+            pred = model(torch.tensor(z[..., None])).numpy() * sd + mu
+        rows.append(pl.DataFrame({"unique_id": config.DEFAULT_ID, "ds": ds[i + 1: i + 1 + config.H],
+                                  "cutoff": [c] * config.H, "y": y[i + 1: i + 1 + config.H].astype(float),
+                                  "HandLSTM": pred[0].astype(float)}))
+    return pl.concat(rows), losses
+```
+
+## Fit on London data
+
+Five variants, each trained once and scored under both protocols:
+
+- `RNN`, `LSTM`, `GRU`, iteration `v1-direct-in336-h64`: the library defaults for decoding (`recurrent=False`, per-position MLP decoder) with the settings above.
+- `RNN`, iteration `v2-recursive-in336-h64`: the same Elman RNN trained for one-step-ahead prediction and decoded recursively (`recurrent=True`), to compare decoding designs 1 and 3 on the cheapest cell.
+- `HandLSTM`, iteration `v1-scratch-in336-h32`: the teaching implementation.
+
+```{python}
+#| label: fit
+#| output: false
+NF_VARIANTS = {  # column -> (MLflow model, iteration, model factory, extra params)
+    "RNN": ("RNN", "v1-direct-in336-h64", lambda: RNN(**COMMON, alias="RNN"), {"recurrent": False}),
+    "LSTM": ("LSTM", "v1-direct-in336-h64", lambda: LSTM(**COMMON, alias="LSTM"), {"recurrent": False}),
+    "GRU": ("GRU", "v1-direct-in336-h64", lambda: GRU(**COMMON, alias="GRU"), {"recurrent": False}),
+    "RNN_rec": ("RNN", "v2-recursive-in336-h64",
+                lambda: RNN(**COMMON, recurrent=True, alias="RNN_rec"), {"recurrent": True, "h_train": 1}),
+}
+cfg = config.PROTOCOLS[CV10]
+FRAMES, SECONDS = {}, {}
+for col, (_, _, make, _) in NF_VARIANTS.items():
+    start = time.perf_counter()
+    nf = NeuralForecast(models=[make()], freq=config.FREQ)
+    cv = nf.cross_validation(series, n_windows=cfg["n_windows"], step_size=cfg["step_size"], refit=False)
+    SECONDS[col] = time.perf_counter() - start
+    FRAMES[col] = cv.select(
+        "unique_id", pl.col("ds").cast(pl.Datetime("us")), pl.col("cutoff").cast(pl.Datetime("us")),
+        pl.col("y").cast(pl.Float64), pl.col(col).cast(pl.Float64),
+    ).sort("cutoff", "ds")
+
+CUTOFFS = FRAMES["RNN"]["cutoff"].unique().sort().to_list()
+start = time.perf_counter()
+FRAMES["HandLSTM"], HAND_LOSSES = hand_cross_validation(CUTOFFS)
+FRAMES["HandLSTM"] = FRAMES["HandLSTM"].with_columns(pl.col("ds", "cutoff").cast(pl.Datetime("us")))
+SECONDS["HandLSTM"] = time.perf_counter() - start
+assert all(f["cutoff"].unique().sort().to_list() == CUTOFFS for f in FRAMES.values())
+```
+
+```{python}
+#| label: log
+VARIANTS = {**{c: (m, it, {**PARAMS, **extra}) for c, (m, it, _, extra) in NF_VARIANTS.items()},
+            "HandLSTM": ("HandLSTM", "v1-scratch-in336-h32", HAND)}
+SCORES = {}
+for col, (model, iteration, params) in VARIANTS.items():
+    params = {**params, "training": "once, on data before the first cv10 cutoff (refit=False)",
+              "single_h48": "last window of the cv10 run"}
+    for protocol in (CV10, SINGLE):
+        frame = FRAMES[col] if protocol == CV10 else FRAMES[col].filter(pl.col("cutoff") == CUTOFFS[-1])
+        sc = score(frame, [col], series)
+        SCORES[(col, protocol)] = metrics_dict(sc, col)
+        if LOG:
+            tracking.log_forecast_run(
+                protocol=protocol, chapter=CHAPTER, model=model, family=FAMILY, iteration=iteration,
+                metrics=SCORES[(col, protocol)], params=params, fit_seconds=SECONDS[col],
+                forecasts=tracking.forecast_frame(frame, col),
+            )
+N["total_seconds"] = sum(SECONDS.values())
+N["secs"] = SECONDS
+```
+
+- Training plus 10 forecasts took `{python} f"{N['secs']['RNN']:.0f}"` s for the Elman RNN, `{python} f"{N['secs']['LSTM']:.0f}"` s for the LSTM, `{python} f"{N['secs']['GRU']:.0f}"` s for the GRU, `{python} f"{N['secs']['RNN_rec']:.0f}"` s for the recursive RNN and `{python} f"{N['secs']['HandLSTM']:.0f}"` s for the hand-written LSTM: `{python} f"{N['total_seconds']:.0f}"` s in total, on CPU. The same `fit_seconds` is logged under both protocols because they share the fit.
+
+```{python}
+#| label: fig-hand-loss
+#| fig-cap: "Training loss of the hand-written LSTM (MAE on standardised windows), with a 25-step moving average. Look at whether the curve has flattened by the last step: if not, more steps would still lower the training error."
+loss = pd.Series(HAND_LOSSES)
+fig = go.Figure()
+fig.add_scatter(y=loss, mode="lines", name="per step", opacity=0.35)
+fig.add_scatter(y=loss.rolling(25).mean(), mode="lines", name="25-step mean")
+fig.update_layout(height=320, xaxis_title="training step", yaxis_title="MAE (standardised units)",
+                  margin=dict(l=40, r=10, t=10, b=40))
+fig
+```
+
+```{python}
+#| label: hand-loss-numbers
+N["hand_loss_first"] = float(loss.head(25).mean())
+N["hand_loss_last"] = float(loss.tail(25).mean())
+N["hand_loss_prev"] = float(loss.iloc[-125:-100].mean())
+```
+
+- The 25-step mean training loss falls from `{python} f"{N['hand_loss_first']:.2f}"` to `{python} f"{N['hand_loss_last']:.2f}"` (it was `{python} f"{N['hand_loss_prev']:.2f}"` 100 steps before the end).
+
+## Results
+
+Read back from MLflow, next to the references: weekly and daily seasonal naive (chapter 03), the best ETS (`v4-ana-s48`, chapter 04), the best ARIMA (`v4-sarima-200-011-s48`, chapter 05), the best machine learning run (lowest MAE of chapters 11 and 12) and, if its runs exist, the best run of chapter 20 (MLP, NBEATS, NHITS). The ARIMA and machine learning references are each the best of several variants on these same windows, which flatters them.
+
+```{python}
+#| label: results
+REFS = {
+    "weekly seasonal naive": ("03-baselines", "v2-weekly-s336"),
+    "daily seasonal naive": ("03-baselines", "v1-daily-s48"),
+    "best ETS": ("04-exponential-smoothing", "v4-ana-s48"),
+    "best ARIMA": ("05-arima", "v4-sarima-200-011-s48"),
+}
+
+
+def ref_rows(runs):
+    """One row per reference: fixed iterations, the best ML run and the best chapter 20 run (if any)."""
+    out = {}
+    for name, (chapter, iteration) in REFS.items():
+        r = runs.filter((pl.col("chapter") == chapter) & (pl.col("iteration") == iteration))
+        if r.height:
+            out[name] = r.head(1)
+    ml = runs.filter(pl.col("chapter").is_in(["11-machine-learning", "12-ml-strategies"]))
+    if ml.height:
+        out["best ML"] = ml.sort("mae").head(1)
+    ch20 = runs.filter(pl.col("chapter").str.starts_with("20-"))
+    if ch20.height:
+        out["best chapter 20"] = ch20.sort("mae").head(1)
+    return out
+
+
+def results(protocol):
+    runs = tracking.latest_runs(protocol)
+    refs = ref_rows(runs)
+    cols = ["chapter", "model", "iteration", "mae", "rmse", "mase", "fit_seconds"]
+    parts = [runs.filter(pl.col("chapter") == CHAPTER).select(cols)] + [r.select(cols) for r in refs.values()]
+    return pl.concat(parts).sort("mae").to_pandas(), refs
+
+
+res_cv10, REF_CV10 = results(CV10)
+res_single, REF_SINGLE = results(SINGLE)
+N["has_ch20"] = "best chapter 20" in REF_CV10
+```
+
+```{python}
+#| label: tbl-results-cv10
+#| tbl-cap: "Recurrent networks and references, averaged over 10 daily windows (single-h48-cv10), sorted by MAE. MAE and RMSE in kWh per half hour. fit_seconds is the total for all 10 windows (one training run for this chapter's models, 10 refits for ETS and ARIMA)."
+#| output: asis
+print(md(res_cv10, index=False, floatfmt=".3f"))
+```
+
+```{python}
+#| label: tbl-results-single
+#| tbl-cap: "The same models on the single test day (single-h48), sorted by MAE. One day only, and for this chapter's models the last window of the 10-window run: read with caution."
+#| output: asis
+print(md(res_single, index=False, floatfmt=".3f"))
+```
+
+```{python}
+#| label: numbers
+def mae_of(df, chapter, iteration, model=None):
+    m = (df["chapter"] == chapter) & (df["iteration"] == iteration)
+    if model is not None:
+        m &= df["model"] == model
+    return float(df.loc[m, "mae"].iloc[0])
+
+
+for tag, df in (("c", res_cv10), ("s", res_single)):
+    for col, (model, iteration, _) in VARIANTS.items():
+        N[f"{tag}_{col}"] = mae_of(df, CHAPTER, iteration, model)
+    for name, (chapter, iteration) in REFS.items():
+        N[f"{tag}_{name}"] = mae_of(df, chapter, iteration)
+refs = REF_CV10
+N["ml_model"], N["ml_iter"], N["ml_chapter"] = refs["best ML"]["model"][0], refs["best ML"]["iteration"][0], refs["best ML"]["chapter"][0]
+N["c_best ML"] = float(refs["best ML"]["mae"][0])
+if N["has_ch20"]:
+    r20 = refs["best chapter 20"]
+    N["ch20_model"], N["ch20_iter"], N["c_ch20"] = r20["model"][0], r20["iteration"][0], float(r20["mae"][0])
+
+ours = {c: N[f"c_{c}"] for c in VARIANTS}
+N["order"] = sorted(ours, key=ours.get)
+BEST = N["order"][0]
+N["best_col"], N["best_mae"] = BEST, ours[BEST]
+N["best_label"] = f"{VARIANTS[BEST][0]} ({VARIANTS[BEST][1]})"
+N["n_beat_sn"] = sum(v < N["c_weekly seasonal naive"] for v in ours.values())
+N["n_ours"] = len(ours)
+pct = lambda a, b: 100 * (a / b - 1)
+N["best_vs_sn"] = pct(N["best_mae"], N["c_weekly seasonal naive"])
+N["best_vs_arima"] = pct(N["best_mae"], N["c_best ARIMA"])
+ours_s = {c: N[f"s_{c}"] for c in VARIANTS}
+N["s_best"] = min(ours_s, key=ours_s.get)
+N["s_n_beat_sn"] = sum(v < N["s_weekly seasonal naive"] for v in ours_s.values())
+fit_of = lambda chapter, iteration: float(res_cv10.loc[(res_cv10["chapter"] == chapter) & (res_cv10["iteration"] == iteration), "fit_seconds"].iloc[0])
+N["fit_ets"] = fit_of(*REFS["best ETS"])
+N["fit_arima"] = fit_of(*REFS["best ARIMA"])
+```
+
+### Is a difference larger than its noise?
+
+Per-window MAE differences over the 10 windows, with `tsf.evaluation.paired_compare`: a verdict needs the mean difference to be at least two standard errors from zero. Reference forecasts are read from their logged `forecasts.parquet`.
+
+```{python}
+#| label: noise
+runs10 = tracking.latest_runs(CV10)
+REF_FC = {name: tracking.load_forecasts(r["run_id"][0]) for name, r in ref_rows(runs10).items()}
+FC = {c: FRAMES[c].rename({c: "y_hat"}) for c in VARIANTS}
+FC.update(REF_FC)
+assert all(f["cutoff"].unique().sort().to_list() == CUTOFFS for f in FC.values()), "windows differ between runs"
+
+LABEL = {"RNN": "RNN", "LSTM": "LSTM", "GRU": "GRU", "RNN_rec": "RNN recursive", "HandLSTM": "HandLSTM"}
+COMPARISONS = (
+    [(BEST, r) for r in ("weekly seasonal naive", "best ETS", "best ARIMA", "best ML", "best chapter 20") if r in FC]
+    + [("LSTM", "RNN"), ("GRU", "RNN"), ("GRU", "LSTM"), ("RNN_rec", "RNN"), ("HandLSTM", "LSTM")]
+    + [(c, "weekly seasonal naive") for c in VARIANTS if c != BEST]
+)
+NOISE = {(a, b): paired_compare(FC[a], FC[b]) for a, b in COMPARISONS}
+nz = lambda a, b: NOISE[(a, b)]
+N["n_beat_sn_2se"] = sum(nz(c, "weekly seasonal naive")["verdict"] == "a better" for c in VARIANTS)
+N["n_worse_sn_2se"] = sum(nz(c, "weekly seasonal naive")["verdict"] == "b better" for c in VARIANTS)
+N["n_cell_noise"] = sum(nz(a, b)["verdict"] == "not distinguishable" for a, b in [("LSTM", "RNN"), ("GRU", "RNN"), ("GRU", "LSTM")])
+
+
+def say(a, b):
+    """Verdict of a against b in words, with t and the window count."""
+    r = nz(a, b)
+    word = {"a better": f"{LABEL.get(a, a)} lower", "b better": f"{LABEL.get(b, b)} lower",
+            "not distinguishable": "not distinguishable"}[r["verdict"]]
+    return f"{r['mean_diff']:+.3f} kWh, t = {r['t']:+.1f}, {LABEL.get(a, a)} better in {r['a_wins']} of {r['n']} windows: **{word}**"
+
+
+N["say"] = {f"{a}|{b}": say(a, b) for a, b in COMPARISONS}
+N["borderline"] = [f"{LABEL.get(a, a)} vs {LABEL.get(b, b)}" for (a, b), r in NOISE.items() if 1.5 <= abs(r["t"]) < 3]
+# structural facts the text relies on: fail loudly if a re-render changes them
+assert nz("RNN_rec", "RNN")["verdict"] == "b better", "recursive RNN is no longer clearly worse than the direct RNN"
+assert nz(BEST, "best ARIMA")["verdict"] != "a better", "a recurrent model now beats ARIMA: rewrite the takeaways"
+assert N["n_beat_sn_2se"] == 0, "a recurrent model now beats the weekly seasonal naive by 2 SE: rewrite"
+N["arima_lower"] = 100 * (1 - N["c_best ARIMA"] / N["best_mae"])
+assert all(N[f"c_{c}"] > max(N["c_best ETS"], N["c_best ARIMA"]) for c in VARIANTS)
+wm_best = window_mae(FC[BEST])["mae"].to_numpy()
+N["corr_win_sn"] = float(np.corrcoef(wm_best, window_mae(FC["weekly seasonal naive"])["mae"].to_numpy())[0, 1])
+N["corr_win_arima"] = float(np.corrcoef(wm_best, window_mae(FC["best ARIMA"])["mae"].to_numpy())[0, 1])
+assert N["corr_win_sn"] < N["corr_win_arima"]
+N["max_cell_gap"] = max(abs(nz(a, b)["mean_diff"]) for a, b in [("LSTM", "RNN"), ("GRU", "RNN"), ("GRU", "LSTM")])
+N["hand_gap"] = abs(N["c_HandLSTM"] - N["c_LSTM"])
+N["fc_sd"] = {c: float(FRAMES[c][c].std()) for c in VARIANTS}
+N["y_sd"] = float(FRAMES["RNN"]["y"].std())
+```
+
+```{python}
+#| label: tbl-noise
+#| tbl-cap: "Paired per-window comparisons on the 10 windows. mean_diff is the mean of MAE(a) minus MAE(b) in kWh (negative: a is better), se its standard error, t = mean_diff / se, a_wins the number of windows where a has the lower MAE. 'a better' or 'b better' needs |t| of at least 2."
+#| output: asis
+tbl = pd.DataFrame([{"a": LABEL.get(a, a), "b": LABEL.get(b, b), **v} for (a, b), v in NOISE.items()])
+print(md(tbl, index=False, floatfmt=".4f"))
+```
+
+```{python}
+#| label: fig-window-mae
+#| fig-cap: "MAE in each of the 10 windows for the best recurrent model of this chapter, the best ARIMA, the best ETS and the weekly seasonal naive. Look at which days the models agree on and where the seasonal naive goes its own way."
+fig = go.Figure()
+for name in [BEST, "best ARIMA", "best ETS", "weekly seasonal naive"]:
+    wm = window_mae(FC[name])
+    fig.add_scatter(x=wm["cutoff"] + timedelta(minutes=30), y=wm["mae"], mode="lines+markers",
+                    name=LABEL.get(name, name))
+fig.update_layout(height=360, xaxis_title="forecast day (first half hour)", yaxis_title="MAE (kWh per half hour)",
+                  margin=dict(l=40, r=10, t=10, b=40))
+fig
+```
+
+- **Against the weekly seasonal naive.** The lowest 10-window MAE of this chapter is **`{python} N['best_label']`**, `{python} f"{N['best_mae']:.3f}"` against `{python} f"{N['c_weekly seasonal naive']:.3f}"` for the weekly seasonal naive (`{python} f"{N['best_vs_sn']:+.1f}"`%). `{python} N['n_beat_sn']` of the `{python} N['n_ours']` variants have a lower mean MAE than the naive, and none is lower by two standard errors: for the best, `{python} N['say'][BEST + '|weekly seasonal naive']`. The paired standard error against the naive is large because the two models' daily errors do not move together: the correlation of their 10 daily MAEs is `{python} f"{N['corr_win_sn']:.2f}"`, against `{python} f"{N['corr_win_arima']:.2f}"` between the best recurrent model and ARIMA (@fig-window-mae).
+- **Against the statistical and machine learning references.** Best ARIMA: `{python} N['say'][BEST + '|best ARIMA']`. Best ETS: `{python} N['say'][BEST + '|best ETS']`. Best machine learning run (`{python} N['ml_model']`, `{python} N['ml_iter']`): `{python} N['say'][BEST + '|best ML']`. On this household and with this training budget, every recurrent variant has a higher mean MAE than both ETS and ARIMA; ARIMA's MAE is `{python} f"{N['arima_lower']:.1f}"`% below that of the best recurrent model.
+- `{python} (f"**Against chapter 20.** Its best run ({N['ch20_model']}, {N['ch20_iter']}, MAE {N['c_ch20']:.3f}): " + N['say'][BEST + '|best chapter 20'] + ".") if N['has_ch20'] else "**Against chapter 20.** No runs of chapter 20 were found in MLflow when this page was rendered, so the comparison with MLP, NBEATS and NHITS is left to the comparison chapter."`
+- **Cells.** LSTM against Elman RNN: `{python} N['say']['LSTM|RNN']`. GRU against RNN: `{python} N['say']['GRU|RNN']`. GRU against LSTM: `{python} N['say']['GRU|LSTM']`. The gaps between cells are at most `{python} f"{N['max_cell_gap']:.4f}"` kWh, and each model was trained with one seed: the paired test measures day-to-day noise, not the spread between training runs with different seeds, so a cell ordering from one seed is tentative even where |t| is above 2 (exercise 3 measures the seed spread).
+- **Decoding.** The recursive RNN is far worse than the direct RNN with the same cell and budget: `{python} N['say']['RNN_rec|RNN']`. Its forecasts are almost flat (standard deviation `{python} f"{N['fc_sd']['RNN_rec']:.3f}"` kWh across the forecast half hours, against `{python} f"{N['fc_sd']['RNN']:.3f}"` for the direct RNN and `{python} f"{N['y_sd']:.3f}"` for the actual use). A hypothesis, not tested here: trained only for one-step-ahead prediction with 300 steps, the model never learned to sustain the daily shape over 48 fed-back steps.
+- **The hand-written LSTM** (one layer of 32 units, final-state head, 600 small steps) against the library LSTM: `{python} N['say']['HandLSTM|LSTM']`. Against the weekly naive: `{python} N['say']['HandLSTM|weekly seasonal naive']`. A few dozen lines of PyTorch get within `{python} f"{N['hand_gap']:.3f}"` kWh of the library model's 10-window MAE.
+- **The single test day** (@tbl-results-single) is won by the weekly seasonal naive, and `{python} N['s_n_beat_sn']` of the `{python} N['n_ours']` recurrent variants beat it on that day. It is one window of the shared 10-window fit, so it adds no independent evidence.
+- Comparisons with |t| between 1.5 and 3, where a re-run with another seed could change the verdict: `{python} ", ".join(N['borderline']) or "none"`.
+
+## Diagnostics
+
+- Classical residual tests (Ljung-Box on one-step residuals) do not apply directly: the library models are trained on 48-step outputs and we only have their out-of-sample forecasts. Two checks that do apply: the forecasts on the test day, and how the error grows with the forecast step.
+
+```{python}
+#| label: fig-forecast-day
+#| fig-cap: "The last three days before the test day and the test day itself (half-hourly, kWh). Actual use, the three library recurrent models and the best ARIMA forecast for the test day. Look at the morning peak and whether any model reproduces its height."
+last = CUTOFFS[-1]
+hist = series.filter((pl.col("ds") > last - timedelta(days=3)) & (pl.col("ds") <= last + timedelta(days=1)))
+fig = go.Figure()
+fig.add_scatter(x=hist["ds"], y=hist["y"], mode="lines", name="actual", line=dict(color="black"))
+for name in ["RNN", "LSTM", "GRU", "best ARIMA"]:
+    f = FC[name].filter(pl.col("cutoff") == last)
+    fig.add_scatter(x=f["ds"], y=f["y_hat"], mode="lines", name=LABEL.get(name, name))
+fig.update_layout(height=380, xaxis_title="time", yaxis_title="energy (kWh per half hour)",
+                  margin=dict(l=40, r=10, t=10, b=40))
+fig
+```
+
+```{python}
+#| label: fig-error-by-step
+#| fig-cap: "MAE by forecast step (1 = first half hour after the origin), averaged over the 10 windows, smoothed over 6 steps (3 hours) to reduce noise. Look at where the recurrent models fall behind ARIMA, and at the level of the recursive RNN from the first steps on."
+fig = go.Figure()
+STEP_MAE = {}
+for name in ["RNN", "RNN_rec", "LSTM", "GRU", "HandLSTM", "best ARIMA"]:
+    f = FC[name].with_columns(step=pl.col("ds").rank("ordinal").over("cutoff"))
+    s = f.group_by("step").agg((pl.col("y") - pl.col("y_hat")).abs().mean().alias("mae")).sort("step")
+    STEP_MAE[name] = s["mae"].to_numpy()
+    fig.add_scatter(x=s["step"], y=pd.Series(STEP_MAE[name]).rolling(6, min_periods=1).mean(), mode="lines",
+                    name=LABEL.get(name, name))
+fig.update_layout(height=360, xaxis_title="forecast step (half hours after the origin)",
+                  yaxis_title="MAE (kWh per half hour)", margin=dict(l=40, r=10, t=10, b=40))
+fig
+```
+
+```{python}
+#| label: step-numbers
+first_half = lambda a: float(a[:24].mean())
+second_half = lambda a: float(a[24:].mean())
+N["step"] = {k: (first_half(v), second_half(v)) for k, v in STEP_MAE.items()}
+N["first6"] = {k: float(v[:6].mean()) for k, v in STEP_MAE.items()}
+N["gap_first"] = N["step"][BEST][0] - N["step"]["best ARIMA"][0]
+N["gap_second"] = N["step"][BEST][1] - N["step"]["best ARIMA"][1]
+N["gap_where"] = "first" if N["gap_first"] > N["gap_second"] else "second"
+```
+
+- **The forecasts are smoother than the data.** Across the 10 forecast days the actual use has a standard deviation of `{python} f"{N['y_sd']:.3f}"` kWh; the forecasts of the library LSTM `{python} f"{N['fc_sd']['LSTM']:.3f}"`, the GRU `{python} f"{N['fc_sd']['GRU']:.3f}"` and the hand-written LSTM `{python} f"{N['fc_sd']['HandLSTM']:.3f}"`. The networks predict a damped daily shape and miss the height of individual peaks (@fig-forecast-day). Training on the MAE rewards a median-like forecast, which is one possible reason; it is not tested here.
+- **Where the error is.** For `{python} N['best_label']` the mean MAE over steps 1 to 24 (midnight to noon, including this household's morning peak) is `{python} f"{N['step'][BEST][0]:.3f}"` and over steps 25 to 48 `{python} f"{N['step'][BEST][1]:.3f}"`; for the best ARIMA `{python} f"{N['step']['best ARIMA'][0]:.3f}"` and `{python} f"{N['step']['best ARIMA'][1]:.3f}"`. The gap to ARIMA is larger in the `{python} N['gap_where']` half of the day (`{python} f"{N['gap_first']:+.3f}"` against `{python} f"{N['gap_second']:+.3f}"` kWh).
+- In the first 6 steps (overnight, low and stable use) the direct models and ARIMA are close (`{python} f"{N['first6'][BEST]:.3f}"` for the best recurrent model, `{python} f"{N['first6']['best ARIMA']:.3f}"` for ARIMA), so the per-position decoder, which does not let the early steps see the last readings, shows no visible cost there on this evidence. The recursive RNN is already at `{python} f"{N['first6']['RNN_rec']:.3f}"` over those steps: its problem starts at the first step, not only through compounding.
+
+## Takeaways
+
+- **No gain on this household.** No recurrent variant beats the weekly seasonal naive by two standard errors, and all have a higher 10-window MAE than ETS and ARIMA. The best, `{python} N['best_label']` (`{python} f"{N['best_mae']:.3f}"`), against the best ARIMA (`{python} f"{N['c_best ARIMA']:.3f}"`): `{python} N['say'][BEST + '|best ARIMA']`. This is with one training run, `{python} N['max_steps']` steps and no tuning: a bigger budget may close part of the gap, but that is a hypothesis, not a result.
+- **Gates make long memory learnable, not automatic.** At initialisation the Elman RNN's gradient one day back is `{python} f"{N['grad']['Elman RNN'][48]:.0e}"` of its lag-0 value; an LSTM with an open forget gate keeps `{python} f"{N['grad']['LSTM (forget bias 3)'][48]:.2f}"`. The gating equations are the reason LSTM and GRU replaced the Elman cell.
+- **Decoding matters more than the cell.** Switching the RNN from the direct decoder to recursive decoding raised the MAE by `{python} f"{nz('RNN_rec', 'RNN')['mean_diff']:.3f}"` kWh; the three cells differ by at most `{python} f"{N['max_cell_gap']:.4f}"` kWh. Choose how the model produces 48 steps before choosing the cell.
+- **Know what the library decoder sees.** In `neuralforecast` (`recurrent=False`) the forecast for step $k$ comes from the encoder state $48 - k$ steps before the origin; we checked this by perturbing inputs. It is a reasonable design for daily-seasonal data, but it is not "read the window, then forecast".
+- **Cost.** One LSTM training run took `{python} f"{N['secs']['LSTM']:.0f}"` s on CPU, against `{python} f"{N['fit_ets']:.0f}"` s for ten ETS refits; the Elman RNN `{python} f"{N['secs']['RNN']:.0f}"` s.
+- **When to use.** For one household with a strong daily and weekly cycle, start with ETS or seasonal ARIMA. A recurrent network is worth its cost when it can learn from many related series, long histories or exogenous inputs that the statistical models cannot use; the global and deep learning chapters that follow test that setting.
+
+## Exercises
+
+1. Set the LSTM forget-gate bias to 1 or 3 in the hand-written cell (as in the gradient figure) and retrain. Does the training loss fall faster?
+2. Train the library LSTM with `input_size=2 * config.H` (two days). How much of the 10-window MAE depends on seeing the full week?
+3. Re-run the three library models with seeds 1 to 5. How large is the seed-to-seed spread of the 10-window MAE compared with the gaps in @tbl-results-cv10?
+4. Use `refit=True` in `cross_validation` for the GRU only, and compare its 10-window MAE and cost with the `refit=False` run.
+5. Add temperature as a future exogenous input (`futr_exog_list=["temperature"]`). Chapter 11 found that temperature did not help the tree models; does it help a recurrent model?
+
+## Further reading
+
+- Goodfellow, Bengio and Courville, [*Deep Learning*, chapter 10: Sequence modeling](https://www.deeplearningbook.org/contents/rnn.html).
+- Hochreiter and Schmidhuber (1997), Long short-term memory, *Neural Computation* 9(8). Gers, Schmidhuber and Cummins (2000), Learning to forget.
+- Cho et al. (2014), [Learning phrase representations using RNN encoder-decoder for statistical machine translation](https://arxiv.org/abs/1406.1078) (the GRU).
+- Pascanu, Mikolov and Bengio (2013), [On the difficulty of training recurrent neural networks](https://arxiv.org/abs/1211.5063) (vanishing and exploding gradients, gradient clipping).
+- Greff et al. (2017), [LSTM: a search space odyssey](https://arxiv.org/abs/1503.04069).
+- Hewamalage, Bergmeir and Bandara (2021), [Recurrent neural networks for time series forecasting: current status and future directions](https://arxiv.org/abs/1909.00590).
+- [neuralforecast `RNN`, `LSTM`, `GRU`](https://nixtlaverse.nixtla.io/neuralforecast/models.lstm.html) and [PyTorch `nn.LSTM`](https://pytorch.org/docs/stable/generated/torch.nn.LSTM.html).

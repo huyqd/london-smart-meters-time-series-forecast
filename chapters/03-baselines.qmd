@@ -162,6 +162,7 @@ Read back from MLflow, not from local variables, so the table is exactly what la
 ```{python}
 #| label: tbl-results-single
 #| tbl-cap: "Baselines on the single-day test window (protocol single-h48), sorted by MAE."
+#| output: asis
 def results_table(protocol):
     runs = tracking.latest_runs(protocol, chapter=CHAPTER)
     cols = ["model", "iteration", "mae", "rmse", "mase", "smape", "coverage_80", "winkler_80"]
@@ -175,6 +176,7 @@ print(single.to_markdown(index=False, floatfmt=".3f"))
 ```{python}
 #| label: tbl-results-cv10
 #| tbl-cap: "The same baselines averaged over 10 daily windows (protocol single-h48-cv10), sorted by MAE."
+#| output: asis
 cv10 = results_table("single-h48-cv10")
 print(cv10.to_markdown(index=False, floatfmt=".3f"))
 ```
@@ -197,14 +199,43 @@ for tag, df in [("s", single), ("c", cv10)]:
 N["mase_daily_c"] = pick(cv10, "v1-daily-s48", "SeasonalNaive", "mase")
 N["mase_weekly_c"] = pick(cv10, "v2-weekly-s336", "SeasonalNaive", "mase")
 N["drift_gap"] = abs(N["c_drift"] - N["c_naive"])
+for tag in ("s", "c"):  # the bullets below call the weekly seasonal naive the best baseline on both protocols
+    assert N[f"{tag}_weekly"] < min(N[f"{tag}_{k}"] for k in ("daily", "naive", "mean", "drift"))
+```
+
+```{python}
+#| label: noise-check
+import numpy as np
+
+
+def window_mae(iteration, model="SeasonalNaive", protocol="single-h48-cv10"):
+    """MAE of each cross-validation window of one logged run, ordered by cutoff."""
+    run = tracking.latest_runs(protocol, chapter=CHAPTER).filter(
+        (pl.col("iteration") == iteration) & (pl.col("model") == model)
+    )
+    fc = tracking.load_forecasts(run["run_id"][0])
+    return fc.group_by("cutoff").agg(mae=(pl.col("y") - pl.col("y_hat")).abs().mean()).sort("cutoff")["mae"].to_numpy()
+
+
+d = window_mae("v2-weekly-s336") - window_mae("v1-daily-s48")  # paired: same 10 windows
+N["wd_diff"], N["wd_se"] = d.mean(), d.std(ddof=1) / np.sqrt(len(d))
+N["wd_t"], N["wd_wins"], N["wd_n"] = abs(N["wd_diff"]) / N["wd_se"], int((d < 0).sum()), len(d)
+N["wd_verdict"] = (
+    "larger than two standard errors, so the gap is larger than its noise"
+    if N["wd_t"] >= 2
+    else "less than two standard errors, so on this evidence the two are not clearly distinguishable. "
+    "We still use the weekly version as the bar because it is the stricter one: it is lower on both protocols"
+)
+N["wd_short"] = "larger than its noise" if N["wd_t"] >= 2 else "within about two standard errors of noise"
 ```
 
 - **Weekly seasonal naive is the best baseline** on both protocols. Single day: MAE `{python} f"{N['s_weekly']:.3f}"` vs `{python} f"{N['s_daily']:.3f}"` for daily, `{python} f"{N['s_gain']:.0f}"`% lower. Over 10 windows: `{python} f"{N['c_weekly']:.3f}"` vs `{python} f"{N['c_daily']:.3f}"`, `{python} f"{N['c_gain']:.0f}"`% lower.
+- **Noise check.** Over the same 10 windows the weekly version is lower by `{python} f"{-N['wd_diff']:.3f}"` kWh on average, with a standard error of `{python} f"{N['wd_se']:.3f}"` (paired differences), and wins `{python} N['wd_wins']` of `{python} N['wd_n']` windows. The gap is `{python} f"{N['wd_t']:.1f}"` standard errors: `{python} N['wd_verdict']`.
 - **The single-day gap is much larger than the 10-window gap.** One test day is a noisy estimate, so rankings from `single-h48` can exaggerate. This is why later chapters also report `single-h48-cv10`.
 - **Naive and Drift are almost the same** (MAE `{python} f"{N['c_naive']:.3f}"` vs `{python} f"{N['c_drift']:.3f}"` over 10 windows, a gap of `{python} f"{N['drift_gap']:.4f}"`), because the estimated drift is tiny.
 - **Averages and "last value" are poor.** Over 10 windows the historic average has MAE `{python} f"{N['c_mean']:.3f}"` and Naive `{python} f"{N['c_naive']:.3f}"`, against `{python} f"{N['c_weekly']:.3f}"` for the weekly seasonal naive.
 - **MASE above 1 is normal for a baseline.** Over 10 windows the daily and weekly seasonal naive score `{python} f"{N['mase_daily_c']:.2f}"` and `{python} f"{N['mase_weekly_c']:.2f}"`: test errors exceed the in-sample scale.
-- **Interval calibration:** nominal 80% intervals covered `{python} f"{100 * N['s_cov_naive']:.0f}"`% of the single-day points for Naive (too wide) and `{python} f"{100 * N['s_cov_weekly']:.0f}"`% for the weekly seasonal naive. Calibration is revisited in the probabilistic chapters.
+- **Interval calibration:** nominal 80% intervals covered `{python} f"{100 * N['s_cov_naive']:.0f}"`% of the single-day points for Naive (too wide) and `{python} f"{100 * N['s_cov_weekly']:.0f}"`% for the weekly seasonal naive. Later chapters report the same coverage column for every model that produces intervals (ETS, ARIMA, dynamic regression, MSTL).
 
 ::: {.callout-note}
 ## The bar for later chapters
@@ -261,6 +292,7 @@ plot_residuals_diagnostic(
 ```{python}
 #| label: tbl-ljungbox
 #| tbl-cap: "Ljung-Box test on the weekly seasonal naive residuals (all in-sample residuals)."
+#| output: asis
 lb = acorr_ljungbox(resid, lags=[1, 48, 336])
 lb.index.name = "lags"
 print(lb.reset_index().to_markdown(index=False, floatfmt=".4g"))
@@ -269,14 +301,14 @@ N["lb_p_text"] = "numerically zero" if p_max < 1e-12 else f"at most {p_max:.1e}"
 ```
 
 - The Ljung-Box p-values at lags 1, 48 and 336 are `{python} N['lb_p_text']`, far below 0.05: residuals are strongly autocorrelated.
-- **The negative value at lag 336 is built in, not a missed pattern.** The forecast copies one noisy value from a week ago, so the error is roughly $\varepsilon_t - \varepsilon_{t-336}$, which forces a correlation near $-0.5$ at that lag. Smoothing over several past weeks (as exponential smoothing and ARIMA do) removes it.
+- **The negative value at lag 336 is built in, not a missed pattern.** The forecast copies one noisy value from a week ago, so the error is roughly $\varepsilon_t - \varepsilon_{t-336}$, which forces a correlation near $-0.5$ at that lag. Models that average over many past days instead of copying one value (exponential smoothing, seasonal ARIMA) do not have this built-in term.
 - The positive value at lag 1 is the real signal: an error in one half hour predicts the next.
 - **Implication:** there is exploitable structure left. Short-lag autocorrelation points to models that use recent values (ARIMA, exponential smoothing, lag features). Unexplained spikes point to external drivers such as weather or occupancy.
 
 ## Takeaways
 
 - Four metrics, one convention: report MAE first, then RMSE, MASE and sMAPE, always on the same test window.
-- Weekly seasonal naive is the baseline to beat. It is `{python} f"{N['c_gain']:.0f}"`% better than the daily version over 10 windows, and much more on the single day.
+- Weekly seasonal naive is the baseline to beat. It is `{python} f"{N['c_gain']:.0f}"`% better than the daily version over 10 windows (a gap `{python} N['wd_short']`), and much more on the single day.
 - Never trust a ranking from one test day. Use `single-h48-cv10` for decisions.
 - Autocorrelated residuals mean the next chapters have something to find.
 - In practice, run a seasonal naive first on any new series: it takes seconds and tells you how much room there is.

@@ -50,3 +50,7 @@ dl = [
     "neuralforecast>=3.4.0",
     "torch>=2.15.0",
 ]
+
+[tool.uv]
+# The deep learning chapters need torch and neuralforecast, so the dl group is installed by default.
+default-groups = ["dev", "dl"]

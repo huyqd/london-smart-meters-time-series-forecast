@@ -18,7 +18,7 @@ import polars as pl
 from statsmodels.tsa.stattools import acf
 
 from tsf import config
-from tsf.data import load_long, load_series
+from tsf.data import load_long, load_panel, load_series
 from tsf.plotting import setup_plotly
 
 setup_plotly()
@@ -52,6 +52,7 @@ N["first_start"] = f"{per_hh['start'].min():%Y-%m-%d}"
 N["last_start"] = f"{per_hh['start'].max():%Y-%m-%d}"
 N["min_days"] = f"{per_hh['n'].min() / config.SEASON_LENGTH:.0f}"
 N["max_days"] = f"{per_hh['n'].max() / config.SEASON_LENGTH:.0f}"
+N["panel"] = f"{load_panel()['unique_id'].n_unique()}"  # under the threshold and reporting to the last day
 ```
 
 ```{python}
@@ -76,7 +77,7 @@ fig
 - **Finding:** gaps are rare. The median household misses `{python} N['median_share']`% of its readings and the worst `{python} N['max_share']`%. `{python} N['any_null']` of `{python} N['hh']` households have at least one gap, and `{python} N['lt100']` have fewer than 100 missing readings.
 - **Finding:** households start at different times, from `{python} N['first_start']` to `{python} N['last_start']`, so series lengths range from `{python} N['min_days']` to `{python} N['max_days']` days.
 - **Implication:** the 100-reading threshold used in this book is about 2 days of a 2-year series, so forward-filling changes little, but it hides which values were measured. The missing data chapter compares better imputations. Models that need equal-length series cannot use all households.
-- **Action:** single-household chapters forward-fill (`load_series()`). Multi-series chapters keep the `{python} N['lt100']` households under the threshold.
+- **Action:** single-household chapters forward-fill (`load_series()`). Multi-series chapters keep the households under the threshold that also report up to the last day of the data (`tsf.data.load_panel()`, `{python} N['panel']` households).
 
 ### Zeros and spikes
 
@@ -174,7 +175,7 @@ fig
 ```
 
 - **Finding:** `{python} N['evening_share']`% of the households peak in the evening (17:00 to 22:00), but the default household peaks at `{python} N['default_peak']`. Pairwise correlation between household daily profiles has a median of `{python} N['corr_med']`, ranging from `{python} N['corr_min']` to `{python} N['corr_max']`.
-- **Implication:** the default household has an unusual daily shape, and some households have opposite shapes. Results from it will not transfer automatically. One model per household (local) and one model for all (global) are both defensible; the local versus global chapters test this.
+- **Implication:** the default household has an unusual daily shape, and some households have opposite shapes. Results from it will not transfer automatically. One model per household (local) and one model for all (global) are both defensible; the local forecasting chapter measures how much accuracy varies from household to household.
 
 ## Rhythm of the default household
 
@@ -216,7 +217,7 @@ fig
 ```
 
 - **Finding:** use peaks at `{python} N['peak_t']` (`{python} N['peak_v']` kWh) and bottoms out at `{python} N['trough_t']` (`{python} N['trough_v']` kWh), a ratio of `{python} N['pt_ratio']` to 1. Between 00:00 and 06:00 the mean is `{python} N['night']` kWh, against `{python} N['day_mean']` for the rest of the day.
-- **Implication:** the daily cycle is the dominant structure, which is why every successful model so far used a season of 48. At the peak slot the 10th to 90th percentile range is `{python} N['band_lo']` to `{python} N['band_hi']` kWh, so the cycle describes the typical day, not each individual day.
+- **Implication:** the daily cycle is the dominant structure, which is why the statistical models in later chapters use a season of 48. At the peak slot the 10th to 90th percentile range is `{python} N['band_lo']` to `{python} N['band_hi']` kWh, so the cycle describes the typical day, not each individual day.
 
 ### Day of week
 
@@ -246,7 +247,7 @@ fig
 ```
 
 - **Finding:** average use ranges from `{python} N['wd_min']` kWh (`{python} N['wd_min_day']`) to `{python} N['wd_max']` kWh (`{python} N['wd_max_day']`), a spread of `{python} N['wd_spread']`%.
-- **Implication:** for this household the weekly cycle is weak next to the daily one. A weekly seasonal period (336) must be justified by accuracy, not assumed. The baselines chapter found the weekly seasonal naive more accurate than the daily one, yet an exponential smoothing model with a weekly period was less accurate than one with a daily period.
+- **Implication:** for this household the weekly cycle is weak next to the daily one. A weekly seasonal period (336) must be justified by accuracy, not assumed. The baselines chapter found the weekly seasonal naive more accurate than the daily one (over 10 test days, by a margin close to its noise), yet an exponential smoothing model with a weekly period was less accurate than one with a daily period.
 
 ### Season of the year
 
@@ -259,6 +260,7 @@ N["m_min"], N["m_min_v"] = full.sort("y").row(0)[1], f"{full['y'].min():.3f}"
 N["m_ratio"] = f"{full['y'].max() / full['y'].min():.1f}"
 daytab = d.group_by("date").agg(kwh=pl.col("y").sum(), t=pl.col("temperature").mean()).drop_nulls("t")
 N["corr"] = f"{daytab.select(pl.corr('kwh', 't')).item():.2f}"
+N["r2_daily"] = f"{100 * daytab.select(pl.corr('kwh', 't')).item() ** 2:.0f}"
 slope = np.polyfit(daytab["t"].to_numpy(), daytab["kwh"].to_numpy(), 1)[0]
 N["slope"] = f"{abs(slope):.2f}"
 assert slope < 0  # the text below says warmer days use less
@@ -289,8 +291,8 @@ fig
 
 - **Finding:** in 2013, monthly mean use is highest in `{python} N['m_max']` (`{python} N['m_max_v']` kWh) and lowest in `{python} N['m_min']` (`{python} N['m_min_v']` kWh), a ratio of `{python} N['m_ratio']`.
 - **Finding:** daily use and daily mean temperature have correlation `{python} N['corr']`, so each degree Celsius of warming goes with about `{python} N['slope']` kWh less daily use (a negative relationship).
-- **Implication:** temperature explains a large part of the slow movement of the level, which pure time series models see as a drifting mean. It is also a legitimate exogenous variable, since weather forecasts exist at forecast time. The regression chapter uses it.
-- **Caveat:** the data holds about two winters and one summer pair. Any yearly seasonality estimate rests on two cycles.
+- **Implication:** at the daily level temperature accounts for about `{python} N['r2_daily']`% of the variance of daily use ($r^2$), so it tracks much of the slow movement of the level, which pure time series models see as a drifting mean. It is also a legitimate exogenous variable, since weather forecasts exist at forecast time. The regression chapter tests it at half-hourly resolution, where it did not lower the error.
+- **Caveat:** the data covers two summers and parts of three winters (January 2012 to February 2014). Any yearly seasonality estimate rests on about two cycles.
 
 ### Holidays
 
@@ -319,6 +321,7 @@ N["hol_below"] = f"{hd.filter(pl.col('ratio') < 1).height}"
 ```{python}
 #| label: tbl-holidays
 #| tbl-cap: "Daily use on bank holidays relative to the median non-holiday day of the same weekday (ratio below 1 means less than usual)."
+#| output: asis
 show = hd.select("date", pl.col("holidays").str.slice(0, 32).alias("holiday"), "kwh", "typ", "ratio")
 print(show.to_pandas().to_markdown(index=False, floatfmt=".2f"))
 ```
@@ -335,6 +338,7 @@ a = acf(series["y"].to_numpy(), nlags=nl, fft=True)
 for k, name in [(1, "lag1"), (24, "lag24"), (48, "lag48"), (96, "lag96"), (336, "lag336"), (672, "lag672")]:
     N[name] = f"{a[k]:.2f}"
 N["lag_gap"] = f"{abs(a[48] - a[336]):.2f}"
+assert a[336] > a[48]  # the figure caption says the weekly lag is slightly higher than the daily lag
 ```
 
 ```{python}
@@ -359,7 +363,7 @@ fig
 | Weekly cycle is weak for this household | Weekly terms must earn their keep | baselines, regression, MSTL |
 | Winter use is `{python} N['m_ratio']` times summer use and tracks temperature (r = `{python} N['corr']`) | Temperature as an exogenous variable | regression, feature engineering |
 | Heavy right tail, `{python} N['n_zero']` exact zeros | MAE as the headline metric, no multiplicative models, careful transforms | metrics, ETS, target transforms |
-| Scale differs by `{python} N['lvl_ratio']` times across households | Scaled metrics (MASE), per-series normalisation for global models | local vs global |
+| Scale differs by `{python} N['lvl_ratio']` times across households | Scaled metrics (MASE), per-series normalisation for global models | forecastability, local forecasting |
 | Short gaps in `{python} N['any_null']` of `{python} N['hh']` households | Compare imputation methods, keep the original nulls | missing data |
 | Holiday effects vary from `{python} N['hol_lo']` to `{python} N['hol_hi']` times typical | Expect large errors on holidays, test a holiday feature | feature engineering |
 | Strong lag 1 and lag 48 autocorrelation | Lag features and autoregressive terms | ARIMA, machine learning chapters |

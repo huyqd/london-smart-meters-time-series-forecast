@@ -1,0 +1,83 @@
+---
+title: "Glossary"
+---
+
+Terms used across the book, in alphabetical order. Each entry gives a short definition as the book uses it and the place where the term is introduced. "Ch." means chapter; "App." means appendix.
+
+## A to C
+
+- **ACF (autocorrelation function).** The correlation of a series with itself shifted by $k$ steps, plotted against the lag $k$. Peaks at multiples of 48 reveal the daily cycle of half-hourly data, and lag 336 the weekly one. Ch. 01.
+- **Adaptive conformal inference (ACI).** An online rule that lowers the working miss level $\alpha_t$ after every interval that misses and raises it after every hit, so that the long-run miss rate converges to the target $\alpha$ for any sequence of data. App. C.
+- **AIC, AICc.** Akaike's information criterion: minus twice the log likelihood plus a penalty for the number of parameters. AICc corrects it for small samples. Used by automatic model selection (AutoETS, AutoARIMA), which optimises one-step fit, not multi-step accuracy. Ch. 04.
+- **ARIMA.** Autoregressive integrated moving average model: the differenced series is a linear function of its own past values (AR part, order $p$) and of past forecast errors (MA part, order $q$), after $d$ differences. Ch. 05.
+- **Availability rule.** A feature may be used only if its value is known, or can be forecast, at the moment the forecast is made. Past target values are known only up to the origin (a recursive forecast fills lags shorter than the horizon with its own forecasts); calendar features are known for any future time; temperature needs a forecast, so evaluating with the observed values is a best case. Ch. 09.
+- **Baseline.** A simple forecast (naive, seasonal naive, historic average, random walk with drift) that every model must beat to count as a result. The weekly seasonal naive is the main bar in this book. Ch. 03.
+- **Box-Cox transform.** A family of power transforms, $(y^\lambda - 1)/\lambda$ for $\lambda \ne 0$ and $\log y$ for $\lambda = 0$, used to stabilise variance. It needs positive values, so the exact zeros in our data need care. Ch. 07 (TBATS) and Ch. 10.
+- **Calibration (of a probabilistic forecast).** Agreement between stated probabilities and observed frequencies: an 80% interval contains the outcome 80% of the time, and the PIT is uniform. Probabilistic and marginal calibration are different properties. App. A.
+- **Calibration set.** In split conformal prediction, the data held out from model fitting and used only to compute the conformity scores that set the interval width. App. B.
+- **Conditional coverage.** Coverage at each input value $x$ rather than on average over $x$. No method can guarantee it in finite samples without assumptions; conformal methods guarantee marginal coverage. App. B.
+- **Conformal prediction.** A way to turn any point forecaster into prediction sets with a finite-sample coverage guarantee, assuming only that calibration and test points are exchangeable. App. B; applied in Ch. 18.
+- **Conformity score.** A function $V(x, y)$ that measures how unusual the value $y$ is at input $x$ (large means unusual), for example the absolute residual $|y - \hat f(x)|$. Conformal intervals keep every $y$ whose score is below a quantile of the calibration scores. Also called a nonconformity score. App. B.
+- **Covariate shift.** A change in the distribution of the inputs $X$ between calibration and test data while the relation $Y \mid X$ stays the same. It breaks exchangeability and is corrected by weighted conformal prediction. App. C.
+- **Coverage.** The share of actual values that fall inside a prediction interval, reported as `coverage_80` and `coverage_95`. It checks calibration of one interval but is not a scoring rule: a very wide interval can have perfect coverage. Ch. 03; App. A.
+- **Cross-validation window.** One forecast origin (cutoff) in rolling-origin evaluation: fit on all data before the cutoff, forecast the next `H` = 48 half hours, score. The `single-h48-cv10` protocol uses 10 consecutive daily windows. Ch. 00.
+- **CRPS (continuous ranked probability score).** A proper score for a whole forecast distribution: the integrated squared difference between the forecast CDF and the step function at the outcome. It has the units of the data, reduces to the absolute error for a point forecast, and equals twice the pinball loss averaged over all quantile levels. App. A; used in Ch. 17.
+- **Cutoff.** The last time stamp of the training data in a cross-validation window; the forecast starts at the next half hour. Ch. 00.
+
+## D to L
+
+- **Decomposition.** Splitting a series into trend, seasonal and remainder components. Classical decomposition assumes a fixed seasonal shape; STL and MSTL let it change. Ch. 02.
+- **Differencing.** Replacing $y_t$ by $y_t - y_{t-1}$ (or by $y_t - y_{t-s}$ for a seasonal difference) to remove a trend or a seasonal level. Used in ARIMA (Ch. 05) and as a target transform for machine learning models (Ch. 10).
+- **Direct strategy.** Multi-step forecasting with one model per horizon step $h$, each trained to predict $y_{t+h}$ from information available at the origin $t$. No forecast is fed back as an input. Ch. 12.
+- **DirRec (direct-recursive) strategy.** One model per horizon step, where the model for step $h$ also receives the forecasts of steps $1$ to $h-1$ as inputs. Ch. 12.
+- **Dynamic regression.** A regression on external variables whose errors follow an ARIMA model instead of being assumed independent. Ch. 06.
+- **Ensemble (forecast combination).** A forecast formed as a weighted average (or median) of several models' forecasts. Weights learned from data must use only windows before the one being scored. Ch. 13.
+- **ETS.** Error, Trend, Seasonal: the state-space family of exponential smoothing models, written ETS(error, trend, season) with each part None, Additive or Multiplicative, for example ETS(A,N,A). Ch. 04.
+- **Exchangeability.** The joint distribution of a set of observations does not change when they are reordered. I.i.d. data are exchangeable; time series usually are not. It is the one assumption of conformal prediction. App. B.
+- **Exogenous variable.** An input that is not the target itself, such as temperature or a holiday flag. Its value at forecast time must be known or forecast (see availability rule). Ch. 06; Ch. 09.
+- **Forecast combination puzzle.** The common finding that a simple average of forecasts is hard to beat by weights estimated from data. Ch. 13.
+- **Forecastability.** How predictable a series is before any model is fitted, measured by quantities such as the coefficient of variation or spectral entropy, and checked against realised forecast error. Ch. 08.
+- **Fourier terms.** Pairs of sine and cosine regressors $\sin(2\pi k t/m)$ and $\cos(2\pi k t/m)$, $k = 1, \dots, K$, that represent a seasonal shape of period $m$ with $2K$ parameters. Ch. 02; used in Ch. 06.
+- **Horizon.** How many steps ahead a forecast reaches. The book uses `H` = 48 half hours, one day ahead. Ch. 00.
+- **Imputation.** Filling missing values, for example by forward fill, linear interpolation, seasonal imputation or STL. Ch. 14.
+- **Iteration.** The MLflow tag that names one variant of a model, with a numeric prefix in the order tried, such as `v1-default` or `v4-ana-s48`. Ch. 00.
+- **Jensen's gap (back-transform bias).** When a model predicts the mean of a transformed target, applying a nonlinear inverse (such as $e^w$) does not give the mean of the original target. Ch. 10.
+- **Lag feature.** The value of the target $L$ steps earlier, $y_{t-L}$, used as an input to a machine learning model. Ch. 09.
+- **Leakage.** Using information in a feature or a weight that would not be available when the forecast is made, such as the target itself, a centred window, or a scaler fitted on the whole series. It inflates validation scores. Ch. 09; Ch. 13 (combination weights).
+- **Ljung-Box test.** A test of whether a group of residual autocorrelations is jointly zero. Small p-values mean the residuals still contain predictable structure. Ch. 03.
+- **Local versus global model.** A local model is fitted separately to each series, using only that series. A global model uses one set of parameters shared by all series, fitted on all of them together. Ch. 15.
+
+## M to R
+
+- **MAE (mean absolute error).** The average of $|y_t - \hat y_t|$ over the test points, in kWh per half hour. The headline point metric of the book. Ch. 03.
+- **MASE (mean absolute scaled error).** MAE divided by the in-sample MAE of the daily seasonal naive ($s$ = 48) on the training data before each cutoff. Scale-free; a value of 1 means "as accurate on the test day as seasonal naive was in-sample", not "as accurate as seasonal naive on the test day". Ch. 03.
+- **MCAR, MAR, MNAR.** Missing completely at random, missing at random (depends only on observed things), missing not at random (depends on the unseen value). The mechanism decides which imputation is safe. Ch. 14.
+- **MSTL.** Multiple seasonal-trend decomposition using LOESS: STL repeated for several seasonal periods (daily and weekly here). As a forecaster, it repeats the last cycle of each seasonal component and forecasts the seasonally adjusted series with a non-seasonal model (ETS, ARIMA or Theta). Ch. 02; as a forecaster, Ch. 07.
+- **Multi-output strategy.** One model that predicts all 48 horizon steps at once as a vector, so the steps share one fitted structure. Ch. 12.
+- **Naive forecast.** Repeat the last observed value for every future step. Ch. 03.
+- **Paired comparison (noise check).** Comparing two models window by window on the same cross-validation windows: if the mean difference in MAE is smaller than about two standard errors of the per-window differences, the models are not distinguishable on this evidence. Ch. 04; `tsf.evaluation.paired_compare`.
+- **Pinball loss (quantile loss).** The loss for a quantile forecast $q$ at level $\tau$: $\tau(y - q)$ if $y \ge q$ and $(1 - \tau)(q - y)$ otherwise. It is minimised in expectation by the true $\tau$ quantile and is the training loss of quantile regression. App. A; used in Ch. 17 and Ch. 24.
+- **PIT (probability integral transform).** The forecast CDF evaluated at the outcome, $F(y)$. Uniform for a calibrated forecast; a U-shaped histogram means intervals too narrow, a hump means too wide. App. A.
+- **Prediction interval.** A range $[l, u]$ that should contain the future value with a stated probability, such as 80% or 95% (`config.LEVELS`). Model-based intervals assume normal, uncorrelated errors; conformal intervals assume exchangeability. Ch. 03; Ch. 17.
+- **Proper scoring rule.** A score whose expected value is best when the forecaster reports their true belief, so it cannot be gamed. The log score, CRPS, pinball loss and interval score are proper. App. A.
+- **Protocol.** The fixed evaluation setup that makes runs comparable: series, horizon, number of windows and step size. The book uses `single-h48`, `single-h48-cv10` and `block7-h48`, each an MLflow experiment, and only ranks runs within one protocol. Ch. 00.
+- **Quantile forecast.** A forecast of the value below which the outcome falls with probability $\tau$, for one or several levels $\tau$. A central $(1-\alpha)$ prediction interval is the pair of quantiles at $\alpha/2$ and $1 - \alpha/2$. App. A; Ch. 17.
+- **Recursive strategy.** Multi-step forecasting with one one-step model: each forecast is appended to the history and used as an input for the next step. The default of `mlforecast`. Ch. 12.
+- **Residual.** The difference between an actual value and a model's fitted or forecast value, $e_t = y_t - \hat y_t$. Good residuals are uncorrelated and have mean zero. Ch. 03.
+- **RMSE (root mean squared error).** The square root of the average squared error, in kWh. It weighs large misses more than MAE does. Ch. 03.
+
+## S to Z
+
+- **SARIMA.** Seasonal ARIMA: ARIMA with additional AR, MA and differencing terms at the seasonal lag $s$ (48 here), written ARIMA$(p,d,q)(P,D,Q)_s$. Ch. 05.
+- **Seasonal naive.** Repeat the value from one season earlier: the same half hour yesterday ($s$ = 48, daily) or a week ago ($s$ = 336, weekly). The weekly version is the main baseline of the book. Ch. 03.
+- **Seasonal period.** The number of steps in one repeating cycle: 48 for a day and 336 for a week of half-hourly data (`config.SEASON_LENGTH`, `config.WEEK_LENGTH`). Ch. 00.
+- **SHAP values.** A decomposition of one prediction into additive contributions from each feature, used to see what a tree model relies on. Ch. 11.
+- **sMAPE (symmetric mean absolute percentage error).** The average of $|y_t - \hat y_t| / (|y_t| + |\hat y_t|)$. In `utilsforecast` it lies between 0 and 1 (no factor of 2, no percent sign), so it differs from 0 to 200% versions in other tools. Ch. 03.
+- **Split conformal prediction.** Fit the model on one part of the data, compute conformity scores on a held-out calibration part, and set the interval half-width to the $\lceil (1-\alpha)(n+1) \rceil$-th smallest score. App. B; Ch. 18.
+- **Stationarity.** A series whose mean, variance and autocorrelation do not change over time. ARIMA models a series that is stationary after differencing. Ch. 05.
+- **STL.** Seasonal-trend decomposition using LOESS, a decomposition that lets the seasonal shape drift slowly over time. Ch. 02.
+- **Target transform.** A change applied to the target before fitting and inverted after forecasting, such as differencing, scaling or `log1p`. Ch. 10.
+- **TBATS.** A state-space model with Trigonometric seasonality, Box-Cox transform, ARMA errors, Trend and Seasonal components, able to handle several seasonal periods. Ch. 07.
+- **Theta method.** Deseasonalise, average a straight-line extrapolation with a simple exponential smoothing forecast of the curvature-doubled series, and add the seasonal pattern back. The result equals simple exponential smoothing with a drift of half the least squares slope per step. Ch. 07.
+- **Weighted conformal prediction.** Conformal prediction where calibration scores carry weights, for example the likelihood ratio of test to training inputs under covariate shift, or weights that favour recent data. App. C.
+- **Winkler score (interval score).** For a central $(1-\alpha)$ interval $[l, u]$: the width $u - l$ plus $2/\alpha$ times the distance by which the outcome falls outside the interval. Lower is better; it rewards narrow intervals and penalises misses. Reported as `winkler_80` and `winkler_95`. Ch. 03; defined in App. A.

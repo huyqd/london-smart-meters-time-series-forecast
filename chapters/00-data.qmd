@@ -1,10 +1,8 @@
----
-title: "The data and the evaluation setup"
----
+# The data and the evaluation setup {.unnumbered}
 
 ## Why this chapter
 
-- Every later chapter uses the same data and the same test window, so models can be compared fairly.
+- Every later chapter uses the same data and the same evaluation protocols, so models can be compared fairly.
 - This chapter explains where the data comes from, what was cleaned, and what the shared evaluation setup is.
 - Read it once; later chapters only import the helpers (`tsf.data`, `tsf.config`).
 
@@ -15,7 +13,7 @@ import polars as pl
 import plotly.express as px
 
 from tsf import config
-from tsf.data import load_long, load_series
+from tsf.data import load_long, load_panel, load_series
 from tsf.plotting import setup_plotly
 
 setup_plotly()
@@ -31,12 +29,14 @@ N = {}  # numbers quoted in the text
 ```{python}
 #| label: dataset-summary
 #| tbl-cap: "Size of the processed dataset used in this book."
+#| output: asis
 all_data = load_long(blocks=None)
 N["rows"] = f"{all_data.height:,}"
 N["households"] = f"{all_data['unique_id'].n_unique()}"
 N["start"] = f"{all_data['ds'].min():%Y-%m-%d}"
 N["end"] = f"{all_data['ds'].max():%Y-%m-%d}"
 N["block7"] = f"{all_data.filter(pl.col('file') == config.DEFAULT_BLOCK)['unique_id'].n_unique()}"
+N["panel"] = f"{load_panel()['unique_id'].n_unique()}"  # households used by the block7-h48 protocol
 
 per_block = (
     all_data.group_by("file")
@@ -47,7 +47,7 @@ print(per_block.to_pandas().to_markdown(index=False, floatfmt=",.0f"))
 ```
 
 - The processed data holds `{python} N['rows']` half-hourly rows for `{python} N['households']` households, from `{python} N['start']` to `{python} N['end']`.
-- Block 7 has `{python} N['block7']` households.
+- Block 7 has `{python} N['block7']` households. `{python} N['panel']` of them have fewer than 100 missing readings and report up to the last day of the data; `tsf.data.load_panel()` returns these, and the multi-household chapters use them.
 
 ## From raw files to a tidy table
 
@@ -76,6 +76,7 @@ In the Kaggle bank holiday file, 8 of the 25 dates have day and month swapped, f
 ```{python}
 #| label: default-series
 #| tbl-cap: "The default series: one household, half-hourly."
+#| output: asis
 series_raw = load_series(fill=None)
 series = load_series()
 N["id"] = config.DEFAULT_ID
@@ -115,6 +116,7 @@ All values live in `tsf.config`; chapters never hard-code them.
 ```{python}
 #| label: protocol-table
 #| tbl-cap: "Constants every chapter imports from tsf.config."
+#| output: asis
 train_end = series["ds"].sort()[-config.H - 1]
 test_start = series["ds"].sort()[-config.H]
 N["train_end"] = f"{train_end:%Y-%m-%d %H:%M}"
@@ -134,20 +136,20 @@ print(pd.DataFrame(rows, columns=["Setting", "Value"]).to_markdown(index=False))
 ```
 
 - **Training data** ends at `{python} N['train_end']`. **Test window:** `{python} N['test_start']` to `{python} N['test_end']`, the last 48 half hours.
-- The test window is the **last day only**. It is a noisy estimate: one unusual day can change the ranking. Chapters that need a steadier comparison use the `single-h48-cv10` protocol (10 windows).
+- The test window is the **last day only**. It is a noisy estimate: one unusual day can change the ranking. The single-household model chapters therefore also report the `single-h48-cv10` protocol (10 windows) and base their decisions on it.
 - **Protocols** are the unit of comparison. Runs are only ranked against runs with the same protocol (see @sec-tracking).
 
 | Protocol | Series | Horizon | Windows | Used for |
 |---|---|---|---|---|
-| `single-h48` | one household | 48 | 1 | most chapters |
-| `single-h48-cv10` | one household | 48 | 10 | steadier comparison |
-| `block7-h48` | 50 households of block 7 | 48 | 1 | local vs global chapters |
+| `single-h48` | one household | 48 | 1 | first look in the single-household model chapters |
+| `single-h48-cv10` | one household | 48 | 10 | decisions: the steadier comparison |
+| `block7-h48` | block 7 households from `load_panel()` | 48 | 1 | local forecasting (one model per household) |
 
 ## How results are tracked {#sec-tracking}
 
 - Every model that appears in a results table is logged to **MLflow** (`tsf.tracking`).
 - One MLflow *experiment* per protocol. Each *run* is tagged with the chapter, model family, model name and an **iteration** slug such as `v1-default` or `v2-fourier-k10`.
-- The iteration slug is how we compare refinements of the same model. The final chapter plots what each iteration bought.
+- The iteration slug is how we compare refinements of the same model. Each model chapter's results table lists its iterations in the order tried, and the ensembles chapter combines runs across chapters.
 - Re-rendering a chapter logs new runs; the comparison keeps only the newest run for each (protocol, chapter, model, iteration).
 
 ```bash

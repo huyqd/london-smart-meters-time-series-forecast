@@ -46,3 +46,29 @@ Seconds (MLflow reads, tiny numpy). Slowest chunk: `variance-demo` (simulation) 
 - If a family's best run lacks the full 10 cutoffs the `assert` stops the render (intended).
 - Family labels with duplicate model names get a `(family)` suffix; any model name containing a colon or being named like an ensemble rule (Mean, Median...) would clash (unlikely).
 - fit_seconds for members may be null in odd runs; handled with `fill_null(0)`.
+
+## Second pass
+
+1. **Bugs found and fixed**
+- No further code bugs found (coordinator had already fixed the four `if READY:` figures that ended with a bare `fig`). Selection is correct per family: lowest cv10 MAE per family among chapters < 13; ml-boosting picks LightGBM ch11 (0.1960) over XGBoost ch12 v4 (0.1962), a near tie. 11 members, 3 ML (LightGBM, RandomForest, LinearRegression ml-linear). Ensemble `fit_seconds` 143.6 s = members' sum (ARIMA 103 s, 72%) + under 1 ms combining; text and tables already said so.
+2. **Claims corrected**
+- "Averaging their forecasts often beats picking one" -> literature claim plus "whether it does on our household is the question" (it does not: 0 of 6 rules beat ARIMA).
+- Leak bullet "does not change the comparison between combination rules" -> the leak flatters rules unequally (mean +0.019 kWh MAE on windows 6-10 vs median -0.0003), pointing to the new leak-free check.
+- "This is why we pick the best run per family" -> not a guarantee; 5 members do not beat the weekly seasonal naive (RandomForest, ml-linear LR, Prophet, Theta, TBATS), stated in computed text.
+- Diversity bullet: different families do not guarantee low correlation (mean rho 0.85).
+- Within-family "errors expected to be highly correlated" -> measured: 1.00 (ETS v4 and v6), mean 0.198 vs best 0.197 ("not lower").
+- Old flat result bullets replaced by computed-heading bullets (`beat_head`, `robust_head`, `learned_head`, `puzzle_text`, `rmse_dir`).
+3. **Interpretation added**
+- Members stated explicitly (`members_text`, `ml_members`, `n_weak`, `weak_text`) in new chunk `members-numbers`.
+- Diversity: `var_formula` (0.86 vs measured 0.86), `sd_cut` (7%), `formula_head`.
+- Results bullets: rank, convexity, robust rules, learned weights, stacking top weight (`nnls_top`), RMSE, baseline (`n_ens_beat_sn` 6/6), cost (`member_seconds`, `slowest_*`, `combine_ms`), single day labelled "unweighted rules only" (`single_n_rules`=3, `single_median_mae`, `single_n_beat_median`=3).
+- New `tbl-noise` (paired per-window MAE): Median vs ARIMA +0.0008, SE 0.0027, |t| 0.3 not distinguishable; Mean vs ARIMA +0.0074, |t| 2.1 borderline; Mean vs Median +0.0067, |t| 2.0 borderline; inverse vs mean |t| 1.2, stacking 0.1, best-3 0.0; MSE Mean vs ARIMA |t| 0.5. Keys `*_diff/_se/_t/_v`, `mse_t/v`.
+- New `tbl-leak-free` (unlogged): per-family selection on windows 1-5, score 6-10. 3 families change winner (ml-boosting, ml-tree, tbats); best single on 1-5 is still ARIMA v4 (0.204); worst leak-free member TBATS v4 0.489. Mean 0.213 leaky -> 0.232 leak-free (SN on same windows 0.241); median 0.204 -> 0.203, vs best single |t| 0.1. Keys `lf_*`, `lk_*`, `lf_reading`.
+- `## Takeaways` (6 bullets): no rule beats best member; correlation caps the gain; prefer median when pool has weak members; learned weights not worth it; cost = sum of members; when to use.
+4. **Verified by running** all chunks (LOG=False, figures not shown) against /tmp/13-ensembles/ml/mlflow.db copy; all numbers above are outputs. Inline check: every inline expression evaluated in document order, 0 errors, no NaN. No em dashes, labels unique.
+5. **Not verified / risks**
+- Not rendered. Mean vs ARIMA (|t| 2.09) and mean vs median (|t| 2.03) sit at the 2-SE threshold: verdict wording is computed, but the takeaway "prefer the median" heading is fixed text (supported also by the leak-free check).
+- `combine_ms` is wall-clock and varies per render (0.8 to 1.1 ms seen).
+- Leak-free chunk downloads ~66 artifacts (a few seconds); runs without 10 cutoffs are skipped.
+- `LOG = True` in the chapter: the coordinator's render logs 6 + 3 new runs (latest_runs keeps newest).
+6. **Shared changes requested**: none.

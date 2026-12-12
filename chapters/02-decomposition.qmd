@@ -6,7 +6,7 @@ title: "Time series decomposition"
 
 - Decomposition splits a series into **trend**, **seasonality** and **remainder**. It answers "which part of this series is predictable structure and which part is left over?" before any forecasting model is chosen.
 - It tells us how many seasonal periods to model (daily, weekly, or both), how strong each one is, and whether the seasonal shape is stable over time.
-- It also produces the building blocks used later: MSTL is a forecasting component in the statistical models chapter, and Fourier terms are regression features.
+- It also produces the building blocks used later: Fourier terms are the seasonal features of the regression chapter, and MSTL is a forecasting model in the Theta, TBATS and MSTL chapter.
 
 ```{python}
 #| label: setup
@@ -166,6 +166,7 @@ plot_decomposition(
 ```{python}
 #| label: tbl-strength
 #| tbl-cap: "Component strength by method (0 to 1) and the share of the series variance left in the remainder. Weekly is only defined for MSTL."
+#| output: asis
 print(table.to_markdown(index=False, floatfmt=".3f", missingval="-"))
 ```
 
@@ -182,7 +183,7 @@ N["r1"], N["r48"], N["r336"] = f"{a[1]:.2f}", f"{a[M_DAY]:.2f}", f"{a[M_WEEK]:.2
 ```
 
 - **No.** The MSTL remainder has autocorrelation `{python} N['r1']` at lag 1, `{python} N['r48']` at lag 48 and `{python} N['r336']` at lag 336. For white noise all three would be near 0 (the 95% band is about $\pm 0.01$ for `{python} f"{n:,}"` points).
-- The lag 1 value is the same short-term persistence found in the baseline and ETS chapters: what happened a half hour ago predicts the next half hour beyond the daily and weekly patterns. A forecasting model for the remainder can use it. This is what MSTL plus ARIMA or ETS does in a later chapter.
+- The lag 1 value is short-term persistence: what happened a half hour ago predicts the next half hour beyond the daily and weekly patterns. The baseline and ETS chapters find the same thing in their residuals. A forecasting model for the remainder can use it: the Theta, TBATS and MSTL chapter forecasts the seasonally adjusted series (trend plus remainder) with ETS, Theta and ARIMA models.
 
 ### The trend is not flat
 
@@ -215,7 +216,7 @@ fig
 ```
 
 - **Finding:** the trend runs from `{python} N['tr_lo']` kWh (monthly mean, lowest in `{python} N['tr_lo_m']`) to `{python} N['tr_hi']` kWh (highest in `{python} N['tr_hi_m']`) per half hour, and has correlation `{python} N['corr_temp']` with the 30-day mean temperature.
-- **Implication:** with only daily and weekly periods in the model, the yearly cycle lands in the "trend". That is a real, temperature-driven effect, so temperature is a candidate exogenous variable (regression chapter) and a yearly seasonal term is only weakly identified from about two years of data (two cycles).
+- **Implication:** with only daily and weekly periods in the model, the yearly cycle lands in the "trend". That is a real, temperature-driven effect, so temperature is a candidate exogenous variable (tested in the regression chapter) and a yearly seasonal term is only weakly identified from about two years of data (two cycles).
 - **Correction to an earlier version of this analysis:** the previous notebook said the trend was "essentially flat". It is not; it moves by a factor of `{python} f"{by_month.max() / by_month.min():.1f}"` over the year.
 
 ### Why one fixed daily shape fits poorly
@@ -286,6 +287,7 @@ N["f_month_resid"] = four.remainder_share.iloc[3]
 ```{python}
 #| label: tbl-fourier
 #| tbl-cap: "Seasonal strength of Fourier regressions on the LOESS-detrended series. The trend here is a LOESS smooth with a span of 10% of the data."
+#| output: asis
 print(four.to_markdown(index=False, floatfmt=".3f"))
 ```
 
@@ -293,7 +295,7 @@ print(four.to_markdown(index=False, floatfmt=".3f"))
 - **Resolution is not the reason either.** Using 24 harmonics instead of 10 gives `{python} f"{N['f_k24']:.2f}"`.
 - **A shape that changes with the season helps, but only partly.** Letting the daily shape scale by month raises strength to `{python} f"{N['f_month']:.2f}"`, which still trails STL (`{python} f"{N['stl_daily']:.2f}"`).
 - **Reading:** with a fixed shape, about `{python} f"{100 * four.remainder_share.iloc[1]:.0f}"`% of the variance stays in the remainder, against `{python} f"{100 * N['mstl_resid']:.0f}"`% for MSTL. The seasonal pattern changes over time, and the more flexibly a method lets it change, the more variance it assigns to seasonality.
-- **Caution:** part of STL's higher score is flexibility, not insight. A seasonal component that can change every week also absorbs week-specific noise. Whether that helps depends on the forecast, which the next chapters test.
+- **Caution:** part of STL's higher score is flexibility, not insight. A seasonal component that can change every week also absorbs week-specific noise. Whether that helps depends on the forecast, which the model chapters test (MSTL as a forecaster in the Theta, TBATS and MSTL chapter).
 
 ## Automatic features with `tsfeatures`
 
@@ -314,6 +316,7 @@ N["ts_trend"] = float(feats["trend"].iloc[0])
 ```{python}
 #| label: tbl-tsfeatures
 #| tbl-cap: "STL features from tsfeatures for the default household (single period of 48)."
+#| output: asis
 print(feats.T.rename(columns={0: "value"}).to_markdown(floatfmt=".3f"))
 ```
 
@@ -324,7 +327,7 @@ print(feats.T.rename(columns={0: "value"}).to_markdown(floatfmt=".3f"))
 ## Takeaways
 
 - Daily seasonality is the dominant structure (strength `{python} f"{N['mstl_daily']:.2f}"`), the weekly cycle is weaker (`{python} f"{N['mstl_weekly']:.2f}"`), and about `{python} f"{100 * N['mstl_resid']:.0f}"`% of the variance is left after both.
-- The **remainder is not noise**: lag 1 autocorrelation is `{python} N['r1']`. A model that uses recent values can beat any pure seasonal pattern.
+- The **remainder is not noise**: lag 1 autocorrelation is `{python} N['r1']`. A model that also uses recent values has information that a pure seasonal pattern ignores.
 - The **trend is a temperature-driven yearly cycle**, not a flat line. The seasonal shape also changes size across the year (a factor of `{python} N['amp_ratio']` between July and December).
 - Method choice changes the answer: classical (`{python} f"{N['cl_daily']:.2f}"`), STL (`{python} f"{N['stl_daily']:.2f}"`) and Fourier (`{python} f"{N['f_ols']:.2f}"`) give very different daily strength on the same series. In-sample strength measures flexibility as well as structure.
 - In practice: run MSTL first to see which periods matter and whether the remainder is white. Use the result to decide the model, not to claim accuracy.

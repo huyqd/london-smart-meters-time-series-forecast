@@ -1,0 +1,612 @@
+---
+title: "Probabilistic deep learning"
+---
+
+## Why this chapter
+
+- A point forecast says "0.3 kWh at 18:00". A planner also needs "and with 80% probability between 0.1 and 0.9 kWh". Chapter 17 produced such intervals from statistical models and chapter 18 from conformal prediction. This chapter asks the same question of **neural networks**.
+- A network can output uncertainty in two ways. It can output the **parameters of a probability distribution** (a mean and a scale, for example) and be trained by maximum likelihood. Or it can output **several quantiles directly** and be trained with the pinball loss. We fit both kinds on the default household.
+- The book's interval metrics are coverage and the Winkler score at the 80% and 95% levels (`config.LEVELS`). Every model here is configured to produce exactly those levels, so its numbers sit in the same table as the ETS, ARIMA, chapter 17 and chapter 18 intervals.
+- Chapters 20 to 22 introduce neural network architectures as point forecasters. Here we keep the architectures simple and change only the **output head and the loss**.
+
+```{python}
+#| label: setup
+import logging
+import time
+import warnings
+
+import numpy as np
+import pandas as pd
+import plotly.graph_objects as go
+import polars as pl
+import torch
+from neuralforecast import NeuralForecast
+from neuralforecast.losses.pytorch import DistributionLoss, MQLoss
+from neuralforecast.models import NHITS, DeepAR
+
+from tsf import config, tracking
+from tsf.cvrun import CVVariant, run_variants
+from tsf.data import load_series
+from tsf.evaluation import paired_compare, window_mae
+from tsf.plotting import setup_plotly
+
+warnings.filterwarnings("ignore")
+for _name in ("pytorch_lightning", "lightning", "lightning.pytorch", "lightning_fabric"):
+    logging.getLogger(_name).setLevel(logging.ERROR)
+torch.set_num_threads(config.TORCH_THREADS)  # fixed thread count: repeatable numbers and comparable fit times between renders
+setup_plotly()
+CHAPTER = "24-probabilistic-deep-learning"
+CV10 = "single-h48-cv10"
+N = {}  # numbers quoted in the text
+series = load_series()
+N["n_zeros"] = int((series["y"] == 0).sum())
+N["share_zeros"] = 100 * N["n_zeros"] / series.height
+
+
+def md(df, **kw):
+    """Markdown table with NaN shown as a dash (tabulate only treats None as missing)."""
+    return df.astype(object).where(df.notna(), None).to_markdown(missingval="-", **kw)
+```
+
+## Intuition
+
+- **Distribution head.** The network predicts, for every future half hour, the shape of a bell (or a heavier-tailed bell): where its centre is and how wide it is. Training rewards the network when the observed value falls where the predicted bell is high. Intervals are read off the bell afterwards.
+- **Quantile head.** The network predicts a few numbers per half hour directly: "10% of outcomes fall below this", "50% below this", "90% below this". Training penalises a low quantile that ends up above the observation, and a high quantile that ends up below it, with asymmetric weights. No distribution is assumed.
+- An analogy: the distribution head is a weather forecaster who says "a normal distribution centred on 12 degrees with spread 3"; the quantile head is one who says "90% sure it stays below 16, 90% sure it stays above 8". The first is more compact and lets you compute any probability; the second makes no promise about the shape between the stated quantiles.
+
+```{python}
+#| label: fig-pinball
+#| fig-cap: "The pinball loss for three quantile levels as a function of the error u = y - q. For tau = 0.9 an observation above the quantile (u > 0) costs nine times more than one the same distance below it, which pushes the 0.9 quantile up until about 90% of observations fall below it."
+u = np.linspace(-1, 1, 201)
+fig = go.Figure()
+for tau in (0.1, 0.5, 0.9):
+    fig.add_scatter(x=u, y=np.maximum(tau * u, (tau - 1) * u), name=f"tau = {tau}")
+fig.update_layout(xaxis_title="error u = y - q (kWh)", yaxis_title="pinball loss (kWh)", height=350,
+                  margin=dict(l=40, r=10, t=20, b=40))
+fig
+```
+
+## The model in depth
+
+### Distribution heads and negative log-likelihood
+
+Let $\mathbf{x}_t$ be the input window (the last `input_size` half hours) and $h = 1, \dots, H$ the forecast step, with $H = 48$. A network $g$ with weights $\mathbf{w}$ maps the window to one parameter vector per step,
+
+$$\boldsymbol\theta_{t+h} = g_h(\mathbf{x}_t;\ \mathbf{w}), \qquad Y_{t+h} \mid \mathbf{x}_t \sim p(\,\cdot \mid \boldsymbol\theta_{t+h}),$$
+
+and is trained by minimising the **negative log-likelihood** (NLL) of the observed values over many training windows:
+
+$$\mathcal{L}(\mathbf{w}) = -\sum_{t}\sum_{h=1}^{H} \log p\left(y_{t+h} \mid \boldsymbol\theta_{t+h}\right).$$
+
+- **Normal**, $\boldsymbol\theta = (\mu, \sigma)$: $-\log p = \log\sigma + \frac{(y-\mu)^2}{2\sigma^2} + \text{const}$. One spike far from $\mu$ costs a squared penalty, so the network can reduce the loss either by moving $\mu$ towards spikes or by inflating $\sigma$ everywhere.
+- **Student-t**, $\boldsymbol\theta = (\nu, \mu, s)$ with degrees of freedom $\nu$, location $\mu$ and scale $s$: the penalty grows like $\log(y - \mu)^2$ instead of $(y-\mu)^2$, so a few spikes do not dominate the fit. Smaller $\nu$ means heavier tails.
+- **Tweedie** with power $\rho \in (1, 2)$: a compound Poisson-gamma distribution with $\operatorname{Var}(Y) = \phi\,\mu^{\rho}$, mean $\mu$ and dispersion $\phi$. It has a **point mass at zero** and a continuous positive part, which matches non-negative energy readings with exact zeros (`{python} N['n_zeros']` of them in our series, `{python} f"{N['share_zeros']:.2f}"`% of readings).
+- Normal and Student-t put probability on negative values, which this meter can never report. Their lower interval bounds can therefore fall below zero.
+
+How `neuralforecast` builds the parameters (read from the source of `neuralforecast.losses.pytorch`, version 3.4):
+
+- **Scale decoupling.** The series is normalised by the model's scaler (location $a$, scale $b$ per input window). For the Normal head, the raw outputs $(\tilde\mu, \tilde\sigma)$ become $\mu = a + b\,\tilde\mu$ and $\sigma = b\,(\operatorname{softplus}(\tilde\sigma) + 0.2)$; the Student-t head is similar, with $\nu = 3 + \operatorname{softplus}(\tilde\nu)$, so $\nu > 3$ always. The likelihood is evaluated on the original kWh scale.
+- **Tweedie dispersion is fixed.** The library sets $\phi = 1$ and learns only $\mu$ (the source carries a "TODO: add sigma2 dispersion"). With $\phi$ fixed, the interval width follows from the predicted mean and $\rho$; it cannot be tuned to the data's spread. We use $\rho = 1.5$.
+- **Quantiles come from samples.** At prediction time the library draws `num_samples` values (default 1000) from each predicted distribution and takes empirical quantiles. The point forecast it returns under the model's name is the **sample mean**; the median is returned too, as `-median`.
+
+### DeepAR
+
+DeepAR (Salinas et al., 2020) is the classic distribution-head network. A recurrent network (LSTM) reads the series one step at a time; at each step it outputs the parameters of the next value's distribution:
+
+$$\mathbf{z}_t = \operatorname{LSTM}(\mathbf{z}_{t-1}, y_{t-1}), \qquad \boldsymbol\theta_t = g(\mathbf{z}_t), \qquad Y_t \sim p(\cdot \mid \boldsymbol\theta_t),$$
+
+where $\mathbf{z}_t$ is the hidden state. It is trained on one-step-ahead likelihood. To forecast $H$ steps the paper draws a sample $\tilde y_{t+1}$, feeds it back as the next input, and repeats, which yields whole **sample paths**; quantiles over many paths include the uncertainty accumulated along the path.
+
+- **What `neuralforecast` 3.4 does differs** (from the source of `_predict_step_recurrent_single`): at each step it feeds back the **mean** of the predicted distribution, not a sample, and computes the quantiles of the one-step distribution at that step. The uncertainty of earlier steps is therefore not carried forward. The Diagnostics section looks at what DeepAR's intervals do across the day.
+
+### Quantile heads and the pinball loss
+
+A quantile head outputs one value per step and per quantile level $\tau \in \mathcal{T}$, $\hat q_{\tau, t+h} = g_{h,\tau}(\mathbf{x}_t; \mathbf{w})$, and is trained with the **pinball (quantile) loss**
+
+$$\rho_\tau(u) = \max\left(\tau u,\ (\tau - 1) u\right), \qquad u = y - \hat q_\tau,$$
+
+averaged over the levels (this is `MQLoss`):
+
+$$\mathcal{L}(\mathbf{w}) = \frac{1}{|\mathcal{T}|} \sum_{t}\sum_{h=1}^{H}\sum_{\tau \in \mathcal{T}} \rho_\tau\!\left(y_{t+h} - \hat q_{\tau, t+h}\right).$$
+
+- The value $q$ that minimises $\mathbb{E}\,\rho_\tau(Y - q)$ is the $\tau$-quantile of $Y$. The loss needs no distributional assumption, and $\tau = 0.5$ gives (half) the absolute error, whose minimiser is the median.
+- **Levels to quantiles.** A central interval at level $L$% uses $\tau = \tfrac{1}{2}(1 - L/100)$ and $1 - \tfrac{1}{2}(1 - L/100)$. With `level=config.LEVELS` = `{python} config.LEVELS`, `MQLoss` trains $\tau \in \{0.025, 0.1, 0.5, 0.9, 0.975\}$ and names the outputs `-lo-95`, `-lo-80`, `-median`, `-hi-80`, `-hi-95`, which is what `tsf.evaluation.score` expects.
+- **Link to the Winkler score.** For a central interval $[l, u]$ at miscoverage $\alpha = 1 - L/100$, the Winkler score equals $\frac{2}{\alpha}\left[\rho_{\alpha/2}(y - l) + \rho_{1-\alpha/2}(y - u)\right]$ (expand the three cases: $y$ below, inside, above). Training on the pinball loss at those two levels is therefore training on the Winkler score up to a constant, which is not true of the likelihood losses.
+- **Quantile crossing.** Each quantile has its own output, and nothing forces $\hat q_{0.1} \le \hat q_{0.5} \le \hat q_{0.9}$. `MQLoss` does not sort its outputs. We count crossings below.
+
+## Assumptions and failure modes
+
+- **The distribution family is an assumption.** A Normal head assumes symmetric, light-tailed errors; this household's readings are skewed with spikes (see chapter 01). A wrong family gives intervals with the wrong shape even if the centre is right.
+- **Support.** Normal and Student-t allow negative energy. Tweedie respects the zero bound, but in this library with a fixed dispersion.
+- **Calibration is not guaranteed.** Maximum likelihood and the pinball loss are calibrated only in the limit of a well-specified model and enough data. On 10 test days, a coverage of 76% instead of 80% can be noise; the chapter checks this with per-window spread.
+- **Monte Carlo noise.** Distribution-head quantiles are estimated from a finite number of samples. We fix the seeds so the numbers repeat.
+- **Training noise.** Neural networks depend on the random initialisation and the number of training steps. One seed per variant is a single draw; small differences between variants should not be read as a ranking (the noise checks below address the test-day noise, not the training noise).
+- **No refit.** In the 10-window protocol each network is trained once (see Implementation), unlike the statistical chapters, which refit per window.
+
+## Implementation
+
+- **Library.** [`neuralforecast`](https://nixtlaverse.nixtla.io/neuralforecast/docs/getting-started/introduction.html) 3.4 with [`DistributionLoss`](https://nixtlaverse.nixtla.io/neuralforecast/losses.pytorch.html#distributionloss) and [`MQLoss`](https://nixtlaverse.nixtla.io/neuralforecast/losses.pytorch.html#multi-quantile-loss-mqloss). Both take `level=config.LEVELS`, so the output columns are `{model}-lo-80`, `{model}-hi-80`, `{model}-lo-95`, `{model}-hi-95`.
+- **Backbone.** To isolate the effect of the output head, four variants share one architecture, [N-HiTS](https://nixtlaverse.nixtla.io/neuralforecast/models.nhits.html) (a stack of multilayer perceptrons that forecasts all 48 steps at once; see chapters 20 to 22), with library defaults for its layers. Only the loss changes. A fifth variant is [DeepAR](https://nixtlaverse.nixtla.io/neuralforecast/models.deepar.html).
+- **Settings shared by all variants**, chosen to fit the 10-minute budget on CPU: input window of one week (`input_size = 336`), `max_steps` 300 for N-HiTS and 200 for DeepAR (DeepAR is several times slower per step), `windows_batch_size = 256`, `scaler_type = "robust"` (median and interquartile range of each input window, less sensitive to spikes than the mean and standard deviation), `accelerator = "cpu"`, two CPU threads, `random_seed = config.SEED` and `torch.manual_seed(config.SEED)` before each fit. No validation set and no early stopping: each network trains for exactly `max_steps`. DeepAR uses a 2-layer LSTM with 64 hidden units (the default is 128) and 100 trajectory samples.
+- **Point forecast.** We score the column the library returns under the model's name: the sample mean for distribution heads, and the median (`-median`, the only point output) for the quantile head. The median of the distribution heads is kept too, for a comparison in Diagnostics.
+- **Cross-validation without refit.** `NeuralForecast.cross_validation(..., refit=False)` trains each network **once**, on the data before the first forecast origin, and then forecasts every window from the latest observations. For `single-h48` the one window means the network is trained on everything before the test day. For `single-h48-cv10` the last window is forecast by a network that has not seen the 9 days before it in training (it sees them as input). Retraining per window (`refit=True`) would multiply the cost by 10. The statistical chapters refit per window, so each of their forecasts uses a model estimated up to its own forecast origin.
+- What the library does automatically: it samples training windows at random positions in the history, normalises each window with the scaler, inverts the scaling on the outputs, and (for distribution heads) draws the samples for the quantiles.
+
+```{python}
+#| label: variants
+TRAINER = dict(accelerator="cpu", enable_progress_bar=False, enable_model_summary=False, logger=False)
+COMMON = dict(h=config.H, input_size=config.WEEK_LENGTH, scaler_type="robust", random_seed=config.SEED,
+              windows_batch_size=256, **TRAINER)
+NHITS_STEPS, DEEPAR_STEPS = 300, 200
+
+
+def make_nhits(column, loss):
+    return lambda: NHITS(loss=loss, max_steps=NHITS_STEPS, alias=column, **COMMON)
+
+
+def make_deepar(column, loss):
+    return lambda: DeepAR(loss=loss, max_steps=DEEPAR_STEPS, lstm_hidden_size=64, alias=column, **COMMON)
+
+
+def nf_cv(make_model, column):
+    """cross_validate(cfg) for run_variants: train once (refit=False) and forecast every window."""
+    def run(cfg):
+        torch.manual_seed(config.SEED)
+        nf = NeuralForecast(models=[make_model()], freq=config.FREQ)
+        cv = nf.cross_validation(series, n_windows=cfg["n_windows"], step_size=cfg["step_size"], refit=False)
+        point = column if column in cv.columns else f"{column}-median"  # quantile heads only return the median
+        bounds = [f"{column}-{side}-{lv}" for lv in config.LEVELS for side in ("lo", "hi")]
+        return cv.select(
+            "unique_id", "ds", "cutoff", "y",
+            pl.col(point).cast(pl.Float64).alias(column),
+            pl.col(f"{column}-median").cast(pl.Float64).alias(f"{column}_median"),
+            *[pl.col(b).cast(pl.Float64) for b in bounds],
+        )
+    return run
+
+
+SPECS = [  # column, model, iteration, factory, loss description
+    ("DeepAR_T", "DeepAR", "v1-deepar-studentt", make_deepar, "StudentT", DistributionLoss("StudentT", level=config.LEVELS)),
+    ("NHITS_Normal", "NHITS", "v2-nhits-normal", make_nhits, "Normal", DistributionLoss("Normal", level=config.LEVELS)),
+    ("NHITS_T", "NHITS", "v3-nhits-studentt", make_nhits, "StudentT", DistributionLoss("StudentT", level=config.LEVELS)),
+    ("NHITS_Tweedie", "NHITS", "v4-nhits-tweedie-p15", make_nhits, "Tweedie rho=1.5",
+     DistributionLoss("Tweedie", level=config.LEVELS, rho=1.5)),
+    ("NHITS_MQ", "NHITS", "v5-nhits-mqloss", make_nhits, "MQLoss", MQLoss(level=config.LEVELS)),
+]
+VARIANTS = [
+    CVVariant(
+        column=col, model=model, iteration=it, cross_validate=nf_cv(factory(col, loss), col), intervals=True,
+        params={"loss": desc, "head": "quantile" if desc == "MQLoss" else "distribution",
+                "point": "median" if desc == "MQLoss" else "sample mean", "level": config.LEVELS,
+                "input_size": config.WEEK_LENGTH, "max_steps": DEEPAR_STEPS if model == "DeepAR" else NHITS_STEPS,
+                "scaler_type": "robust", "windows_batch_size": 256, "refit": False, "seed": config.SEED,
+                "accelerator": "cpu", "threads": 2, **({"lstm_hidden_size": 64} if model == "DeepAR" else {})},
+    )
+    for col, model, it, factory, desc, loss in SPECS
+]
+COLS = [s[0] for s in SPECS]
+LABEL = {s[0]: f"{s[1]} {s[4]}" for s in SPECS}
+```
+
+## Fit on London data
+
+Five variants, each logged under both protocols with family `probabilistic`.
+
+```{python}
+#| label: fit
+start = time.perf_counter()
+run_single = run_variants(series, VARIANTS, protocol="single-h48", chapter=CHAPTER, family="probabilistic")
+run_cv10 = run_variants(series, VARIANTS, protocol=CV10, chapter=CHAPTER, family="probabilistic")
+N["fit_total"] = time.perf_counter() - start
+N["n_failures"] = len(run_single.failures) + len(run_cv10.failures)
+assert N["n_failures"] == 0, {**run_single.failures, **run_cv10.failures}
+cv = run_cv10.cv
+N["s_deepar"] = run_cv10.seconds["DeepAR_T"]
+N["s_nhits_mean"] = np.mean([run_cv10.seconds[c] for c in COLS if c.startswith("NHITS")])
+```
+
+- Training and forecasting all five variants under both protocols took `{python} f"{N['fit_total']:.0f}"` seconds. One DeepAR fit (10 windows) took `{python} f"{N['s_deepar']:.0f}"` s, one N-HiTS fit `{python} f"{N['s_nhits_mean']:.0f}"` s on average. DeepAR is slower by design: its recurrent network reads the input one step at a time and forecasts the 48 steps one after another, while N-HiTS outputs all 48 at once.
+
+```{python}
+#| label: fig-fan
+#| fig-cap: "Last three forecast windows of the 10-window protocol: actual readings (black) with the 80% (dark) and 95% (light) intervals of the N-HiTS quantile head (MQLoss) and the N-HiTS Student-t head. Look at the night hours: how far each model's lower edge reaches below zero, where no reading can fall."
+last3 = cv.filter(pl.col("cutoff").is_in(cv["cutoff"].unique().sort()[-3:])).sort("ds")
+fig = go.Figure()
+for col, color in (("NHITS_MQ", "31,119,180"), ("NHITS_T", "214,39,40")):
+    for lv, alpha in ((95, 0.12), (80, 0.25)):
+        fig.add_scatter(x=last3["ds"], y=last3[f"{col}-hi-{lv}"], line=dict(width=0), name=f"{LABEL[col]} {lv}% upper", showlegend=False)
+        fig.add_scatter(x=last3["ds"], y=last3[f"{col}-lo-{lv}"], fill="tonexty", fillcolor=f"rgba({color},{alpha})",
+                        line=dict(width=0), name=f"{LABEL[col]} {lv}%")
+    fig.add_scatter(x=last3["ds"], y=last3[col], line=dict(color=f"rgb({color})", width=1.5), name=f"{LABEL[col]} point")
+fig.add_scatter(x=last3["ds"], y=last3["y"], line=dict(color="black", width=1.5), name="actual")
+fig.update_layout(yaxis_title="energy (kWh per half hour)", height=420, margin=dict(l=40, r=10, t=20, b=40))
+fig
+```
+
+## Diagnostics
+
+### Calibration with its noise
+
+Coverage over 480 half hours looks precise, but the errors within one day are correlated, so the 10 windows are the honest unit. The table shows each variant's coverage with the standard error of its 10 per-window coverages.
+
+```{python}
+#| output: asis
+#| label: tbl-calibration
+#| tbl-cap: "Coverage of the 80% and 95% intervals over the 10 windows, with the standard error over windows, the share of lower bounds below zero (impossible values), and the number of quantile crossings. Gap columns are coverage minus nominal, in percentage points."
+def per_window_cov(frame, col, lv):
+    inside = (pl.col("y") >= pl.col(f"{col}-lo-{lv}")) & (pl.col("y") <= pl.col(f"{col}-hi-{lv}"))
+    return frame.group_by("cutoff").agg(inside.mean().alias("cov")).sort("cutoff")["cov"].to_numpy()
+
+
+def crossings(frame, col):
+    order = [f"{col}-lo-95", f"{col}-lo-80", f"{col}_median", f"{col}-hi-80", f"{col}-hi-95"]
+    a = frame.select(order).to_numpy()
+    return int((np.diff(a, axis=1) < -1e-9).any(axis=1).sum())
+
+
+rows = []
+for col in COLS:
+    row = {"variant": LABEL[col]}
+    for lv in config.LEVELS:
+        w = per_window_cov(cv, col, lv)
+        row[f"cov_{lv}"], row[f"se_{lv}"] = w.mean(), w.std(ddof=1) / np.sqrt(len(w))
+        row[f"gap_{lv}"] = 100 * (w.mean() - lv / 100)
+        row[f"t_{lv}"] = (w.mean() - lv / 100) / row[f"se_{lv}"]
+    row["neg_lo95_pct"] = 100 * float((cv[f"{col}-lo-95"] < 0).mean())
+    row["crossings"] = crossings(cv, col)
+    rows.append(row)
+calib = pd.DataFrame(rows)
+print(md(calib[["variant", "cov_80", "se_80", "gap_80", "cov_95", "se_95", "gap_95", "neg_lo95_pct", "crossings"]],
+         index=False, floatfmt=".3f"))
+CAL = calib.set_index("variant")
+N["n_points"] = cv.height
+```
+
+```{python}
+#| label: calibration-numbers
+def verdict_cov(t):
+    return "within two standard errors of nominal" if abs(t) < 2 else ("above nominal" if t > 0 else "below nominal")
+
+
+for col in COLS:
+    r = CAL.loc[LABEL[col]]
+    for lv in config.LEVELS:
+        N[f"{col}_cov{lv}"], N[f"{col}_cov{lv}_v"] = 100 * r[f"cov_{lv}"], verdict_cov(r[f"t_{lv}"])
+    N[f"{col}_neg"], N[f"{col}_cross"] = r["neg_lo95_pct"], int(r["crossings"])
+N["calibrated"] = [LABEL[c] for c in COLS if all(abs(CAL.loc[LABEL[c], f"t_{lv}"]) < 2 for lv in config.LEVELS)]
+N["calibrated_txt"] = ", ".join(N["calibrated"]) if N["calibrated"] else "none of the variants"
+N["n_cal"] = len(N["calibrated"])
+N["cov_list"] = "; ".join(f"{LABEL[c]} {N[c + '_cov80']:.0f}% / {N[c + '_cov95']:.0f}%" for c in COLS)
+N["dist_cross"] = sum(N[c + "_cross"] for c in COLS if c != "NHITS_MQ")
+```
+
+- **Coverage per variant (80% / 95%):** `{python} N['cov_list']`.
+- **Calibration verdicts at both levels** (gap smaller than two per-window standard errors): `{python} N['calibrated_txt']`. With 10 windows a gap of a few points is indistinguishable from nominal, so "within two standard errors" means "not shown to be miscalibrated", not "shown to be calibrated".
+- **DeepAR is the clear failure:** `{python} f"{N['DeepAR_T_cov80']:.0f}"`% at 80% (`{python} N['DeepAR_T_cov80_v']`) and `{python} f"{N['DeepAR_T_cov95']:.0f}"`% at 95% (`{python} N['DeepAR_T_cov95_v']`).
+- **Impossible values.** The share of 95% lower bounds below zero is `{python} f"{N['NHITS_Normal_neg']:.0f}"`% for the Normal head, `{python} f"{N['NHITS_T_neg']:.0f}"`% for Student-t, `{python} f"{N['NHITS_Tweedie_neg']:.0f}"`% for Tweedie and `{python} f"{N['NHITS_MQ_neg']:.0f}"`% for the quantile head. The symmetric families spend interval width on values the meter cannot report. The quantile head has no built-in bound either; it learns its lower quantiles from data, and still puts them below zero for part of the day. Only Tweedie rules negative values out by construction.
+- **Quantile crossing.** The quantile head produced `{python} N['NHITS_MQ_cross']` crossed rows out of `{python} N['n_points']`. Sorting the five values of each row (the rearrangement of Chernozhukov et al., 2010) repairs this, and Chernozhukov et al. show it moves the estimates closer to the true quantiles; we report the raw outputs. Distribution heads cannot cross, because all quantiles come from one distribution (`{python} N['dist_cross']` crossings in total).
+
+### Where in the day are the intervals wide?
+
+Every forecast origin is at 23:30, so forecast step $k$ is always the same time of day ($k = 1$ is 00:00, $k = 20$ is 09:30). This protocol cannot separate "further ahead" from "later in the day"; the plot below shows how width follows the daily pattern.
+
+```{python}
+#| label: fig-width
+#| fig-cap: "Average width of the 80% interval at each forecast step over the 10 windows (step 1 = 00:00, step 48 = 23:30), with the average actual reading (dashed, same axis). The N-HiTS intervals are widest around the morning peak, where readings are highest; the DeepAR intervals are narrowest there."
+wide = cv.sort("cutoff", "ds").with_columns(step=pl.int_range(1, pl.len() + 1).over("cutoff"))
+assert wide.group_by("step").agg(pl.col("ds").dt.time().n_unique())["ds"].max() == 1  # step = time of day
+width = (
+    wide.group_by("step")
+    .agg([(pl.col(f"{c}-hi-80") - pl.col(f"{c}-lo-80")).mean().alias(c) for c in COLS] + [pl.col("y").mean()]
+    + [pl.col(c).mean().alias(f"{c}_point") for c in COLS])
+    .sort("step")
+)
+fig = go.Figure()
+for c in COLS:
+    fig.add_scatter(x=width["step"], y=width[c], name=LABEL[c])
+fig.add_scatter(x=width["step"], y=width["y"], name="mean actual", line=dict(color="black", dash="dash"))
+fig.update_layout(xaxis_title="forecast step (half hours after 23:30)", yaxis_title="80% interval width / reading (kWh)",
+                  height=380, margin=dict(l=40, r=10, t=20, b=40))
+fig
+```
+
+```{python}
+#| label: width-numbers
+for c in COLS:
+    N[f"{c}_wcorr"] = float(np.corrcoef(width[c].to_numpy(), width["y"].to_numpy())[0, 1])
+peak = width.row(int(width["y"].arg_max()), named=True)
+N["peak_step"], N["peak_y"] = peak["step"], peak["y"]
+N["peak_time"] = wide.filter(pl.col("step") == peak["step"])["ds"].dt.strftime("%H:%M")[0]
+N["peak_deepar"], N["peak_nhits_t"] = peak["DeepAR_T_point"], peak["NHITS_T_point"]
+N["wcorr_list"] = ", ".join(f"{N[c + '_wcorr']:.2f} ({LABEL[c]})" for c in COLS if c.startswith("NHITS"))
+N["deepar_narrow"] = float(width["DeepAR_T"].mean() / width["NHITS_T"].mean())
+assert N["DeepAR_T_wcorr"] < 0 < min(N[f"{c}_wcorr"] for c in COLS if c.startswith("NHITS"))
+```
+
+- **The N-HiTS heads put their width where the risk is.** The correlation between the per-step width and the per-step mean reading is `{python} N['wcorr_list']`.
+- **DeepAR does the opposite** (correlation `{python} f"{N['DeepAR_T_wcorr']:.2f}"`). Its point forecast also misses the daily shape: at the peak step (`{python} N['peak_time']`, mean reading `{python} f"{N['peak_y']:.2f}"` kWh) it forecasts `{python} f"{N['peak_deepar']:.2f}"` kWh on average, against `{python} f"{N['peak_nhits_t']:.2f}"` for the N-HiTS Student-t head. Its intervals are on average `{python} f"{N['deepar_narrow']:.2f}"` times as wide as the N-HiTS Student-t intervals, so its intervals are both narrow and centred in the wrong place, which is consistent with its low coverage.
+- Why DeepAR failed is a **hypothesis** here: its 200 training steps on one-step-ahead likelihood may be too few to learn a 48-step daily cycle, and feeding back the mean (model section) turns the forecast into a smooth path that does not carry uncertainty forward. Exercise 2 separates the two.
+
+### Mean or median as the point forecast?
+
+```{python}
+#| output: asis
+#| label: tbl-mean-median
+#| tbl-cap: "MAE over the 10 windows of the two point forecasts that each distribution head provides. The quantile head has only the median."
+mm = pd.DataFrame([
+    dict(variant=LABEL[c], mae_mean=float((cv["y"] - cv[c]).abs().mean()) if c != "NHITS_MQ" else np.nan,
+         mae_median=float((cv["y"] - cv[f"{c}_median"]).abs().mean()))
+    for c in COLS
+])
+print(md(mm, index=False, floatfmt=".3f"))
+MM = mm.set_index("variant")
+N["tw_mean_mae"], N["tw_med_mae"] = MM.loc[LABEL["NHITS_Tweedie"], "mae_mean"], MM.loc[LABEL["NHITS_Tweedie"], "mae_median"]
+N["tw_better"] = "mean" if N["tw_mean_mae"] < N["tw_med_mae"] else "median"
+```
+
+- The median minimises the expected absolute error, so it is the natural point forecast for MAE, but only if the distribution is right. For the Tweedie head the `{python} N['tw_better']` scores better (MAE `{python} f"{N['tw_mean_mae']:.3f}"` for the mean, `{python} f"{N['tw_med_mae']:.3f}"` for the median). For the symmetric Normal and Student-t heads the two are close by construction. We keep the library's default (the mean) in the results, and record the choice in MLflow as `point`.
+
+### Clipping the lower bound at zero
+
+```{python}
+#| output: asis
+#| label: tbl-clip
+#| tbl-cap: "Effect of replacing negative lower bounds by zero (post-processing, not logged). Coverage cannot change because every reading is at least zero; the Winkler score can only fall, because the interval gets narrower."
+clip_rows = []
+for c in ("NHITS_Normal", "NHITS_T"):
+    clipped = cv.with_columns([pl.col(f"{c}-lo-{lv}").clip(lower_bound=0) for lv in config.LEVELS])
+    for lv in config.LEVELS:
+        a = 1 - lv / 100
+        def wink(f):
+            lo, hi, y = f[f"{c}-lo-{lv}"], f[f"{c}-hi-{lv}"], f["y"]
+            return float(((hi - lo) + (2 / a) * (lo - y).clip(lower_bound=0) + (2 / a) * (y - hi).clip(lower_bound=0)).mean())
+        clip_rows.append(dict(variant=LABEL[c], level=lv, winkler=wink(cv), winkler_clipped=wink(clipped),
+                              coverage=per_window_cov(cv, c, lv).mean(), coverage_clipped=per_window_cov(clipped, c, lv).mean()))
+clip = pd.DataFrame(clip_rows)
+assert np.allclose(clip["coverage"], clip["coverage_clipped"]) and (clip["winkler_clipped"] <= clip["winkler"] + 1e-12).all()
+print(md(clip, index=False, floatfmt=".3f"))
+_t80 = clip[(clip.variant == LABEL["NHITS_T"]) & (clip.level == 80)].iloc[0]
+N["clip_t80"], N["clip_t80_after"] = _t80["winkler"], _t80["winkler_clipped"]
+```
+
+- For the Student-t head the 80% Winkler score falls from `{python} f"{N['clip_t80']:.3f}"` to `{python} f"{N['clip_t80_after']:.3f}"` by clipping at zero. This is free for any non-negative target, and a reasonable default for the symmetric heads in practice. The results below use the unclipped intervals, as the library returns them, to keep the comparison with other chapters plain.
+
+## Results
+
+Read back from MLflow, next to the reference models: the weekly and daily seasonal naive (chapter 03), the best ETS (chapter 04, `v4-ana-s48`) and the best ARIMA (chapter 05, `v4-sarima-200-011-s48`), all with model-based intervals, plus the best interval run of chapters 17 and 18 and the best point run of chapters 20 to 22 when those chapters have logged runs.
+
+```{python}
+#| label: results
+REF_FIXED = [("03-baselines", "v2-weekly-s336"), ("03-baselines", "v1-daily-s48"),
+             ("04-exponential-smoothing", "v4-ana-s48"), ("05-arima", "v4-sarima-200-011-s48")]
+COLS_RES = ["chapter", "model", "iteration", "mae", "rmse", "mase", "coverage_80", "coverage_95", "winkler_80",
+            "winkler_95", "fit_seconds"]
+runs_cv10_all = tracking.latest_runs(CV10)
+
+
+def has(col):
+    return col in runs_cv10_all.columns
+
+
+def best_of(prefixes, metric):
+    """Best cv10 run (chapter, iteration) among chapters starting with one of ``prefixes``, by ``metric``."""
+    if not has(metric):
+        return None
+    sub = runs_cv10_all.filter(pl.col("chapter").str.starts_with(prefixes[0]) if len(prefixes) == 1 else
+                               pl.any_horizontal([pl.col("chapter").str.starts_with(p) for p in prefixes]))
+    sub = sub.filter(pl.col(metric).fill_nan(None).is_not_null())
+    if sub.is_empty():
+        return None
+    row = sub.sort(metric).row(0, named=True)
+    return row["chapter"], row["iteration"]
+
+
+REF_EXTRA = {"ch17": best_of(["17-"], "winkler_80"), "ch18": best_of(["18-"], "winkler_80"),
+             "ch20_22": best_of(["20-", "21-", "22-"], "mae")}
+REFS = REF_FIXED + [r for r in REF_EXTRA.values() if r is not None]
+
+
+def results(protocol):
+    runs = tracking.latest_runs(protocol)
+    for c in COLS_RES:
+        if c not in runs.columns:
+            runs = runs.with_columns(pl.lit(None, dtype=pl.Float64).alias(c))
+    ref = pl.any_horizontal([(pl.col("chapter") == ch) & (pl.col("iteration") == it) for ch, it in REFS])
+    return runs.filter((pl.col("chapter") == CHAPTER) | ref).select(COLS_RES).sort("winkler_80").to_pandas()
+
+
+res_single, res_cv10 = results("single-h48"), results(CV10)
+N["missing_refs"] = [k for k, v in REF_EXTRA.items() if v is None]
+N["missing_txt"] = (", ".join({"ch17": "chapter 17", "ch18": "chapter 18", "ch20_22": "chapters 20 to 22"}[k]
+                              for k in N["missing_refs"]) or "none")
+```
+
+```{python}
+#| label: tbl-results-cv10
+#| tbl-cap: "Probabilistic networks and reference models over 10 daily windows (single-h48-cv10), sorted by the 80% Winkler score (lower is better). Coverage should be close to 0.80 and 0.95. fit_seconds is the total for 10 windows (one training for the networks)."
+#| output: asis
+print(md(res_cv10, index=False, floatfmt=".3f"))
+```
+
+```{python}
+#| label: tbl-results-single
+#| tbl-cap: "The same models on the single test day (single-h48), sorted by the 80% Winkler score. One day: 48 points, so coverage moves in steps of about 2 points."
+#| output: asis
+print(md(res_single, index=False, floatfmt=".3f"))
+```
+
+- Reference chapters without logged runs at the time of rendering (their rows are absent from the tables): `{python} N['missing_txt']`.
+
+```{python}
+#| label: numbers
+def get(df, chapter, iteration, col):
+    return float(df.loc[(df.chapter == chapter) & (df.iteration == iteration), col].iloc[0])
+
+
+mine = res_cv10[res_cv10.chapter == CHAPTER]
+IT = {s[0]: s[2] for s in SPECS}
+for c in COLS:
+    for m in ("mae", "winkler_80", "winkler_95", "fit_seconds"):
+        N[f"{c}_{m}"] = get(res_cv10, CHAPTER, IT[c], m)
+b_w = mine.loc[mine["winkler_80"].idxmin()]
+b_m = mine.loc[mine["mae"].idxmin()]
+COL_OF = {v: k for k, v in IT.items()}
+N["bw_col"], N["bm_col"] = COL_OF[b_w["iteration"]], COL_OF[b_m["iteration"]]
+N["bw_label"], N["bm_label"] = LABEL[N["bw_col"]], LABEL[N["bm_col"]]
+N["bw_w80"], N["bw_w95"], N["bw_mae"] = b_w["winkler_80"], b_w["winkler_95"], b_w["mae"]
+N["bm_mae"] = b_m["mae"]
+B, E, A = "03-baselines", "04-exponential-smoothing", "05-arima"
+for key, (ch, it) in {"sn": (B, "v2-weekly-s336"), "snd": (B, "v1-daily-s48"), "ets": (E, "v4-ana-s48"),
+                      "arima": (A, "v4-sarima-200-011-s48")}.items():
+    for m in ("mae", "winkler_80", "winkler_95", "coverage_80", "coverage_95"):
+        N[f"{key}_{m}"] = get(res_cv10, ch, it, m)
+N["n_beat_sn_mae"] = int((mine["mae"] < N["sn_mae"]).sum())
+N["n_beat_arima_w80"] = int((mine["winkler_80"] < N["arima_winkler_80"]).sum())
+N["n_beat_ets_w80"] = int((mine["winkler_80"] < N["ets_winkler_80"]).sum())
+N["n_var"] = len(mine)
+pct = lambda a, b: 100 * (1 - a / b)
+N["bw_gain_w80_arima"], N["bw_gain_w80_ets"] = pct(N["bw_w80"], N["arima_winkler_80"]), pct(N["bw_w80"], N["ets_winkler_80"])
+N["bw_gain_w95_arima"] = pct(N["bw_w95"], N["arima_winkler_95"])
+N["w80_dir"] = "lower" if N["bw_gain_w80_arima"] > 0 else "higher"
+N["w95_dir"] = "lower" if N["bw_gain_w95_arima"] > 0 else "higher"
+N["bm_vs_arima_mae"] = 100 * (N["bm_mae"] / N["arima_mae"] - 1)
+s_mine = res_single[res_single.chapter == CHAPTER]
+N["s_bw_label"] = LABEL[COL_OF[s_mine.loc[s_mine["winkler_80"].idxmin(), "iteration"]]]
+N["s_same_best"] = "the same variant" if N["s_bw_label"] == N["bw_label"] else f"a different variant ({N['s_bw_label']})"
+N["s_bw_w80"] = float(s_mine["winkler_80"].min())
+N["s_arima_w80"] = get(res_single, A, "v4-sarima-200-011-s48", "winkler_80")
+N["s_dir"] = "lower" if N["s_bw_w80"] < N["s_arima_w80"] else "higher"
+for key, ref in REF_EXTRA.items():
+    if ref is not None:
+        N[f"{key}_label"] = f"{ref[0]} {ref[1]}"
+        for m in ("mae", "winkler_80", "coverage_80"):
+            N[f"{key}_{m}"] = get(res_cv10, *ref, m)
+```
+
+### Is the gap larger than its noise?
+
+Per-window paired checks over the 10 windows. For point accuracy we use `paired_compare` on MAE. For intervals we apply the same paired logic to the per-window 80% Winkler score (computed with the formula in the model section; the check below asserts it matches the logged metric).
+
+```{python}
+#| label: tbl-noise
+#| tbl-cap: "Paired checks over the 10 windows. mean_diff is the network minus the reference (negative favours the network), se its standard error, wins the windows where the network is better. Verdict: |t| >= 2 or not distinguishable."
+#| output: asis
+def logged(chapter, iteration, protocol=CV10):
+    run = tracking.latest_runs(protocol, chapter=chapter).filter(pl.col("iteration") == iteration)
+    return tracking.load_forecasts(run["run_id"][0])
+
+
+def winkler_by_window(f, lv=80):
+    a = 1 - lv / 100
+    lo, hi = pl.col(f"y_hat-lo-{lv}"), pl.col(f"y_hat-hi-{lv}")
+    s = (hi - lo) + (2 / a) * (lo - pl.col("y")).clip(lower_bound=0) + (2 / a) * (pl.col("y") - hi).clip(lower_bound=0)
+    return f.group_by("cutoff").agg(s.mean().alias("w")).sort("cutoff")
+
+
+def paired_winkler(fa, fb, lv=80):
+    j = winkler_by_window(fa, lv).join(winkler_by_window(fb, lv), on="cutoff", suffix="_b")
+    d = (j["w"] - j["w_b"]).to_numpy()
+    se = d.std(ddof=1) / np.sqrt(len(d))
+    t = d.mean() / se
+    verdict = "not distinguishable" if abs(t) < 2 else ("a better" if t < 0 else "b better")
+    return dict(mean_diff=float(d.mean()), se=float(se), t=float(t), a_wins=int((d < 0).sum()), n=len(d), verdict=verdict)
+
+
+fc_bw, fc_bm = logged(CHAPTER, IT[N["bw_col"]]), logged(CHAPTER, IT[N["bm_col"]])
+assert abs(winkler_by_window(fc_bw)["w"].mean() - N["bw_w80"]) < 1e-6  # formula matches the logged winkler_80
+NOISE_REFS = {"sn": (B, "v2-weekly-s336"), "ets": (E, "v4-ana-s48"), "arima": (A, "v4-sarima-200-011-s48")}
+NOISE_REFS.update({k: v for k, v in REF_EXTRA.items() if v is not None and k in ("ch17", "ch18")})
+noise, P = [], {}
+for key, (ch, it) in NOISE_REFS.items():
+    try:
+        ref_fc = logged(ch, it)
+        assert {"y_hat-lo-80", "y_hat-hi-80"} <= set(ref_fc.columns)
+    except Exception:  # a later chapter's run without interval forecasts: skip it rather than fail
+        continue
+    P[f"w_{key}"] = paired_winkler(fc_bw, ref_fc)
+    noise.append(dict(comparison=f"{N['bw_label']} vs {ch} {it}", metric="winkler_80", **P[f"w_{key}"]))
+    P[f"m_{key}"] = paired_compare(fc_bm, ref_fc)
+    noise.append(dict(comparison=f"{N['bm_label']} vs {ch} {it}", metric="mae", **P[f"m_{key}"]))
+if N["bw_col"] != "NHITS_MQ":
+    P["w_mq"] = paired_winkler(fc_bw, logged(CHAPTER, IT["NHITS_MQ"]))
+    noise.append(dict(comparison=f"{N['bw_label']} vs {LABEL['NHITS_MQ']}", metric="winkler_80", **P["w_mq"]))
+else:
+    P["w_mq"] = paired_winkler(fc_bw, logged(CHAPTER, IT["NHITS_T"]))
+    noise.append(dict(comparison=f"{N['bw_label']} vs {LABEL['NHITS_T']}", metric="winkler_80", **P["w_mq"]))
+print(pd.DataFrame(noise).to_markdown(index=False, floatfmt=".4f"))
+
+
+def say(p, better="lower", worse="higher"):
+    if p["verdict"] == "not distinguishable":
+        return f"not distinguishable ({abs(p['t']):.1f} standard errors, {p['a_wins']} of {p['n']} windows)"
+    word = better if p["verdict"] == "a better" else worse
+    return f"{word}, larger than its noise ({abs(p['t']):.1f} standard errors, {p['a_wins']} of {p['n']} windows)"
+
+
+for k, p in P.items():
+    N[f"say_{k}"] = say(p)
+```
+
+- **Best intervals: `{python} N['bw_label']`**, 80% Winkler score `{python} f"{N['bw_w80']:.3f}"` and 95% Winkler `{python} f"{N['bw_w95']:.3f}"` over 10 windows. It was chosen as the best of `{python} N['n_var']` variants on the same windows, which flatters it.
+- **Against the model-based intervals of ARIMA** (80% Winkler `{python} f"{N['arima_winkler_80']:.3f}"`, coverage `{python} f"{100 * N['arima_coverage_80']:.0f}"`%) the best network's 80% Winkler score is `{python} f"{abs(N['bw_gain_w80_arima']):.0f}"`% `{python} N['w80_dir']`, and its 95% Winkler score `{python} f"{abs(N['bw_gain_w95_arima']):.0f}"`% `{python} N['w95_dir']`; per window the 80% score is `{python} N['say_w_arima']`. Against ETS (`{python} f"{N['ets_winkler_80']:.3f}"`): `{python} N['say_w_ets']`. Against the weekly seasonal naive (`{python} f"{N['sn_winkler_80']:.3f}"`): `{python} N['say_w_sn']`.
+- `{python} N['n_beat_arima_w80']` of the `{python} N['n_var']` networks have a lower 80% Winkler score than ARIMA, and `{python} N['n_beat_ets_w80']` lower than ETS.
+- **Point accuracy does not follow.** The most accurate network, `{python} N['bm_label']`, has MAE `{python} f"{N['bm_mae']:.3f}"`, `{python} f"{N['bm_vs_arima_mae']:+.0f}"`% against ARIMA (`{python} f"{N['arima_mae']:.3f}"`); per window it is `{python} N['say_m_arima']` (lower means the network is better). Against ETS: `{python} N['say_m_ets']`. Against the weekly seasonal naive (`{python} f"{N['sn_mae']:.3f}"`): `{python} N['say_m_sn']`. `{python} N['n_beat_sn_mae']` of the `{python} N['n_var']` networks beat the weekly seasonal naive on MAE.
+- **Head against head:** the best interval network against the runner-up head named in the last row of @tbl-noise is `{python} N['say_w_mq']`.
+- **Single day.** On `single-h48` the best interval network is `{python} N['s_same_best']`, with an 80% Winkler score `{python} N['s_dir']` than ARIMA's (`{python} f"{N['s_bw_w80']:.3f}"` against `{python} f"{N['s_arima_w80']:.3f}"`). One day is 48 correlated points; use the 10-window table.
+
+```{python}
+#| label: extra-refs-text
+#| output: asis
+_lines = []
+for key, name in (("ch17", "chapter 17"), ("ch18", "chapter 18")):
+    if f"say_w_{key}" in N:
+        _lines.append(f"- **Against the best {name} intervals** ({N[key + '_label']}, 80% Winkler {N[key + '_winkler_80']:.3f}, "
+                      f"coverage {100 * N[key + '_coverage_80']:.0f}%): the best network's 80% Winkler score is {N['say_w_' + key]}.")
+if "ch20_22_mae" in N:
+    _lines.append(f"- **Against the best point network of chapters 20 to 22** ({N['ch20_22_label']}, MAE {N['ch20_22_mae']:.3f}): "
+                  f"the most accurate network here has MAE {N['bm_mae']:.3f}. The losses differ, so this compares a "
+                  "likelihood or quantile objective with a point objective on similar architectures.")
+N["extra_refs_md"] = "\n".join(_lines) if _lines else (
+    "- Chapters 17, 18 and 20 to 22 had no logged runs when this chapter was rendered, so the comparison with their "
+    "best interval and point models is left to the comparison chapter.")
+print("\n" + N["extra_refs_md"] + "\n")
+```
+
+```{python}
+#| label: takeaway-checks
+NH = [c for c in COLS if c.startswith("NHITS")]
+assert P["m_arima"]["verdict"] != "a better"  # "point accuracy does not follow"
+assert N["bw_col"] in NH and P["w_arima"]["verdict"] == "a better"  # an N-HiTS head has the best intervals, clearly
+assert max(NH, key=lambda c: N[f"{c}_mae"]) == "NHITS_Normal" and max(NH, key=lambda c: N[f"{c}_winkler_80"]) == "NHITS_Normal"
+assert N["DeepAR_T_cov80_v"] == "below nominal" and N["DeepAR_T_mae"] > N["snd_mae"]
+assert N["NHITS_Tweedie_neg"] == 0
+assert P["w_mq"]["verdict"] == "not distinguishable" and P["m_sn"]["verdict"] == "not distinguishable" and N["bm_vs_arima_mae"] > 0
+N["tw_over"] = all(CAL.loc[LABEL["NHITS_Tweedie"], f"t_{lv}"] >= 2 for lv in config.LEVELS)
+N["tw_over_txt"] = "covers more than nominal at both levels" if N["tw_over"] else "is not clearly over-covering at both levels"
+```
+
+## Takeaways
+
+- **A quantile or distribution head turns a network into a competitive interval forecaster.** The best variant here, `{python} N['bw_label']`, has an 80% Winkler score of `{python} f"{N['bw_w80']:.3f}"` against `{python} f"{N['arima_winkler_80']:.3f}"` for ARIMA's model-based intervals, lower in `{python} P['w_arima']['a_wins']` of `{python} P['w_arima']['n']` windows (`{python} f"{abs(P['w_arima']['t']):.1f}"` standard errors). It was picked from `{python} N['n_var']` variants on the same windows, and the margin over the runner-up head is not distinguishable from noise.
+- **Better intervals did not come with a better point forecast.** The most accurate network (MAE `{python} f"{N['bm_mae']:.3f}"`) is `{python} f"{N['bm_vs_arima_mae']:.0f}"`% worse than ARIMA, `{python} N['say_m_arima']`, and not distinguishable from the weekly seasonal naive. Choose the model by the metric your decision uses.
+- **The distribution family matters more than the architecture.** With the same N-HiTS backbone, the Normal head scores MAE `{python} f"{N['NHITS_Normal_mae']:.3f}"` and 80% Winkler `{python} f"{N['NHITS_Normal_winkler_80']:.3f}"`, the heavier-tailed Student-t head `{python} f"{N['NHITS_T_mae']:.3f}"` and `{python} f"{N['NHITS_T_winkler_80']:.3f}"`. For spiky consumption, do not default to a Normal likelihood.
+- **Respect the zero bound.** Normal and Student-t put `{python} f"{N['NHITS_Normal_neg']:.0f}"`% and `{python} f"{N['NHITS_T_neg']:.0f}"`% of their 95% lower bounds below zero; clipping at zero is free and lowered the Student-t 80% Winkler score from `{python} f"{N['clip_t80']:.3f}"` to `{python} f"{N['clip_t80_after']:.3f}"`. Tweedie never goes below zero but, with its dispersion fixed at 1 in `neuralforecast`, it `{python} N['tw_over_txt']` (`{python} f"{N['NHITS_Tweedie_cov80']:.0f}"`% and `{python} f"{N['NHITS_Tweedie_cov95']:.0f}"`%).
+- **DeepAR, as implemented in `neuralforecast` 3.4 and trained within this budget, failed:** coverage `{python} f"{N['DeepAR_T_cov80']:.0f}"`% at the 80% level and MAE `{python} f"{N['DeepAR_T_mae']:.3f}"`, worse than the daily seasonal naive, at about `{python} f"{N['s_deepar'] / N['s_nhits_mean']:.0f}"` times the training cost of N-HiTS. Read this as a result for this configuration, not for the method.
+- **In practice:** when you need intervals at fixed levels and are judged by coverage and Winkler score, train a direct multi-horizon network with `MQLoss` at exactly those levels, sort the quantiles (`{python} N['NHITS_MQ_cross']` of `{python} N['n_points']` rows crossed here) and clip at zero. Use a distribution head (Student-t, not Normal) when you need probabilities for arbitrary thresholds. Either way, check calibration per window: over these 10 windows the variants within two standard errors of nominal at both levels were `{python} N['calibrated_txt']`.
+
+## Exercises
+
+1. Add `refit=True` to `nf_cv` for the N-HiTS quantile head. How much do the 10-window Winkler score and the fit time change?
+2. Implement DeepAR-style ancestral sampling by hand: train a one-step N-HiTS with a Student-t head (`h=1`), then forecast 48 steps by feeding back **samples** instead of the mean, over 200 paths. Do the intervals widen with the horizon, and does coverage improve over v1?
+3. Train the Student-t and quantile heads with three different seeds each. Is the spread of the Winkler score across seeds larger than the gap between the two heads?
+4. Replace the fixed Tweedie power $\rho = 1.5$ by 1.2 and 1.8. Which one gets closest to nominal coverage, and why can the width not adapt otherwise?
+5. Apply split conformal prediction (chapter 18) to the N-HiTS point forecast and compare it with the quantile head at the same levels.
+
+## Further reading
+
+- Salinas, Flunkert, Gasthaus & Januschowski (2020), [DeepAR: Probabilistic forecasting with autoregressive recurrent networks](https://doi.org/10.1016/j.ijforecast.2019.07.001), *International Journal of Forecasting* 36(3).
+- Wen, Torkkola, Narayanaswamy & Madeka (2017), [A multi-horizon quantile recurrent forecaster](https://arxiv.org/abs/1711.11053).
+- Koenker & Bassett (1978), Regression quantiles, *Econometrica* 46(1): the pinball loss.
+- Gneiting & Raftery (2007), [Strictly proper scoring rules, prediction, and estimation](https://doi.org/10.1198/016214506000001437).
+- Challu et al. (2023), [N-HiTS: Neural hierarchical interpolation for time series forecasting](https://arxiv.org/abs/2201.12886).
+- [neuralforecast probabilistic losses](https://nixtlaverse.nixtla.io/neuralforecast/losses.pytorch.html) and [Hyndman & Athanasopoulos, FPP3, prediction intervals](https://otexts.com/fpp3/prediction-intervals.html).

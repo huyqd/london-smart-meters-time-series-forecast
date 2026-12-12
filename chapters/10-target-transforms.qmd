@@ -7,7 +7,7 @@ title: "Target transforms for machine learning models"
 - Machine learning models see the target only through the numbers we hand them. Changing the **scale or shape** of the target before fitting can change what the model finds easy to learn.
 - Four questions drive the chapter: should we **difference** (remove the previous day's level), **scale** (put the series on a unit scale), **compress** (a log-like transform) or **leave it alone**? And in what **order**?
 - The forecast is produced on the transformed scale and must be **mapped back** to kWh. Nonlinear maps back can add a bias, so we measure it.
-- We use one model (LightGBM with fixed lags and date features) and change only the target transform. Any difference in the leaderboard is then due to the transform.
+- We use one model (LightGBM with fixed lags and date features) and change only the target transform. Any difference in the leaderboard is then due to the transform or to noise, and we check which with a paired comparison over the 10 windows.
 
 ```{python}
 #| label: setup
@@ -71,7 +71,10 @@ $$z_t = \frac{y_t - \mu_i}{\sigma_i}, \qquad \hat y_{t} = \hat z_t\,\sigma_i + \
 
 - $\mu_i$ and $\sigma_i$ are the mean and standard deviation of **series $i$** over the training data. `LocalStandardScaler` computes them per `unique_id`; `LocalMinMaxScaler` uses $(y_t - \min_i)/(\max_i - \min_i)$ instead.
 - This matters when **one model is trained on many series** with different sizes: after scaling, a 0.2 kWh household and a 2 kWh household look alike. In this chapter we have **one series**, so a local scaler is just one global affine map. We include it because it shows the mechanics and tests whether an affine map changes a tree model at all.
-- Trees split on thresholds, so a monotone map of the features does not change which splits are possible. Regularisation settings that depend on the target's size (for example the minimum loss reduction) are the exception.
+- **Features and target are different questions.** Trees split on thresholds, so a strictly increasing map of a **feature** does not change which partitions of the rows are possible. A map of the **target** changes the numbers the loss is computed on.
+- For an **affine** target map with squared error, every candidate split's loss reduction is multiplied by the same factor $1/\sigma_i^2$, so the ranking of splits is unchanged and the leaf values map back exactly. This holds only if no regularisation depends on the target's size. LightGBM's defaults qualify: `reg_lambda=0`, `min_split_gain=0`, and `min_child_weight` is a sum of hessians, which is 1 per row under squared error.
+- A **nonlinear** target map (log1p, Yeo-Johnson) defines a different loss: squared error on $\log(1+y)$ is not squared error on $y$. It can change the model, not only its units.
+- In mlforecast the lag features are built from the transformed target, so a target transform also maps the lag features. For an affine map this is a monotone map of the features, so in exact arithmetic the forecast should not change. We test this below.
 
 ### Global transforms with scikit-learn
 
@@ -95,7 +98,7 @@ mlforecast applies `target_transforms` **in the order given** when fitting, then
 $$y \xrightarrow{f_1} f_1(y) \xrightarrow{f_2} f_2(f_1(y)) \rightarrow \text{lags, model} \rightarrow \hat w \xrightarrow{f_2^{-1}} \xrightarrow{f_1^{-1}} \hat y$$
 
 - The order is not cosmetic. `[log1p, Differences([48])]` models the **ratio** of today to yesterday (a difference of logs is the log of a ratio). `[Differences([48]), log1p]` would take the log of a number that can be negative, which is undefined.
-- Scale-then-difference and difference-then-scale give the same standardised result up to a constant, but the mean and standard deviation are estimated on different series, so the results differ slightly.
+- Scale-then-difference and difference-then-scale give the same differenced series up to an affine map (a shift and a rescaling), but the mean and standard deviation are estimated on different series, so the results differ slightly.
 - The lag features see the transformed target, so a lag-1 feature in a differenced model is "the last change", not "the last level".
 
 ### Bias after a nonlinear inverse
@@ -104,15 +107,16 @@ If the model forecasts the **mean** of the transformed target, $\hat w = \mathbb
 
 $$g\big(\mathbb{E}[w]\big) \le \mathbb{E}\big[g(w)\big]$$
 
-- The back-transformed forecast $g(\hat w)$ is then **below** the mean of $y$: it estimates something closer to the median. For a log-normal $y$ with parameters $\mu, \sigma$ the mean is $e^{\mu + \sigma^2/2}$ but $e^{\mu}$ is what comes back.
-- Affine maps (differencing, standard and min-max scaling) have $g(\mathbb{E}[w]) = \mathbb{E}[g(w)]$, so they add **no** such bias. Log, Box-Cox and Yeo-Johnson do.
+- The back-transformed forecast $g(\hat w)$ is then **below** the mean of $y$: it estimates something closer to the median. For a log-normal $y$ with parameters $\mu, \sigma$ the mean is $e^{\mu + \sigma^2/2}$ but $e^{\mu}$ (the median) is what comes back.
+- For log1p, $e^{\mathbb{E}[\log(1+y)]} - 1$ is the **geometric mean of $1 + y$, minus one**. By the inequality of arithmetic and geometric means it is at most the arithmetic mean of $y$, with equality only if $y$ is constant.
+- Affine maps (differencing, standard and min-max scaling) have $g(\mathbb{E}[w]) = \mathbb{E}[g(w)]$, so they add **no** such bias. Log does. Box-Cox and Yeo-Johnson do when $\lambda < 1$ (a compressing transform, whose inverse is convex); the smaller $\lambda$, the more convex the inverse and the larger the gap.
 - We measure it directly: the **mean error** $\frac{1}{n}\sum (y - \hat y)$ in kWh for each variant.
 
 ## Assumptions and failure modes
 
 - **Differencing amplifies noise** and needs history: a lag 336 difference drops a week. With a pattern that is not stable from one day to the next, the difference carries the old noise into the new target.
 - **Differencing across a gap or regime change** (holiday, an unoccupied week) carries that anomaly into every later difference at that lag.
-- **Log-like transforms change the loss.** A model trained with squared error on $\log(1+y)$ penalises relative errors, so it can look worse in kWh (MAE) while being better on the log scale. We score in kWh only, so the comparison is fair to the business metric but not to the training objective.
+- **Log-like transforms change the loss.** A model trained with squared error on $\log(1+y)$ penalises relative errors, so its score in kWh (MAE) can move in either direction relative to the score on the log scale. We score in kWh only, so the comparison is fair to the business metric but not to the training objective.
 - **Fitting a transform on the test period leaks information.** All transforms here are fitted on each window's training data only (mlforecast refits per cross-validation window).
 - **Local scalers with a single series are global.** Their benefit appears with many series of different sizes.
 
@@ -129,7 +133,7 @@ $$g\big(\mathbb{E}[w]\big) \le \mathbb{E}\big[g(w)\big]$$
 #| label: demo-transforms
 LOG1P = FunctionTransformer(np.log1p, np.expm1)
 WEEKS = 10
-demo = series.tail(WEEKS * 336)
+demo = series.tail(WEEKS * config.WEEK_LENGTH)
 
 
 def transformed(tt):
@@ -160,6 +164,7 @@ N["demo_rows"] = len(demo)
 ```{python}
 #| label: tbl-demo
 #| tbl-cap: "The training target (last 10 weeks) after each transform. Differencing removes rows, scalers change mean and spread, log1p and Yeo-Johnson change the skew."
+#| output: asis
 print(pd.DataFrame(rows).to_markdown(index=False, floatfmt=".3f"))
 ```
 
@@ -237,6 +242,11 @@ N["neg_diff_pct"] = 100 * (d48 < 0).mean()
 N["lt_m1_pct"] = 100 * (d48 <= -1).mean()
 assert N["lt_m1_pct"] > 0  # some differences fall outside the domain of log1p
 assert N["gm"] < N["am"]  # Jensen: the back-transformed log mean is below the arithmetic mean
+
+# Yeo-Johnson shape parameter on the same 10 weeks (lambda < 1 means a convex inverse, so a Jensen gap).
+N["yj_lambda"] = float(PowerTransformer().fit(yv.reshape(-1, 1)).lambdas_[0])
+assert N["yj_lambda"] < 1
+N["yj_vs_log"] = "below 0, so it compresses large readings more strongly than a log" if N["yj_lambda"] < 0 else "between 0 and 1, so it compresses large readings less than a log"
 ```
 
 - **Variance left after differencing** (variance of the differenced series divided by the variance of $y$): lag 1 `{python} f"{N['var_ratio_d1']:.2f}"`, lag 48 `{python} f"{N['var_ratio_d48']:.2f}"`, lag 336 `{python} f"{N['var_ratio_d336']:.2f}"`. A ratio below 1 means differencing at that lag removed variance; above 1 means it **added** noise.
@@ -244,6 +254,13 @@ assert N["gm"] < N["am"]  # Jensen: the back-transformed log mean is below the a
 - **Trend:** the daily mean use changes by `{python} f"{N['trend_per_week']:+.4f}"` kWh per half hour per week (`{python} f"{N['trend_total_pct']:+.1f}"`% over the `{python} N['n_days_demo']` days), against a day-to-day standard deviation of `{python} f"{N['daily_sd_pct']:.0f}"`% of the mean.
 - **Zero domain issues:** `{python} f"{N['neg_diff_pct']:.0f}"`% of the lag 48 differences are negative and `{python} f"{N['lt_m1_pct']:.1f}"`% are at or below $-1$, outside the domain of log1p. So difference-then-log1p is not a valid order; log1p-then-difference is.
 - **Jensen on the data:** $e^{\text{mean}(\log(1+y))} - 1$ is `{python} f"{N['gm']:.3f}"` kWh, the arithmetic mean is `{python} f"{N['am']:.3f}"` kWh (`{python} f"{N['jensen_pct']:.0f}"`%). A model that learns the centre of the log scale returns something nearer the first number than the second.
+- **Yeo-Johnson's $\lambda$** fitted on the same 10 weeks is `{python} f"{N['yj_lambda']:.2f}"`, `{python} N['yj_vs_log']`. Its inverse is convex, so it should show a Jensen gap too.
+
+What these numbers suggest (interpretation, tested by the variants below):
+
+- **Lag 48 differencing removes little.** It leaves `{python} f"{100 * N['var_ratio_d48']:.0f}"`% of the variance, so "today minus yesterday at the same time" is almost as variable as the reading itself. The day-to-day pattern of this household is not stable enough for a daily difference to simplify the target much.
+- **Lag 1 removes the most variance**, but a lag 1 difference has to be summed over 48 recursive steps to rebuild a day, so errors in the predicted changes add up in the level. A lower variance ratio does not by itself predict a better 48-step forecast (exercise 1).
+- **The trend is small next to the noise:** `{python} f"{N['trend_total_pct']:+.1f}"`% over the whole 10 weeks against a `{python} f"{N['daily_sd_pct']:.0f}"`% standard deviation from one day to the next. Lags 48 and 336 already carry the recent level into the features, so there is no strong case for detrending this window first.
 
 ## Fit on London data
 
@@ -263,11 +280,11 @@ def weekday(index):
     return index.dt.weekday()
 
 
-def make_cv(column, transforms):
+def make_cv(column, transforms, params=None):
     def run(cfg):
-        span = WEEKS * 336 + cfg["h"] + (cfg["n_windows"] - 1) * cfg["step_size"]
+        span = WEEKS * config.WEEK_LENGTH + cfg["h"] + (cfg["n_windows"] - 1) * cfg["step_size"]
         mf = MLForecast(
-            models={column: LGBMRegressor(**LGBM_PARAMS)},
+            models={column: LGBMRegressor(**(params or LGBM_PARAMS))},
             freq=config.FREQ,
             lags=[1, 2, 48, 336],
             date_features=[half_hour, weekday],
@@ -308,17 +325,33 @@ N["fit_total"] = f"{sum(run_cv10.seconds.values()):.0f}"
 
 ## Results
 
-Read back from MLflow, next to the seasonal naive baselines and the best ETS.
+Read back from MLflow, next to the seasonal naive baselines, the best ETS (chapter 04), the best ARIMA (chapter 05) and the best LightGBM of chapter 11. The chapter 05 and chapter 11 rows are the best of their chapter on the 10 windows, picked in code.
 
 ```{python}
 #| label: results
+cv10_runs = tracking.latest_runs("single-h48-cv10")
+
+
+def best_iteration(chapter, model):
+    """Best iteration of one model in one chapter on the 10 windows (selected on those windows)."""
+    sub = cv10_runs.filter((pl.col("chapter") == chapter) & (pl.col("model") == model))
+    return sub.sort("mae")["iteration"][0]
+
+
+REF = {  # chapter: (model, iteration)
+    "04-exponential-smoothing": ("ETS", "v4-ana-s48"),
+    "05-arima": ("ARIMA", best_iteration("05-arima", "ARIMA")),
+    "11-machine-learning": ("LightGBM", best_iteration("11-machine-learning", "LightGBM")),
+}
+
+
 def results(protocol):
     runs = tracking.latest_runs(protocol)
-    keep = (
-        (pl.col("chapter") == CHAPTER)
-        | ((pl.col("chapter") == "03-baselines") & (pl.col("model") == "SeasonalNaive"))
-        | ((pl.col("chapter") == "04-exponential-smoothing") & (pl.col("iteration") == "v4-ana-s48"))
+    keep = (pl.col("chapter") == CHAPTER) | (
+        (pl.col("chapter") == "03-baselines") & (pl.col("model") == "SeasonalNaive")
     )
+    for chapter, (model, iteration) in REF.items():
+        keep = keep | ((pl.col("chapter") == chapter) & (pl.col("model") == model) & (pl.col("iteration") == iteration))
     cols = ["chapter", "model", "iteration", "mae", "rmse", "mase", "fit_seconds"]
     return runs.filter(keep).select(cols).sort("mae").to_pandas()
 
@@ -328,14 +361,16 @@ res_single, res_cv10 = results("single-h48"), results("single-h48-cv10")
 
 ```{python}
 #| label: tbl-results-single
-#| tbl-cap: "Target-transform variants of one LightGBM model, the seasonal naive baselines and the best ETS on the single test day (single-h48), sorted by MAE."
-print(res_single.drop(columns=["chapter"]).to_markdown(index=False, floatfmt=".3f"))
+#| tbl-cap: "Target-transform variants of one LightGBM model and the reference runs on the single test day (single-h48), sorted by MAE. One day only: do not rank on it."
+#| output: asis
+print(res_single.to_markdown(index=False, floatfmt=".3f"))
 ```
 
 ```{python}
 #| label: tbl-results-cv10
-#| tbl-cap: "The same runs averaged over 10 daily windows (single-h48-cv10), sorted by MAE. This is the table to trust."
-print(res_cv10.drop(columns=["chapter"]).to_markdown(index=False, floatfmt=".3f"))
+#| tbl-cap: "The same runs averaged over 10 daily windows (single-h48-cv10), sorted by MAE. This is the table to trust. The chapter 11 LightGBM uses other features and hyperparameters (see the text)."
+#| output: asis
+print(res_cv10.to_markdown(index=False, floatfmt=".3f"))
 ```
 
 ### Bias after the inverse transform
@@ -343,6 +378,7 @@ print(res_cv10.drop(columns=["chapter"]).to_markdown(index=False, floatfmt=".3f"
 ```{python}
 #| label: tbl-bias
 #| tbl-cap: "Mean error (actual minus forecast, kWh per half hour), MAE and the mean error as a share of the mean actual value, per variant over the 10 windows. A negative mean error means the forecasts are on average too high."
+#| output: asis
 cv = run_cv10.cv
 bias_rows = []
 for col, it, _, _ in SPECS:
@@ -367,7 +403,10 @@ for tag, df in [("s", res_single), ("c", res_cv10)]:
         N[f"{tag}{i}_rmse"] = get(df, it, "rmse")
     N[f"{tag}_sn"] = get(df, "v2-weekly-s336", "mae", "03-baselines")
     N[f"{tag}_sn_day"] = get(df, "v1-daily-s48", "mae", "03-baselines")
-    N[f"{tag}_ets"] = get(df, "v4-ana-s48", "mae", "04-exponential-smoothing")
+    N[f"{tag}_ets"] = get(df, REF["04-exponential-smoothing"][1], "mae", "04-exponential-smoothing")
+    N[f"{tag}_arima"] = get(df, REF["05-arima"][1], "mae", "05-arima")
+    N[f"{tag}_lgbm11"] = get(df, REF["11-machine-learning"][1], "mae", "11-machine-learning")
+N["lgbm11_it"] = REF["11-machine-learning"][1]
 cmae = {it: N[f"c{i}_mae"] for i, it in enumerate(ITS, start=1)}
 N["c_best_it"] = min(cmae, key=cmae.get)
 N["c_worst_it"] = max(cmae, key=cmae.get)
@@ -376,6 +415,11 @@ N["c_worst_mae"] = cmae[N["c_worst_it"]]
 smae = {it: N[f"s{i}_mae"] for i, it in enumerate(ITS, start=1)}
 N["s_best_it"] = min(smae, key=smae.get)
 N["n_beat_sn_cv"] = sum(v < N["c_sn"] for v in cmae.values())
+N["n_beat_sn_single"] = sum(v < N["s_sn"] for v in smae.values())
+N["c_second_it"] = sorted(cmae, key=cmae.get)[1]
+N["best_vs_ets"] = "above" if N["c_best_mae"] > N["c_ets"] else "below"
+N["best_vs_lgbm11"] = "above" if N["c_best_mae"] > N["c_lgbm11"] else "below"
+N["best_vs_arima"] = "above" if N["c_best_mae"] > N["c_arima"] else "below"
 pct = lambda a, b: 100 * (a / b - 1)  # a relative to b, positive = a is larger (worse)
 for i, it in enumerate(ITS, start=1):
     N[f"c{i}_vs_v1"] = pct(N[f"c{i}_mae"], N["c1_mae"])
@@ -386,12 +430,113 @@ N["bias_yj"] = float(bias_by_it.loc["v7-yeo-johnson", "mean_error"])
 N["bias_diff48"] = float(bias_by_it.loc["v2-diff48", "mean_error"])
 N["bias_std"] = float(bias_by_it.loc["v3-local-standard-scaler", "mean_error"])
 N["bias_max_abs_it"] = str(bias_by_it["mean_error"].abs().idxmax())
+N["bias_log1p_pct"] = float(bias_by_it.loc["v4-log1p", "bias_pct_of_mean_y"])
+N["bias_yj_pct"] = float(bias_by_it.loc["v7-yeo-johnson", "bias_pct_of_mean_y"])
+assert N["bias_log1p"] > 0 and N["bias_yj"] > N["bias_log1p"]  # both too low on average, Yeo-Johnson more so
+for key, col in [("log1p", "LGBM_log1p"), ("yj", "LGBM_yeojohnson")]:
+    per_window = cv.group_by("cutoff").agg((pl.col("y") - pl.col(col)).mean().alias("me"))
+    N[f"pos_windows_{key}"] = int((per_window["me"] > 0).sum())
+# Share of half hours where the actual is above the forecast (0.5 for a forecast of the median).
+for key, col in [("none", "LGBM_none"), ("log1p", "LGBM_log1p"), ("yj", "LGBM_yeojohnson")]:
+    N[f"above_{key}"] = 100 * float((cv["y"] > cv[col]).mean())
 ```
 
-- **Best and worst on 10 windows.** `{python} N['c_best_it']` has the lowest MAE (`{python} f"{N['c_best_mae']:.3f}"`) and `{python} N['c_worst_it']` the highest (`{python} f"{N['c_worst_mae']:.3f}"`). The untransformed v1 scores `{python} f"{N['c1_mae']:.3f}"`. `{python} N['n_beat_sn_cv']` of the 7 variants beat the weekly seasonal naive (`{python} f"{N['c_sn']:.3f}"`) on 10 windows.
-- **Change in 10-window MAE against v1:** v2 `{python} f"{N['c2_vs_v1']:+.1f}"`%, v3 `{python} f"{N['c3_vs_v1']:+.1f}"`%, v4 `{python} f"{N['c4_vs_v1']:+.1f}"`%, v5 `{python} f"{N['c5_vs_v1']:+.1f}"`%, v6 `{python} f"{N['c6_vs_v1']:+.1f}"`%, v7 `{python} f"{N['c7_vs_v1']:+.1f}"`%.
-- **Single day versus ten windows.** The best variant on the single test day is `{python} N['s_best_it']`; on ten windows it is `{python} N['c_best_it']`. Use the ten-window numbers.
-- **Mean error** (actual minus forecast, kWh per half hour): v1 `{python} f"{N['bias_none']:+.4f}"`, v2 `{python} f"{N['bias_diff48']:+.4f}"`, v3 `{python} f"{N['bias_std']:+.4f}"`, v4 (log1p) `{python} f"{N['bias_log1p']:+.4f}"`, v7 (Yeo-Johnson) `{python} f"{N['bias_yj']:+.4f}"`. The largest absolute mean error is `{python} N['bias_max_abs_it']`.
+### Is the difference larger than the noise?
+
+Each variant is scored on the same 10 windows, so we can compare two variants window by window. For each pair we take the 10 differences in per-window MAE, their mean and its standard error (standard deviation divided by $\sqrt{10}$). A gap smaller than about two standard errors is **not distinguishable** on this evidence.
+
+```{python}
+#| label: noise
+def window_mae(frame, col, name):
+    """MAE per forecast origin (one row per window)."""
+    return (
+        frame.group_by("cutoff")
+        .agg((pl.col("y") - pl.col(col)).abs().mean().alias(name))
+        .with_columns(pl.col("cutoff").cast(pl.Datetime("us")))
+    )
+
+
+pw = window_mae(cv, SPECS[0][0], SPECS[0][1])
+for col, it, _, _ in SPECS[1:]:
+    pw = pw.join(window_mae(cv, col, it), on="cutoff")
+REF_LABEL = {
+    "03-baselines": "weekly seasonal naive",
+    "04-exponential-smoothing": "best ETS",
+    "05-arima": "best ARIMA",
+    "11-machine-learning": "chapter 11 LightGBM",
+}
+for chapter, (model, iteration) in {"03-baselines": ("SeasonalNaive", "v2-weekly-s336"), **REF}.items():
+    run_id = cv10_runs.filter(
+        (pl.col("chapter") == chapter) & (pl.col("model") == model) & (pl.col("iteration") == iteration)
+    )["run_id"][0]
+    pw = pw.join(window_mae(tracking.load_forecasts(run_id), "y_hat", REF_LABEL[chapter]), on="cutoff")
+N_WIN = config.PROTOCOLS["single-h48-cv10"]["n_windows"]
+assert pw.height == N_WIN
+
+
+def paired(a, b):
+    d = (pw[a] - pw[b]).to_numpy()
+    mean, se = d.mean(), d.std(ddof=1) / np.sqrt(len(d))
+    verdict = "not distinguishable" if abs(mean) < 2 * se else (f"{a} better" if mean < 0 else f"{b} better")
+    return {"a": a, "b": b, "mean_diff": mean, "std_error": se, "t": mean / se, "windows_a_better": int((d < 0).sum()), "verdict": verdict}
+
+
+best, second = N["c_best_it"], N["c_second_it"]
+PAIRS = [(it, "v1-none") for it in ITS[1:]] + [
+    (best, second),
+    (best, "weekly seasonal naive"),
+    (second, "weekly seasonal naive"),
+    (best, "best ETS"),
+    (best, "best ARIMA"),
+    (best, "chapter 11 LightGBM"),
+    ("v5-diff48-then-scaler", "v2-diff48"),
+    ("v6-log1p-then-diff48", "v2-diff48"),
+]
+noise = pd.DataFrame([paired(a, b) for a, b in PAIRS])
+T = {(r.a, r.b): r for r in noise.itertuples()}
+vs_v1 = noise[noise["b"] == "v1-none"]
+N["distinct_vs_v1"] = ", ".join(f"{r.a} ({'better' if r.verdict == f'{r.a} better' else 'worse'})" for r in vs_v1.itertuples() if r.verdict != "not distinguishable") or "none"
+N["n_distinct_vs_v1"] = int((vs_v1["verdict"] != "not distinguishable").sum())
+for key, pair in {
+    "best_v1": (best, "v1-none"), "best_second": (best, second), "best_sn": (best, "weekly seasonal naive"),
+    "second_sn": (second, "weekly seasonal naive"), "best_ets": (best, "best ETS"), "best_arima": (best, "best ARIMA"),
+    "best_lgbm11": (best, "chapter 11 LightGBM"), "v2_v1": ("v2-diff48", "v1-none"), "v5_v1": ("v5-diff48-then-scaler", "v1-none"),
+    "v6_v1": ("v6-log1p-then-diff48", "v1-none"), "v3_v1": ("v3-local-standard-scaler", "v1-none"),
+    "v5_v2": ("v5-diff48-then-scaler", "v2-diff48"), "v6_v2": ("v6-log1p-then-diff48", "v2-diff48"),
+}.items():
+    N[f"t_{key}"] = float(T[pair].t)
+    N[f"verdict_{key}"] = T[pair].verdict
+    N[f"wins_{key}"] = int(T[pair].windows_a_better)
+diff_its = ["c2_vs_v1", "c5_vs_v1", "c6_vs_v1"]
+N["diff_lo"], N["diff_hi"] = min(N[k] for k in diff_its), max(N[k] for k in diff_its)
+# Structural facts the text below relies on: a re-render that breaks one of them must fail loudly.
+assert N["diff_lo"] > 0  # every lag 48 difference variant is worse than v1
+assert not any(r.verdict == f"{r.a} better" for r in vs_v1.itertuples())  # no transform clearly beats none
+assert N["verdict_best_v1"] == N["verdict_best_second"] == "not distinguishable"
+assert N["verdict_v5_v2"] == N["verdict_v6_v2"] == "not distinguishable"
+assert N["verdict_best_sn"] == N["verdict_second_sn"] == "not distinguishable" and N["n_beat_sn_cv"] == 2
+assert N["verdict_best_ets"] == N["verdict_best_lgbm11"] == "not distinguishable"
+assert max(abs(N["bias_none"]), abs(N["bias_diff48"]), abs(N["bias_std"])) < 0.01
+assert N["above_none"] < N["above_log1p"] < 50
+assert N["best_vs_ets"] == N["best_vs_lgbm11"]  # Takeaways use one word for both comparisons
+```
+
+```{python}
+#| label: tbl-noise
+#| tbl-cap: "Paired comparison over the 10 windows: mean of (MAE of a minus MAE of b) per window, its standard error, the ratio t, and the number of windows in which a has the lower MAE. Negative means a is better. |t| below 2 is marked not distinguishable."
+#| output: asis
+print(noise.to_markdown(index=False, floatfmt=".4f"))
+```
+
+- **No winner among the transforms.** `{python} N['c_best_it']` has the lowest 10-window MAE (`{python} f"{N['c_best_mae']:.3f}"`, `{python} f"{N['c4_vs_v1']:+.1f}"`% against v1 at `{python} f"{N['c1_mae']:.3f}"`), but the gap to v1 is `{python} f"{N['t_best_v1']:+.2f}"` standard errors (`{python} N['verdict_best_v1']`, better in `{python} N['wins_best_v1']` of 10 windows), and the gap to the second best, `{python} N['c_second_it']`, is `{python} f"{N['t_best_second']:+.2f}"` (`{python} N['verdict_best_second']`).
+- **Distinguishable from "none" at two standard errors:** `{python} N['distinct_vs_v1']`. The three variants that difference at lag 48 are all worse than v1, by `{python} f"{N['diff_lo']:.0f}"` to `{python} f"{N['diff_hi']:.0f}"`% (t of `{python} f"{N['t_v2_v1']:+.2f}"` for v2, `{python} f"{N['t_v5_v1']:+.2f}"` for v5, `{python} f"{N['t_v6_v1']:+.2f}"` for v6). The direction is the same for all three; the evidence for each one alone is close to the two standard error line. No transform is distinguishably better than "none".
+- **Once the target is differenced, the rest does not matter.** v5 (difference then scale) and v6 (log1p then difference) are within noise of v2 (t of `{python} f"{N['t_v5_v2']:+.2f}"` and `{python} f"{N['t_v6_v2']:+.2f}"`). This matches the variance ratio of `{python} f"{N['var_ratio_d48']:.2f}"`: the lag 48 difference is almost as noisy as the raw reading, and the model no longer sees the level directly. A hypothesis for why it loses more than it gains: the model already has lag 48 as a feature and can learn how much of yesterday to carry over, while the difference forces that weight to exactly 1.
+- **Against the weekly seasonal naive** (`{python} f"{N['c_sn']:.3f}"`): `{python} N['n_beat_sn_cv']` of the 7 variants have a lower 10-window MAE, but neither gap is distinguishable (t of `{python} f"{N['t_best_sn']:+.2f}"` for `{python} N['c_best_it']` and `{python} f"{N['t_second_sn']:+.2f}"` for `{python} N['c_second_it']`).
+- **Against the rest of the book:** the best variant here is `{python} N['best_vs_ets']` the best ETS (`{python} f"{N['c_ets']:.3f}"`), `{python} N['best_vs_arima']` the best ARIMA (`{python} f"{N['c_arima']:.3f}"`) and `{python} N['best_vs_lgbm11']` the chapter 11 LightGBM `{python} N['lgbm11_it']` (`{python} f"{N['c_lgbm11']:.3f}"`). The gaps to ETS and to chapter 11 are within noise (t of `{python} f"{N['t_best_ets']:+.2f}"` and `{python} f"{N['t_best_lgbm11']:+.2f}"`); against ARIMA t is `{python} f"{N['t_best_arima']:+.2f}"` (`{python} N['verdict_best_arima']`). The chapter 05 and 11 rows were selected as the best of their chapter on these same windows, which flatters them a little.
+- **Chapter 11 is not the same model with another transform.** Its LightGBM adds rolling means (of lag 1 over 6 and 48 steps, of lag 48 over 336 steps) and the month to the features, and uses `max_depth=6` with row subsampling (0.8). The gap between the two chapters mixes features, hyperparameters and transform, so it says nothing about the transform alone.
+- **Single day versus ten windows.** On the single test day the best variant is `{python} N['s_best_it']` and `{python} N['n_beat_sn_single']` of the 7 variants beat the weekly seasonal naive (`{python} f"{N['s_sn']:.3f}"`). On ten windows the best is `{python} N['c_best_it']`. One day is not enough to rank anything here.
+- **Bias after the inverse transform is real and has the predicted sign.** With mean error defined as actual minus forecast, log1p has `{python} f"{N['bias_log1p']:+.4f}"` kWh (`{python} f"{N['bias_log1p_pct']:+.0f}"`% of the mean actual, positive in `{python} N['pos_windows_log1p']` of 10 windows) and Yeo-Johnson `{python} f"{N['bias_yj']:+.4f}"` kWh (`{python} f"{N['bias_yj_pct']:+.0f}"`%, positive in `{python} N['pos_windows_yj']` of 10). Both forecast too low on average, as Jensen's inequality predicts. Yeo-Johnson's larger gap fits its $\lambda$ of `{python} f"{N['yj_lambda']:.2f}"` (more compression, a more convex inverse). The affine variants have mean errors within ±0.01 kWh: v1 `{python} f"{N['bias_none']:+.4f}"`, v2 `{python} f"{N['bias_diff48']:+.4f}"`, v3 `{python} f"{N['bias_std']:+.4f}"`.
+- **A low-biased forecast is not penalised by MAE here.** MAE is minimised by the median, and with a right-skewed target the median is below the mean. The actual is above the forecast in `{python} f"{N['above_none']:.0f}"`% of half hours for v1, `{python} f"{N['above_log1p']:.0f}"`% for log1p and `{python} f"{N['above_yj']:.0f}"`% for Yeo-Johnson (50% would be a median forecast). So the log1p bias moves its forecasts toward the median, which is what MAE rewards. A bias correction that restores the mean (exercise 3) would likely raise MAE; this is a hypothesis to test, not a result.
 
 ```{python}
 #| label: fig-iterations
@@ -406,7 +551,7 @@ fig
 #| label: fig-forecasts
 #| fig-cap: "Actual use and the forecasts of four variants for the single test day (2014-02-27), with the three days before it. Compare the evening peak and the overnight level."
 last_day = run_single.cv
-history = series.filter(pl.col("ds") >= series["ds"].max() - pl.duration(days=3))
+history = series.filter(pl.col("ds") > series["ds"].max() - pl.duration(days=4))  # test day and the 3 days before
 fig = go.Figure()
 fig.add_scatter(x=history["ds"], y=history["y"], name="Actual", line=dict(color="black", width=1.5))
 for column in ["LGBM_none", "LGBM_diff48", "LGBM_log1p", "LGBM_diff48_std"]:
@@ -429,21 +574,88 @@ fig = go.Figure()
 for name in ["v1-none", "v4-log1p"]:
     fig.add_bar(x=q["bucket"].cast(str), y=q[name], name=name)
 fig.update_layout(barmode="group", height=340, xaxis_title="Quintile of actual value", yaxis_title="Mean error (kWh)", margin=dict(l=40, r=10, t=10, b=40))
+qd = q.to_pandas()  # sorted from lowest to highest quintile
+for key in ["v1-none", "v4-log1p"]:
+    N[f"q1_{key}"], N[f"q5_{key}"] = float(qd[key].iloc[0]), float(qd[key].iloc[-1])
+assert N["q5_v4-log1p"] > N["q5_v1-none"] > 0 and N["q1_v4-log1p"] > N["q1_v1-none"]
 fig
 ```
+
+- **Both models under-forecast the peaks; log1p more so, and it over-forecasts the low readings less.** In the top quintile of actual readings the mean error is `{python} f"{N['q5_v4-log1p']:+.3f}"` kWh for log1p against `{python} f"{N['q5_v1-none']:+.3f}"` for v1; in the bottom quintile `{python} f"{N['q1_v4-log1p']:+.3f}"` against `{python} f"{N['q1_v1-none']:+.3f}"`. The whole error profile moves up, which is what a forecast pulled toward the geometric-type mean should do (an interpretation consistent with the Jensen argument, not a separate test).
+
+### Two checks: affine maps and the loss
+
+Two questions the results raise, each answered with a small run on the same 10 windows. These runs are **not logged** and do not enter the leaderboard; they test explanations.
+
+1. v3 (an affine map of the target) differs from v1, although the theory above says an affine map should not change the forecast. Is the scale or the shift responsible?
+2. Does log1p help because of the transform, or because it moves the forecast toward the median? If the second, the same model with an **absolute error loss** (`objective="l1"`, which targets the median) and no transform should do as well.
+
+```{python}
+#| label: affine-check
+cfg10 = config.PROTOCOLS["single-h48-cv10"]
+SCALE, SHIFT = 10.0, -1.0  # arbitrary constants in kWh units
+CHECKS = {
+    "scale x10": (lambda: [GlobalSklearnTransformer(FunctionTransformer(lambda y: SCALE * y, lambda w: w / SCALE))], None),
+    "shift -1 kWh": (lambda: [GlobalSklearnTransformer(FunctionTransformer(lambda y: y + SHIFT, lambda w: w - SHIFT))], None),
+    "none, L1 loss": (None, {**LGBM_PARAMS, "objective": "l1"}),
+}
+chk = {name: make_cv("chk", tt, params)(cfg10).sort("cutoff", "ds") for name, (tt, params) in CHECKS.items()}
+base = cv.sort("cutoff", "ds")
+for name, frame in chk.items():
+    assert frame["ds"].equals(base["ds"])
+N["scale_maxdiff"] = float((chk["scale x10"]["chk"] - base["LGBM_none"]).abs().max())
+N["shift_maxdiff"] = float((chk["shift -1 kWh"]["chk"] - base["LGBM_none"]).abs().max())
+N["shift_mae"] = float((chk["shift -1 kWh"]["y"] - chk["shift -1 kWh"]["chk"]).abs().mean())
+N["l1_mae"] = float((chk["none, L1 loss"]["y"] - chk["none, L1 loss"]["chk"]).abs().mean())
+N["l1_bias"] = float((chk["none, L1 loss"]["y"] - chk["none, L1 loss"]["chk"]).mean())
+assert N["scale_maxdiff"] < 1e-6  # a pure rescaling reproduces v1
+N["shift_changes"] = "changes" if N["shift_maxdiff"] > 1e-6 else "does not change"
+pw = pw.join(window_mae(chk["none, L1 loss"], "chk", "none, L1 loss"), on="cutoff")
+for key, pair in {"l1_v1": ("none, L1 loss", "v1-none"), "l1_log1p": ("none, L1 loss", "v4-log1p")}.items():
+    r = paired(*pair)
+    N[f"t_{key}"], N[f"verdict_{key}"] = r["t"], r["verdict"]
+N["l1_vs_log1p"] = "lower" if N["l1_mae"] < N["c4_mae"] else "higher"
+N["l1_share_gain"] = 100 * (N["c1_mae"] - N["l1_mae"]) / (N["c1_mae"] - N["c4_mae"])  # share of log1p's gain over v1
+assert N["l1_share_gain"] > 50  # "most of the gain"
+checks = pd.DataFrame(
+    [{"check": k, "mae": float((f["y"] - f["chk"]).abs().mean()), "mean_error": float((f["y"] - f["chk"]).mean()),
+      "max_abs_diff_vs_v1": float((f["chk"] - base["LGBM_none"]).abs().max())} for k, f in chk.items()]
+)
+```
+
+```{python}
+#| label: tbl-checks
+#| tbl-cap: "Three unlogged checks on the 10 windows: MAE, mean error (actual minus forecast, kWh) and the largest absolute difference from the v1 forecasts (kWh). A value near zero in the last column means the forecasts are the same as v1."
+#| output: asis
+print(checks.to_markdown(index=False, floatfmt=".4g"))
+```
+
+- **Scale is harmless, the shift is not.** Multiplying the target by `{python} f"{SCALE:g}"` reproduces v1 to within `{python} f"{N['scale_maxdiff']:.0e}"` kWh, as the theory says. Shifting it by `{python} f"{SHIFT:g}"` kWh `{python} N['shift_changes']` the forecasts (largest change `{python} f"{N['shift_maxdiff']:.2f}"` kWh, MAE `{python} f"{N['shift_mae']:.3f}"` against `{python} f"{N['c1_mae']:.3f}"` for v1). So v3's difference from v1 comes from the centring, not the rescaling, and v3 is itself within noise of v1 (t of `{python} f"{N['t_v3_v1']:+.2f}"`).
+- **Why a shift matters is a numerical detail of the library, not a property of the loss.** In exact arithmetic, squared error boosting that starts from the mean (LightGBM's default) gives the same forecasts after a shift. A likely candidate (a hypothesis, not tested here) is LightGBM's histogram binning of the lag features, which are shifted along with the target: LightGBM treats the value zero specially when it builds the bins, so moving zero moves the bin edges. The lesson is that the v3 gain is not a reason to scale a single series.
+- **The loss explains most of log1p's gain.** The untransformed model with an L1 loss scores `{python} f"{N['l1_mae']:.3f}"`, `{python} N['l1_vs_log1p']` than log1p (`{python} f"{N['c4_mae']:.3f}"`, t of `{python} f"{N['t_l1_log1p']:+.2f}"`, `{python} N['verdict_l1_log1p']`). It recovers `{python} f"{N['l1_share_gain']:.0f}"`% of log1p's MAE gain over v1, with a mean error of `{python} f"{N['l1_bias']:+.4f}"` kWh (log1p: `{python} f"{N['bias_log1p']:+.4f}"`), so it too forecasts below the mean. If the goal is MAE, choosing the loss that MAE rewards does the same job as a log transform without the Jensen argument. One run, selected after seeing the results: treat it as a strong hint, not a ranking.
 
 ## Diagnostics
 
 - The diagnostic that matters for a transform is the **mean error and its pattern across levels**: the table and the quintile figure above.
 - Residual autocorrelation is not repeated here: all variants share one model and one set of lags, so the interesting differences are in level and bias, not in the correlation structure.
 
+## Takeaways
+
+- **No target transform is a clear win for this household.** The best, `{python} N['c_best_it']`, lowers 10-window MAE by `{python} f"{-N['c4_vs_v1']:.1f}"`% against no transform, but that is `{python} f"{abs(N['t_best_v1']):.1f}"` standard errors: not distinguishable on 10 windows.
+- **Do not difference at lag 48 for this model.** All three differenced variants are `{python} f"{N['diff_lo']:.0f}"` to `{python} f"{N['diff_hi']:.0f}"`% worse than v1, consistent with a lag 48 difference that keeps `{python} f"{100 * N['var_ratio_d48']:.0f}"`% of the variance. Let the lag 48 feature carry yesterday instead.
+- **Nonlinear transforms bias the forecast down, by a lot.** Log1p forecasts are `{python} f"{N['bias_log1p_pct']:.0f}"`% and Yeo-Johnson `{python} f"{N['bias_yj_pct']:.0f}"`% below the mean actual on average. If the forecast feeds a sum (daily or fleet energy), correct the bias or do not use the transform.
+- **For MAE, change the loss before the target.** LightGBM with an L1 loss and no transform recovers `{python} f"{N['l1_share_gain']:.0f}"`% of log1p's gain (one unlogged check), without an inverse transform to worry about.
+- **Scaling a single series does nothing in principle.** A pure rescaling gives v1's forecasts to within `{python} f"{N['scale_maxdiff']:.0e}"` kWh; the v3 difference comes from a shift and is within noise. Local scalers are for many series of different sizes (exercise 6).
+- **In the book**, the best variant here (`{python} f"{N['c_best_mae']:.3f}"`) is `{python} N['best_vs_ets']` the best ETS (`{python} f"{N['c_ets']:.3f}"`) and the chapter 11 LightGBM (`{python} f"{N['c_lgbm11']:.3f}"`), within noise of both. In practice: try log1p or an L1 loss when the metric is MAE and the target is right-skewed and positive, check the mean error after the inverse, and spend the effort on features first.
+
 ## Exercises
 
 1. Add `Differences([1])` and `Differences([336])` as variants. Which lag leaves the least variance, as in the variance ratio list, and does that predict the forecast ranking?
 2. Replace log1p by `log(y + c)` with $c = 0.01$ and $c = 1$ kWh. How sensitive is MAE to the constant?
-3. Add the smearing correction: multiply the back-transformed log1p forecast by the mean ratio of actual to forecast on the training window. Does the mean error move toward zero, and does MAE improve?
-4. Re-run v1 and v2 with 4 and 26 weeks of training. Does the answer to "difference or not" depend on how much history the model has?
-5. Train one model on the 34 block 7 households with `LocalStandardScaler` and without. This is where local scaling is meant to help.
+3. Add the smearing correction: multiply the back-transformed log1p forecast by the mean ratio of actual to forecast on the training window. Does the mean error move toward zero? Does MAE improve or get worse, and how does that fit the share of half hours with the actual above the forecast?
+4. Combine log1p with `objective="l1"`. Does the transform add anything once the loss already targets the median? Repeat with RMSE as the metric and the default squared error loss.
+5. Re-run v1 and v2 with 4 and 26 weeks of training. Does the answer to "difference or not" depend on how much history the model has?
+6. Train one model on the 34 block 7 households with `LocalStandardScaler` and without. This is where local scaling is meant to help.
 
 ## Further reading
 

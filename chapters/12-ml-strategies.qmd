@@ -111,7 +111,7 @@ $$\big[\hat y_{t+1}, \dots, \hat y_{t+48}\big] = F(\mathbf{x}_t), \qquad F : \ma
 ## Implementation
 
 - **Recursive** is the default of `MLForecast.predict` and of `MLForecast.cross_validation`: [`mlforecast`](https://nixtlaverse.nixtla.io/mlforecast/) builds lag and date columns, fits one model on one-step pairs, and at prediction time appends each forecast to the history and recomputes the lag columns before the next step.
-- **Direct** is `max_horizon=48` in `MLForecast.fit` and `MLForecast.cross_validation`. The library builds 48 target columns (`y0`, ..., `y47`) from the same feature rows and fits one clone of every model per column. **We do not use it for the logged direct variant**, because with `date_features` the version installed here (1.1.0) builds the calendar columns of the *first* forecast step for training but of the *target* step at prediction time, so each direct model is fed calendar values it was never trained on. A check below measures the effect. The logged direct variant is [`sklearn.multioutput.MultiOutputRegressor`](https://scikit-learn.org/stable/modules/generated/sklearn.multioutput.MultiOutputRegressor.html), which fits one independent clone of the estimator per output column, on the same origin features as every other strategy.
+- **Direct** is `max_horizon=48` in `MLForecast.fit` and `MLForecast.cross_validation`. The library builds 48 target columns (`y0`, ..., `y47`) from the same feature rows and fits one clone of every model per column. **We do not use it for the logged direct variant.** In the version installed here (`mlforecast` 1.1.0), with `date_features`, the training rows of model $h$ carry the calendar columns of the first forecast step $t+1$ (the date features are computed once per row and not shifted per horizon), but at prediction time the library advances the date by one step before each model and feeds model $h$ the calendar of step $t+h$. So model $h$ receives calendar values shifted by $h-1$ half hours from the ones it was trained with. We located this in the library source (training: `_transform_per_horizon` shifts only user-supplied exogenous columns by $h$, and date features are excluded from them; prediction: `_predict_multi` calls `_update_features`, which moves the date forward one step each time) and confirmed it with the reproduction below. Lags are not affected: they stay counted from the origin in both training and prediction. The logged direct variant is [`sklearn.multioutput.MultiOutputRegressor`](https://scikit-learn.org/stable/modules/generated/sklearn.multioutput.MultiOutputRegressor.html), which fits one independent clone of the estimator per output column, on the same origin features as every other strategy.
 - **DirRec** and **multi-output** are not in `mlforecast` either. All three non-recursive strategies are written with plain numpy and scikit-learn (no `sktime`):
     - a small function builds the same lag and calendar columns at the origin, and the targets as a sliding window of the next 48 values;
     - direct is `MultiOutputRegressor(XGBRegressor)`;
@@ -255,7 +255,59 @@ for s in STRATEGIES:
 - Failures during the run, if any, are listed here: `{python} N['failures']`.
 - Wall-clock time over the ten windows: recursive `{python} f"{N['sec_Recursive']:.1f}"` s, direct `{python} f"{N['sec_Direct']:.1f}"` s, DirRec `{python} f"{N['sec_DirRec']:.1f}"` s, multi-output `{python} f"{N['sec_MultiOutput']:.1f}"` s. (The timings are logged as `fit_seconds` and include feature building and prediction.)
 
-### Why not `max_horizon`: a check on one window
+### Why not `max_horizon`: a reproduction and a check on one window
+
+A toy series makes the mismatch visible. Its value is the half-hour slot of the day ($0$ at 00:00, $1$ at 00:30, ..., $47$ at 23:30), with no noise, so the calendar columns alone determine every future value exactly. A decision tree on the calendar columns only should forecast it perfectly with any correct strategy.
+
+```{python}
+#| label: mlforecast-toy
+import mlforecast
+from sklearn.tree import DecisionTreeRegressor
+
+toy_ds = pl.datetime_range(pl.datetime(2024, 1, 1), pl.datetime(2024, 1, 28, 23, 30), config.FREQ, eager=True)
+toy = pl.DataFrame({"unique_id": "toy", "ds": toy_ds}).with_columns(
+    y=(pl.col("ds").dt.hour() * 2 + pl.col("ds").dt.minute() // 30).cast(pl.Float64)
+)
+toy_train, toy_test = toy.head(len(toy) - config.H), toy.tail(config.H)
+
+
+def toy_forecast(**fit_kwargs):
+    mlf = MLForecast(models={"tree": DecisionTreeRegressor(random_state=config.SEED)}, freq=config.FREQ,
+                     date_features=["hour", "minute"])
+    return mlf.fit(toy_train, **fit_kwargs).predict(config.H)["tree"].to_numpy()
+
+
+toy_truth = toy_test["y"].to_numpy()
+toy_direct, toy_rec = toy_forecast(max_horizon=config.H), toy_forecast()
+N["mlf_version"] = mlforecast.__version__
+N["toy_rec_mae"] = float(np.abs(toy_rec - toy_truth).mean())
+N["toy_dir_mae"] = float(np.abs(toy_direct - toy_truth).mean())
+N["toy_shift"] = float(np.abs((toy_direct[1:] - toy_truth[1:]) % 48 - np.arange(1, config.H)).max())  # 0 if step h is off by h-1 slots
+assert N["toy_rec_mae"] == 0 and N["toy_dir_mae"] > 0, "mlforecast max_horizon calendar mismatch not reproduced: revise the text"
+```
+
+- Recursive forecast of the toy series: MAE `{python} f"{N['toy_rec_mae']:.1f}"` (perfect). `max_horizon` forecast with `mlforecast` `{python} N['mlf_version']`: MAE `{python} f"{N['toy_dir_mae']:.1f}"` slots.
+- The error at step $h$ is exactly $h-1$ slots (modulo one day; largest deviation from that rule `{python} f"{N['toy_shift']:.0f}"`): model $h$ learned "calendar of step 1 maps to the value at step $h$" and was then given the calendar of step $h$.
+- **Workaround.** Give the calendar to `mlforecast` as ordinary exogenous columns (with their future values in `X_df`) instead of `date_features`. Exogenous columns are shifted correctly for each horizon. In version `{python} N['mlf_version']` this works with **pandas** input; with polars input the same call fails inside the library with a `ShapeError`, so the chunk below converts to pandas.
+
+```{python}
+#| label: mlforecast-toy-workaround
+def calendar_columns(df):
+    """Hour, minute and weekday as ordinary columns, known in advance for any future timestamp."""
+    return df.with_columns(hour=pl.col("ds").dt.hour(), minute=pl.col("ds").dt.minute(), weekday=pl.col("ds").dt.weekday())
+
+
+PANDAS_FREQ = "30min"  # pandas spelling of config.FREQ
+mlf_exog = MLForecast(models={"tree": DecisionTreeRegressor(random_state=config.SEED)}, freq=PANDAS_FREQ)
+mlf_exog.fit(calendar_columns(toy_train).to_pandas(), max_horizon=config.H, static_features=[])
+toy_exog = mlf_exog.predict(config.H, X_df=calendar_columns(toy_test.select("unique_id", "ds")).to_pandas())["tree"].to_numpy()
+N["toy_exog_mae"] = float(np.abs(toy_exog - toy_truth).mean())
+assert N["toy_exog_mae"] == 0, "the exogenous-calendar workaround no longer reproduces the toy series exactly: revise the text"
+```
+
+- Same toy series, `max_horizon=48`, calendar as exogenous columns: MAE `{python} f"{N['toy_exog_mae']:.1f}"` (perfect), against `{python} f"{N['toy_dir_mae']:.1f}"` slots through `date_features`.
+
+- The same check on the real series, one test day:
 
 ```{python}
 #| label: direct-check
@@ -270,14 +322,28 @@ def mlforecast_direct_mae(date_features):
 
 N["chk_with_date"] = mlforecast_direct_mae(DATE_FEATURES)
 N["chk_lags_only"] = mlforecast_direct_mae([])
+
+
+def mlforecast_direct_exog_mae():
+    """max_horizon with the calendar as exogenous columns (the workaround), pandas input."""
+    cfg = config.PROTOCOLS["single-h48"]
+    df = calendar_columns(training_window(series, cfg)).to_pandas()
+    mlf = MLForecast(models={"m": xgb()}, freq=PANDAS_FREQ, lags=LAGS)
+    out = mlf.cross_validation(df=df, h=cfg["h"], n_windows=1, step_size=cfg["step_size"], max_horizon=cfg["h"],
+                               static_features=[])
+    return float((out["y"] - out["m"]).abs().mean())
+
+
+N["chk_exog"] = mlforecast_direct_exog_mae()
 N["chk_ours"] = float((run_single.cv["y"] - run_single.cv["Direct"]).abs().mean())
+N["chk_ratio"] = N["chk_with_date"] / N["chk_lags_only"]
 ```
 
-- Single test day, MAE: `mlforecast` `max_horizon=48` with calendar columns `{python} f"{N['chk_with_date']:.3f}"`, the same with lags only `{python} f"{N['chk_lags_only']:.3f}"`, our direct variant (lags and origin calendar, consistent in training and prediction) `{python} f"{N['chk_ours']:.3f}"`. One day is a noisy comparison and we did not repeat it over more windows. The `mlforecast` results are not logged.
+- Single test day, MAE: `mlforecast` `max_horizon=48` with calendar columns `{python} f"{N['chk_with_date']:.3f}"`, the same with lags only `{python} f"{N['chk_lags_only']:.3f}"`, our direct variant (lags and origin calendar, consistent in training and prediction) `{python} f"{N['chk_ours']:.3f}"`. With the workaround (calendar as exogenous columns): `{python} f"{N['chk_exog']:.3f}"`. One day is a noisy comparison and we did not repeat it over more windows. The `mlforecast` results are not logged.
 
 ## Results
 
-Read back from MLflow, next to the earlier references: the weekly and daily seasonal naive, the best ETS and the static regression on the same kind of short window.
+Read back from MLflow, next to the earlier references: the weekly and daily seasonal naive, the best ETS, the best ARIMA and the static Fourier regression. The ETS and ARIMA references are the best runs of their chapters on these same 10 windows, so their scores are slightly flattered.
 
 ```{python}
 #| label: results
@@ -287,6 +353,7 @@ def results(protocol):
         (pl.col("chapter") == CHAPTER)
         | ((pl.col("chapter") == "03-baselines") & pl.col("iteration").is_in(["v1-daily-s48", "v2-weekly-s336"]))
         | ((pl.col("chapter") == "04-exponential-smoothing") & (pl.col("iteration") == "v4-ana-s48"))
+        | ((pl.col("chapter") == "05-arima") & (pl.col("iteration") == "v4-sarima-200-011-s48"))
         | ((pl.col("chapter") == "06-regression") & (pl.col("iteration") == "v6-static-fourier-16w"))
     )
     cols = ["chapter", "model", "iteration", "mae", "rmse", "mase", "fit_seconds"]
@@ -299,12 +366,14 @@ res_single, res_cv10 = results("single-h48"), results("single-h48-cv10")
 ```{python}
 #| label: tbl-results-single
 #| tbl-cap: "The four strategies and the reference models on the single test day (single-h48), sorted by MAE."
+#| output: asis
 print(res_single.drop(columns=["chapter"]).to_markdown(index=False, floatfmt=".3f", missingval="-"))
 ```
 
 ```{python}
 #| label: tbl-results-cv10
 #| tbl-cap: "The same models averaged over 10 daily windows (single-h48-cv10), sorted by MAE. Trust this table more than the single-day one."
+#| output: asis
 print(res_cv10.drop(columns=["chapter"]).to_markdown(index=False, floatfmt=".3f", missingval="-"))
 ```
 
@@ -323,11 +392,13 @@ for tag, df in [("s", res_single), ("c", res_cv10)]:
     N[f"{tag}_sd"] = get(df, "v1-daily-s48", "mae", "03-baselines")
     N[f"{tag}_ets"] = get(df, "v4-ana-s48", "mae", "04-exponential-smoothing")
     N[f"{tag}_reg"] = get(df, "v6-static-fourier-16w", "mae", "06-regression")
+    N[f"{tag}_arima"] = get(df, "v4-sarima-200-011-s48", "mae", "05-arima")
     N[f"{tag}_best"] = min(ITER, key=lambda k: N[f"{tag}_{k}"])
     N[f"{tag}_worst"] = max(ITER, key=lambda k: N[f"{tag}_{k}"])
     N[f"{tag}_spread"] = pct(N[f"{tag}_{N[f'{tag}_worst']}"], N[f"{tag}_{N[f'{tag}_best']}"])
     N[f"{tag}_rank"] = " < ".join(sorted(ITER, key=lambda k: N[f"{tag}_{k}"]))
 N["same_best"] = "the same" if N["s_best"] == N["c_best"] else "a different"
+assert N["s_sn"] < min(N[f"s_{k}"] for k in ITER), "text says the naive wins the single day"
 for k in ITER:
     N[f"rel_sn_{k}"] = pct(N[f"c_{k}"], N["c_sn"])
     N[f"fit_{k}"] = get(res_cv10, ITER[k], "fit_seconds")
@@ -338,11 +409,87 @@ N["cost_dirrec_x"] = N["fit_DirRec"] / N["fit_Recursive"]
 N["cost_mo_x"] = N["fit_MultiOutput"] / N["fit_Recursive"]
 ```
 
-- **Strategy ranking on 10 windows (MAE, low to high):** `{python} N['c_rank']`. The best strategy is `{python} N['c_best']` (`{python} f"{N['c_' + N['c_best']]:.3f}"`) and the worst is `{python} N['c_worst']` (`{python} f"{N['c_' + N['c_worst']]:.3f}"`), `{python} f"{N['c_spread']:.0f}"`% higher.
-- **Single test day:** ranking `{python} N['s_rank']`. The best strategy on the single day is `{python} N['s_best']` against `{python} N['c_best']` over ten windows, so the two protocols pick `{python} N['same_best']` winner.
-- **Against the weekly seasonal naive** (10-window MAE `{python} f"{N['c_sn']:.3f}"`): strategies with a lower MAE are `{python} N['beats_sn']`; strategies with an equal or higher MAE are `{python} N['fails_sn']`. The percentage differences are recursive `{python} f"{N['rel_sn_Recursive']:+.0f}"`, direct `{python} f"{N['rel_sn_Direct']:+.0f}"`, DirRec `{python} f"{N['rel_sn_DirRec']:+.0f}"` and multi-output `{python} f"{N['rel_sn_MultiOutput']:+.0f}"`%.
-- **References on 10 windows:** best ETS `{python} f"{N['c_ets']:.3f}"`, static Fourier regression on 16 weeks `{python} f"{N['c_reg']:.3f}"`, daily seasonal naive `{python} f"{N['c_sd']:.3f}"`.
-- **Cost relative to recursive** (wall clock over ten windows): direct `{python} f"{N['cost_direct_x']:.1f}"` times, DirRec `{python} f"{N['cost_dirrec_x']:.1f}"` times, multi-output `{python} f"{N['cost_mo_x']:.1f}"` times.
+### Is the ranking larger than the noise?
+
+Ten windows is a small sample. For each pair of models we take the MAE of both on each window, compute the ten paired differences, and compare their mean with its standard error ($\text{sd}/\sqrt{10}$). A gap smaller than about two standard errors ($|t| < 2$) is treated as **not distinguishable**.
+
+```{python}
+#| label: noise
+def per_window(frame, col):
+    """Cutoffs and per-window MAE of one forecast column."""
+    out = frame.group_by("cutoff").agg((pl.col("y") - pl.col(col)).abs().mean().alias("mae")).sort("cutoff")
+    return out["cutoff"].to_list(), out["mae"].to_numpy()
+
+
+runs_cv10 = tracking.latest_runs("single-h48-cv10")
+
+
+def logged_per_window(chapter, iteration):
+    run = runs_cv10.filter((pl.col("chapter") == chapter) & (pl.col("iteration") == iteration))
+    assert run.height == 1, (chapter, iteration)
+    return per_window(tracking.load_forecasts(run["run_id"][0]), "y_hat")
+
+
+PW_RAW = {s: per_window(run_cv10.cv, s) for s in STRATEGIES}
+PW_RAW["ETS"] = logged_per_window("04-exponential-smoothing", "v4-ana-s48")
+PW_RAW["ARIMA"] = logged_per_window("05-arima", "v4-sarima-200-011-s48")
+PW_RAW["SeasonalNaive"] = logged_per_window("03-baselines", "v2-weekly-s336")
+CUTOFFS = PW_RAW["Recursive"][0]
+assert all(c == CUTOFFS for c, _ in PW_RAW.values()), "models scored on different windows"
+PW = {k: v for k, (_, v) in PW_RAW.items()}
+
+
+def paired(a, b):
+    d = PW[a] - PW[b]
+    mean, se = float(d.mean()), float(d.std(ddof=1) / np.sqrt(len(d)))
+    t = mean / se
+    verdict = "not distinguishable" if abs(t) < 2 else (f"{a} lower" if mean < 0 else f"{b} lower")
+    return {"A": a, "B": b, "mean A-B": mean, "se": se, "t": t, "A lower in": int((d < 0).sum()), "verdict": verdict}
+
+
+best = N["c_best"]
+PAIRS = (
+    [(s_, best) for s_ in STRATEGIES if s_ != best]
+    + [("DirRec", "Direct"), (best, "ETS"), (best, "ARIMA")]
+    + [(s_, "SeasonalNaive") for s_ in STRATEGIES]
+)
+pairs = pd.DataFrame([paired(a, b) for a, b in PAIRS])
+P = {(r["A"], r["B"]): r for r in pairs.to_dict("records")}
+N["n_win"] = len(CUTOFFS)
+N["tied_best"] = ", ".join(s_ for s_ in STRATEGIES if s_ != best and abs(P[(s_, best)]["t"]) < 2) or "none"
+N["worse_best"] = ", ".join(s_ for s_ in STRATEGIES if s_ != best and P[(s_, best)]["t"] >= 2) or "none"
+N["dd_mean"], N["dd_t"] = P[("DirRec", "Direct")]["mean A-B"], P[("DirRec", "Direct")]["t"]
+N["dd_verdict"] = P[("DirRec", "Direct")]["verdict"]
+for ref in ["ETS", "ARIMA"]:
+    r = P[(best, ref)]
+    N[f"vs_{ref}_mean"], N[f"vs_{ref}_t"], N[f"vs_{ref}_wins"], N[f"vs_{ref}_verdict"] = r["mean A-B"], r["t"], r["A lower in"], r["verdict"]
+N["sn_better"] = ", ".join(s_ for s_ in STRATEGIES if P[(s_, "SeasonalNaive")]["t"] <= -2) or "none"
+N["sn_worse"] = ", ".join(s_ for s_ in STRATEGIES if P[(s_, "SeasonalNaive")]["t"] >= 2) or "none"
+N["sn_tied"] = ", ".join(s_ for s_ in STRATEGIES if abs(P[(s_, "SeasonalNaive")]["t"]) < 2) or "none"
+N["best_sn_t"] = P[(best, "SeasonalNaive")]["t"]
+N["cheapest"] = min(STRATEGIES, key=lambda s_: N[f"fit_{s_}"])
+assert N["cheapest"] == "Recursive", N["cheapest"]
+N["top3_spread"] = pct(max(N["c_Recursive"], N["c_Direct"], N["c_MultiOutput"]), N[f"c_{best}"])
+assert best == "MultiOutput", best  # the takeaways name multi-output as the lowest-MAE strategy
+# The text below relies on these two structural facts; fail loudly if a re-render changes them.
+assert {best, *N["tied_best"].split(", ")} == {"Recursive", "Direct", "MultiOutput"}, N["tied_best"]
+assert N["worse_best"] == "DirRec" and N["dd_t"] >= 2, (N["worse_best"], N["dd_t"])
+```
+
+```{python}
+#| label: tbl-noise
+#| tbl-cap: "Paired comparison over the 10 windows: mean of the per-window MAE differences (A minus B, negative means A is better), its standard error, the ratio t, and the number of windows in which A has the lower MAE. |t| < 2 is read as not distinguishable."
+#| output: asis
+print(pairs.to_markdown(index=False, floatfmt=".4f"))
+```
+
+- **Ranking on 10 windows (MAE, low to high):** `{python} N['c_rank']`. The lowest MAE is `{python} N['c_best']` (`{python} f"{N['c_' + N['c_best']]:.3f}"`). This is the best of four strategies scored on the same windows that pick it, so its score is slightly flattered.
+- **Only part of the ranking is above the noise.** Strategies not distinguishable from `{python} N['c_best']`: `{python} N['tied_best']`. Strategies clearly worse: `{python} N['worse_best']`. So on this evidence we do not rank recursive, direct and multi-output against each other; we only separate the ones with $|t| \ge 2$.
+- **DirRec against direct** (both fit 48 models on the same rows and origin features; DirRec adds the chained forecasts as inputs): mean difference `{python} f"{N['dd_mean']:+.3f}"` kWh per half hour, $t$ = `{python} f"{N['dd_t']:.1f}"`, verdict: `{python} N['dd_verdict']`. Adding the earlier forecasts as inputs is what separates DirRec from direct, so in this setup the chained columns are the source of its extra error. Why they hurt is a hypothesis, see the diagnostics.
+- **Single test day:** ranking `{python} N['s_rank']`, best `{python} N['s_best']`, so the two protocols pick `{python} N['same_best']` lowest-MAE strategy. On that one day the weekly seasonal naive (`{python} f"{N['s_sn']:.3f}"`) beats every strategy, which the 10-window protocol does not confirm: one day is not enough to judge.
+- **Against the weekly seasonal naive** (10-window MAE `{python} f"{N['c_sn']:.3f}"`): recursive `{python} f"{N['rel_sn_Recursive']:+.0f}"`%, direct `{python} f"{N['rel_sn_Direct']:+.0f}"`%, DirRec `{python} f"{N['rel_sn_DirRec']:+.0f}"`% and multi-output `{python} f"{N['rel_sn_MultiOutput']:+.0f}"`%. In the paired check, strategies clearly better than the naive: `{python} N['sn_better']`; clearly worse: `{python} N['sn_worse']`; not distinguishable: `{python} N['sn_tied']` (the best strategy has $t$ = `{python} f"{N['best_sn_t']:.1f}"`). A lower average MAE is not yet a demonstrated gain over the naive on ten days.
+- **Against the statistical models:** `{python} N['c_best']` minus best ETS (`{python} f"{N['c_ets']:.3f}"`) is `{python} f"{N['vs_ETS_mean']:+.4f}"` ($t$ = `{python} f"{N['vs_ETS_t']:.1f}"`, verdict: `{python} N['vs_ETS_verdict']`); minus best ARIMA (`{python} f"{N['c_arima']:.3f}"`) is `{python} f"{N['vs_ARIMA_mean']:+.4f}"` ($t$ = `{python} f"{N['vs_ARIMA_t']:.1f}"`, lower in `{python} N['vs_ARIMA_wins']` of `{python} N['n_win']` windows, verdict: `{python} N['vs_ARIMA_verdict']`). Static Fourier regression: `{python} f"{N['c_reg']:.3f}"`, daily seasonal naive: `{python} f"{N['c_sd']:.3f}"`.
+- **Cost relative to recursive** (wall clock over ten windows): direct `{python} f"{N['cost_direct_x']:.1f}"` times, DirRec `{python} f"{N['cost_dirrec_x']:.1f}"` times, multi-output `{python} f"{N['cost_mo_x']:.1f}"` times. The cheapest is `{python} N['cheapest']`; recursive, direct and multi-output are not distinguishable in accuracy, so the cost difference is real and the accuracy difference is not shown.
 
 ```{python}
 #| label: fig-forecasts
@@ -361,8 +508,8 @@ fig
 
 This is the central diagnostic of the chapter. Each of the 10 windows gives one forecast per step $h = 1, \dots, 48$, so MAE at each step is an average of 10 points.
 
-- Recursive errors should **grow** with $h$ if feedback hurts. Direct errors should be flat in $h$ apart from the difficulty of the time of day.
-- **Caveat.** Every window starts at midnight (the cutoff is 23:30), so step and time of day are the same thing. A step with a high error may be a hard time of day (the evening peak), not a long horizon. The weekly seasonal naive, which does not depend on the horizon, is therefore included as a yardstick, and the second figure shows each strategy minus the recursive one, which cancels the time-of-day difficulty.
+- Every strategy's error is expected to grow with $h$, because the newest observation is further from the target. Feedback adds a second source of growth for recursive and DirRec. So the feedback question is not "does recursive error grow?" but "does it grow **faster** than the error of a strategy without feedback (direct, multi-output)?".
+- **Caveat.** Every window starts at midnight (the cutoff is 23:30), so step $h$ is also a fixed time of day: step 1 is 00:00 and step 48 is 23:30. The MAE at a step mixes the horizon with how hard that half hour is (the daily profile). A high error at step 30 may be the evening, not the horizon. The weekly seasonal naive, whose error does not depend on the horizon at all, shows the time-of-day part. The difference of each strategy to recursive at the same step removes most of the time-of-day part they share, so we answer the feedback question from the differences, not from the raw curves.
 
 ```{python}
 #| label: by-step
@@ -396,6 +543,8 @@ for s in STRATEGIES:
 N["step1_best"] = min(STRATEGIES, key=lambda s: by_step.loc[0, s])
 N["step1_best_mae"] = float(by_step.loc[0, N["step1_best"]])
 N["step1_rec"] = float(by_step.loc[0, "Recursive"])
+N["step1_sn"] = float(by_step.loc[0, "SeasonalNaive"])
+N["step2_sn"] = float(by_step.loc[1, "SeasonalNaive"])
 N["step1_dir"] = float(by_step.loc[0, "Direct"])
 N["step48_rec"] = float(by_step.loc[47, "Recursive"])
 N["step48_dir"] = float(by_step.loc[47, "Direct"])
@@ -418,7 +567,7 @@ fig
 
 ```{python}
 #| label: fig-diff-by-step
-#| fig-cap: "MAE of each strategy minus MAE of the recursive strategy at the same step (negative means better than recursive). Time of day affects all strategies at a given step, so this isolates the effect of the strategy. Ten windows per step, so single steps are noisy: read the trend."
+#| fig-cap: "MAE of each strategy minus MAE of the recursive strategy at the same step (negative means better than recursive). Taking the difference at the same step removes most of the time-of-day effect shared by the strategies. Ten windows per step, so single steps are noisy: read the trend. If feedback hurt the recursive strategy more at longer horizons, the curves of direct and multi-output would drift downwards from left to right."
 fig = go.Figure()
 for s in STRATEGIES:
     if s == "Recursive":
@@ -433,19 +582,82 @@ fig
 ```{python}
 #| label: tbl-blocks
 #| tbl-cap: "MAE by block of forecast steps over 10 windows. Steps 1-6 are the first three hours after midnight, 7-24 are 03:00 to 11:30, 25-48 are 12:00 to 23:30."
+#| output: asis
 print(blocks.to_markdown(index=False, floatfmt=".3f"))
 ```
 
-- **Steps 1 to 6:** lowest MAE `{python} N['block0_best']`, highest `{python} N['block0_worst']`. **Steps 7 to 24:** lowest `{python} N['block1_best']`, highest `{python} N['block1_worst']`. **Steps 25 to 48:** lowest `{python} N['block2_best']`, highest `{python} N['block2_worst']`.
-- **Step 1** (00:00): the lowest MAE is `{python} N['step1_best']` at `{python} f"{N['step1_best_mae']:.3f}"`; recursive `{python} f"{N['step1_rec']:.3f}"`, direct `{python} f"{N['step1_dir']:.3f}"`. **Step 48** (23:30): recursive `{python} f"{N['step48_rec']:.3f}"`, direct `{python} f"{N['step48_dir']:.3f}"`.
-- **Ratio of late to early error** (mean MAE of steps 25 to 48 divided by steps 1 to 6): recursive `{python} f"{N['late_early_Recursive']:.2f}"`, direct `{python} f"{N['late_early_Direct']:.2f}"`, DirRec `{python} f"{N['late_early_DirRec']:.2f}"`, multi-output `{python} f"{N['late_early_MultiOutput']:.2f}"`. A ratio above 1 mixes "longer horizon" with "evening is harder", so compare strategies with each other, not with 1.
-- **Linear trend of MAE against step** (kWh per half hour, per step): recursive `{python} f"{N['slope_Recursive']:+.5f}"`, direct `{python} f"{N['slope_Direct']:+.5f}"`, DirRec `{python} f"{N['slope_DirRec']:+.5f}"`, multi-output `{python} f"{N['slope_MultiOutput']:+.5f}"`.
-- With `{python} N['n_windows_step']` windows per step, differences of a few percent at one step are within noise. We did not run a significance test.
+- **The raw curves are dominated by the time of day.** At step 1 (00:00) every model has a high error, the weekly seasonal naive included (`{python} f"{N['step1_sn']:.3f}"` at step 1 against `{python} f"{N['step2_sn']:.3f}"` at step 2), although step 1 is the shortest horizon. That half hour is hard to predict for this household, which is a daily-profile effect, not a horizon effect.
+- **Blocks of steps:** in steps 1 to 6 the lowest MAE is `{python} N['block0_best']` and the highest `{python} N['block0_worst']`; in steps 7 to 24, `{python} N['block1_best']` and `{python} N['block1_worst']`; in steps 25 to 48, `{python} N['block2_best']` and `{python} N['block2_worst']`. Block averages over 10 windows are still noisy (see the next table).
+- **Ratio of late to early error** (steps 25 to 48 over steps 1 to 6): recursive `{python} f"{N['late_early_Recursive']:.2f}"`, direct `{python} f"{N['late_early_Direct']:.2f}"`, DirRec `{python} f"{N['late_early_DirRec']:.2f}"`, multi-output `{python} f"{N['late_early_MultiOutput']:.2f}"`. Linear trend of MAE against step: recursive `{python} f"{N['slope_Recursive']:+.5f}"`, direct `{python} f"{N['slope_Direct']:+.5f}"`, DirRec `{python} f"{N['slope_DirRec']:+.5f}"`, multi-output `{python} f"{N['slope_MultiOutput']:+.5f}"` kWh per half hour per step. Both mix horizon and daily profile, so only the comparison between strategies carries information, and the paired view below is the cleaner one.
+
+```{python}
+#| label: diff-blocks
+win_block = (
+    frame.with_columns(block=pl.when(pl.col("step") <= 6).then(pl.lit("1-6")).when(pl.col("step") <= 24).then(pl.lit("7-24")).otherwise(pl.lit("25-48")))
+    .group_by("cutoff", "block")
+    .agg([(pl.col("y") - pl.col(c)).abs().mean().alias(c) for c in STRATEGIES])
+    .sort("cutoff")
+)
+diff_rows = []
+for s_ in STRATEGIES:
+    if s_ == "Recursive":
+        continue
+    per_block = {}
+    for name, _, _ in BLOCKS:
+        part = win_block.filter(pl.col("block") == name)
+        per_block[name] = (part[s_] - part["Recursive"]).to_numpy()
+    shift = per_block["25-48"] - per_block["1-6"]  # late minus early, per window
+    row = {"strategy": f"{s_} minus Recursive"}
+    for name, d in per_block.items():
+        row[f"steps {name}"] = f"{d.mean():+.3f} ({d.std(ddof=1) / np.sqrt(len(d)):.3f})"
+    row["late minus early"] = f"{shift.mean():+.3f} ({shift.std(ddof=1) / np.sqrt(len(shift)):.3f})"
+    diff_rows.append(row)
+    N[f"early_{s_}"] = float(per_block["1-6"].mean())
+    N[f"early_t_{s_}"] = float(per_block["1-6"].mean() / (per_block["1-6"].std(ddof=1) / np.sqrt(len(shift))))
+    N[f"late_{s_}"] = float(per_block["25-48"].mean())
+    N[f"shift_{s_}"] = float(shift.mean())
+    N[f"shift_t_{s_}"] = float(shift.mean() / (shift.std(ddof=1) / np.sqrt(len(shift))))
+diff_blocks = pd.DataFrame(diff_rows)
+N["sn_night"] = float(by_step.loc[1:5, "SeasonalNaive"].max())  # steps 2 to 6
+# The text says the no-feedback strategies do not pull away from recursive at late steps.
+assert all(N[f"shift_t_{s_}"] > -2 for s_ in ["Direct", "MultiOutput"]), "recursive now falls behind at late steps: revise the text"
+gap_dirrec = blocks["DirRec"] - blocks["Direct"]
+assert gap_dirrec.idxmax() == 1, "DirRec's extra error is no longer concentrated in steps 7-24: revise the text"
+assert N["step1_sn"] > 5 * N["sn_night"], "step 1 is no longer a hard half hour for the naive: revise the text"
+for s_ in ["Direct", "MultiOutput"]:
+    t = N[f"shift_t_{s_}"]
+    N[f"shift_word_{s_}"] = (
+        "not distinguishable from no change" if abs(t) < 2
+        else ("larger at late steps (recursive loses ground)" if t < 0 else "smaller at late steps (recursive catches up)")
+    )
+    N[f"early_word_{s_}"] = "not distinguishable" if abs(N[f"early_t_{s_}"]) < 2 else ("lower" if N[f"early_{s_}"] < 0 else "higher")
+```
+
+```{python}
+#| label: tbl-diff-blocks
+#| tbl-cap: "Per-window MAE of each strategy minus recursive, averaged within blocks of steps, then over the 10 windows; standard error in brackets. Negative means better than recursive. The last column is the change of that difference from steps 1-6 to steps 25-48: negative would mean the recursive strategy falls behind as the horizon grows."
+#| output: asis
+print(diff_blocks.to_markdown(index=False))
+```
+
+- **No sign that feedback hurts the recursive strategy as the horizon grows.** If it did, the advantage of the no-feedback strategies over recursive would widen from early to late steps. Direct minus recursive changes by `{python} f"{N['shift_Direct']:+.3f}"` ($t$ = `{python} f"{N['shift_t_Direct']:.1f}"`) from steps 1-6 to steps 25-48, and multi-output minus recursive by `{python} f"{N['shift_MultiOutput']:+.3f}"` ($t$ = `{python} f"{N['shift_t_MultiOutput']:.1f}"`). Verdict on the gap: direct `{python} N['shift_word_Direct']`, multi-output `{python} N['shift_word_MultiOutput']`.
+- **The point estimates even run the other way.** In steps 1 to 6 direct is `{python} f"{N['early_Direct']:+.3f}"` ($t$ = `{python} f"{N['early_t_Direct']:.1f}"`, `{python} N['early_word_Direct']`) and multi-output `{python} f"{N['early_MultiOutput']:+.3f}"` ($t$ = `{python} f"{N['early_t_MultiOutput']:.1f}"`, `{python} N['early_word_MultiOutput']`) relative to recursive, and in steps 25 to 48 the gaps are `{python} f"{N['late_Direct']:+.3f}"` and `{python} f"{N['late_MultiOutput']:+.3f}"`. So the no-feedback strategies look slightly better early and not later, the opposite of compounding, but none of these block differences is beyond two standard errors. After step 1 the early steps are night hours where every error is small (the weekly seasonal naive stays at or below `{python} f"{N['sn_night']:.3f}"` in steps 2 to 6).
+- **Hypothesis (untested): direct's lags age with the horizon.** Its lags are counted from the origin, so for step 48 its "lag 48" input is 95 half hours before the target, while the recursive model always sees the value exactly one day before. That would favour direct at early steps and recursive at late steps, which matches the direction of the (non-significant) shift. Exercise 2 tests it by giving the direct models target-aligned lags.
+- **DirRec's extra error is concentrated in steps 7 to 24** (block MAE `{python} f"{blocks.iloc[1]['DirRec']:.3f}"` against `{python} f"{blocks.iloc[1]['Direct']:.3f}"` for direct), and its MAE trend over the day is `{python} f"{N['slope_DirRec']:+.5f}"`, so it does not grow steadily with the length of the chain. **Hypothesis (untested): exposure bias.** Each DirRec model is trained with the true earlier values in its extra columns and learns to lean on them; at forecast time they are replaced by forecasts, and the morning rise in use (steps 7 to 24 include this household's 10:30 peak) is where those forecasts are most wrong. Exercise 3 (out-of-fold training of the chain) is the direct test.
+
+## Takeaways
+
+- **Among recursive, direct and multi-output the strategy made no measurable difference; DirRec was clearly worse.** The first three are within `{python} f"{N['top3_spread']:.0f}"`% of each other in 10-window MAE and not distinguishable in the paired check; DirRec is `{python} f"{N['c_spread']:.0f}"`% worse than the best, a gap well outside the noise ($t$ = `{python} f"{N['dd_t']:.1f}"` against direct).
+- **Feeding forecasts back did not visibly hurt the recursive model here.** Its gap to direct and multi-output does not widen from the night steps to the afternoon and evening steps (change of the difference `{python} f"{N['shift_Direct']:+.3f}"` and `{python} f"{N['shift_MultiOutput']:+.3f}"`). A plausible reason (hypothesis): only lags 1 and 2 are fed back, while lags 48 and 336 stay observed over the whole day, so errors have little room to compound.
+- **Per-step error curves need care when every window starts at the same time of day.** Step 1 (00:00), the shortest horizon, has a high error for every model, the weekly seasonal naive included (`{python} f"{N['step1_sn']:.3f}"` against `{python} f"{N['step2_sn']:.3f}"` at step 2): a time-of-day effect. Compare strategies at the same step, not steps within one strategy.
+- **The best strategy only ties the statistical models.** Multi-output minus best ETS is `{python} f"{N['vs_ETS_mean']:+.4f}"` and minus best ARIMA `{python} f"{N['vs_ARIMA_mean']:+.4f}"` kWh per half hour, neither beyond two standard errors, and no strategy is clearly better than the weekly seasonal naive on ten days (best $t$ = `{python} f"{N['best_sn_t']:.1f}"`). The learner here is deliberately small (100 trees of depth 4, 8 weeks of data).
+- **Check library behaviour on a toy series.** `mlforecast` `{python} N['mlf_version']` with `max_horizon` and `date_features` feeds model $h$ the calendar of step $h$ although it was trained on the calendar of step 1. On a series the calendar predicts exactly, this turns a perfect forecast into an MAE of `{python} f"{N['toy_dir_mae']:.0f}"` slots; on the real test day the MAE was `{python} f"{N['chk_ratio']:.1f}"` times the MAE without calendar columns (`{python} f"{N['chk_with_date']:.3f}"` against `{python} f"{N['chk_lags_only']:.3f}"`, one day only).
+- **In practice:** start with recursive. It is the cheapest (`{python} f"{N['cost_mo_x']:.0f}"` to `{python} f"{N['cost_dirrec_x']:.0f}"` times faster than the others here) and, with seasonal lags that stay observed over the horizon, it was not distinguishable in accuracy from the best strategy. Multi-output is the natural second candidate: one fit, and the lowest average MAE here, although not distinguishable from recursive. If you use direct, check that its features are aligned with the target step (exercise 2), and do not use `max_horizon` together with `date_features` in `mlforecast` `{python} N['mlf_version']`.
 
 ## Exercises
 
 1. Change the training window to 4, 16 and 26 weeks. Does the ranking of the strategies change? Which strategy gains most from more data per model?
-2. Give the direct models **target-aligned** lags: for model $h$ use $y_{t+h-48}$ and $y_{t+h-336}$ (always observed for $h \le 48$) instead of lags counted from the origin. Does the direct strategy close the gap to the recursive one?
+2. Give the direct models **target-aligned** lags: for model $h$ use $y_{t+h-48}$ and $y_{t+h-336}$ (always observed for $h \le 48$) instead of lags counted from the origin. Does the direct error at steps 25 to 48 fall, as the hypothesis in the diagnostics predicts?
 3. For DirRec, replace the true previous targets used in training by out-of-fold predictions (`RegressorChain(..., cv=5)`). Does the exposure-bias argument predict a change in the error by step?
 4. Replace XGBoost by `Ridge`. For a linear model the recursive strategy has a closed form for how errors accumulate (see the formula above). Compare the MAE by step curve.
 5. Multi-output with `multi_strategy="one_output_per_tree"` should behave like the direct strategy. Check that, and compare the fit time with `multi_output_tree`.

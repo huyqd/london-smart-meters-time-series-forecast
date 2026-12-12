@@ -5,9 +5,9 @@ title: "Feature engineering for time series"
 ## Why this chapter
 
 - Machine learning models (linear models, gradient boosting, neural networks) see a **table**: one row per example, one column per feature. A time series is a single column of numbers in time order. Feature engineering is the step that turns the second into the first.
-- The goal is a table in which each row describes **what we know at a forecast origin** and the target is a value after it. Everything that follows (chapters 10 to 12) uses tables built here.
+- The goal is a table in which each row describes **what we know at a forecast origin** and the target is a value after it. The machine learning chapters that follow (10 to 12) all learn from tables of this kind.
 - The hard part is not the code. It is deciding which columns are **available at forecast time**. A feature that looks great in a notebook but cannot be computed when the forecast is needed is called **leakage**, and it is the most common reason a model works in validation and fails in production.
-- This chapter logs no MLflow runs. It builds the features, shows what each looks like on the default household, quantifies leakage, and ends with a named feature set that chapter 11 imports.
+- This chapter logs no MLflow runs. It builds the features, shows what each looks like on the default household, quantifies leakage on 5 test days, and ends with the named feature sets this chapter defines.
 
 ```{python}
 #| label: setup
@@ -165,7 +165,10 @@ y = series["y"].to_numpy()
 acf_vals = acf(y, nlags=2 * config.WEEK_LENGTH, fft=True)
 for k in (1, 2, 24, 48, 96, 336, 672):
     N[f"acf_{k}"] = f"{acf_vals[k]:.2f}"
-N["acf_ci"] = f"{1.96 / np.sqrt(len(y)):.3f}"
+ci = 1.96 / np.sqrt(len(y))
+N["acf_ci"] = f"{ci:.3f}"
+# the text says lags 1, 2, 48, 336 and 672 are outside the white-noise band and lag 24 is inside it
+assert all(abs(acf_vals[k]) > ci for k in (1, 2, 48, 336, 672)) and abs(acf_vals[24]) < ci
 ```
 
 ```{python}
@@ -179,8 +182,8 @@ fig.update_layout(height=360, margin=dict(l=50, r=10, t=30, b=40), xaxis_title="
 fig
 ```
 
-- ACF at lag 1 is `{python} N['acf_1']`, at lag 2 `{python} N['acf_2']`, at lag 48 `{python} N['acf_48']`, at lag 336 `{python} N['acf_336']`, at lag 672 `{python} N['acf_672']`. For comparison, lag 24 (twelve hours, opposite phase of the day) is `{python} N['acf_24']`. The 95% band for white noise is $\pm$ `{python} N['acf_ci']`, so all of these are far outside it.
-- Reading the plot: lags 1 and 2 carry short-term persistence, lag 48 carries "same time yesterday" and lag 336 "same time last week". Together they are the default set `lags=[1, 2, 48, 336]` used in the later chapters.
+- ACF at lag 1 is `{python} N['acf_1']`, at lag 2 `{python} N['acf_2']`, at lag 48 `{python} N['acf_48']`, at lag 336 `{python} N['acf_336']`, at lag 672 `{python} N['acf_672']`. For comparison, lag 24 (twelve hours, opposite phase of the day) is `{python} N['acf_24']`. The 95% band for white noise is $\pm$ `{python} N['acf_ci']`: every lag listed is far outside it except lag 24, which is inside.
+- Reading the plot: lags 1 and 2 carry short-term persistence, lag 48 carries "same time yesterday" and lag 336 "same time last week". Together they are the set `lags=[1, 2, 48, 336]`, which chapters 10, 11 and 12 all use.
 - The ACF only suggests candidates. Whether a lag helps a model is decided on held-out data (chapter 11).
 
 Now the actual table. `preprocess` returns one row per half hour with the lags next to the target:
@@ -188,6 +191,7 @@ Now the actual table. `preprocess` returns one row per half hour with the lags n
 ```{python}
 #| label: tbl-lag-table
 #| tbl-cap: "Supervised table built by MLForecast for the default household: target y and lags 1, 2, 48 and 336 (first rows after the leading rows with undefined lags are dropped)."
+#| output: asis
 mlf_lags = MLForecast(models=[], freq=config.FREQ, lags=[1, 2, 48, 336])
 lag_table = mlf_lags.preprocess(series.select("unique_id", "ds", "y"))
 N["rows_after_lags"] = f"{lag_table.height:,}"
@@ -237,7 +241,7 @@ fig
 ```
 
 - A short window is a **local level** (fast, noisy). A long window is a **baseline** (slow, smooth). Giving a model several windows lets it compare the two: "is now above the daily average?"
-- Rolling std and range (max minus min) describe variability, which is high on days with cooking and heating bursts and low when the house is empty.
+- Rolling std and range (max minus min) describe how variable the recent past was, for example bursty days against quiet ones.
 
 ### Spikes and zeros
 
@@ -245,7 +249,6 @@ A single large reading is copied into every window that contains it. Take the la
 
 ```{python}
 #| label: spike-numbers
-fd = feat.with_columns(pl.col("ds").dt.date().alias("date"))
 i_spike = int(feat["y"].arg_max())
 t_spike = feat["ds"][i_spike]
 N["spike_ds"] = t_spike.strftime("%Y-%m-%d %H:%M")
@@ -262,12 +265,20 @@ for name, col in [("mean", col_mean), ("med", col_med), ("std", col_std), ("max"
     N[f"sp_{name}_gone"] = f"{at(col, 49):.3f}"
 N["sp_mean_jump"] = f"{at(col_mean, 1) - at(col_mean, 0):.3f}"
 N["sp_med_jump"] = f"{at(col_med, 1) - at(col_med, 0):.3f}"
+# a rolling mean changes by (value entering - value leaving) / w; the value leaving is the reading 48 steps before
+y_out = float(feat["y"][i_spike - config.SEASON_LENGTH])
+N["sp_out"] = f"{y_out:.3f}"
+N["sp_mean_jump_formula"] = f"{(feat['y'][i_spike] - y_out) / config.SEASON_LENGTH:.3f}"
+assert abs((at(col_mean, 1) - at(col_mean, 0)) - (feat["y"][i_spike] - y_out) / config.SEASON_LENGTH) < 1e-6
+# rows whose rolling max equals the spike: exactly the 48 rows whose window contains it
+N["sp_max_rows"] = int((feat[col_max].slice(i_spike, 2 * config.SEASON_LENGTH) == feat["y"][i_spike]).sum())
+N["sp_mean_max_after"] = f"{feat[col_mean].slice(i_spike + 1, config.SEASON_LENGTH).max():.3f}"
 N["zero_min_share"] = f"{(feat[ 'rolling_min_lag1_window_size48'].drop_nulls() == 0).mean() * 100:.1f}"
 ```
 
 ```{python}
 #| label: fig-spike
-#| fig-cap: "Two weeks around the largest reading in the series (vertical line). Look at how the rolling mean and max of the previous day (lag offset 1) jump on the step after the spike and stay high for 48 steps, while the rolling median barely moves."
+#| fig-cap: "Two weeks around the largest reading in the series (vertical line), with 48-step rolling statistics of the previous day (lag offset 1). Look at the rolling max: it takes the spike value on the next step and holds it for exactly 48 steps. The rolling mean moves much less, and the rolling median does not react."
 w0 = i_spike - config.WEEK_LENGTH
 w1 = i_spike + config.WEEK_LENGTH
 sp = feat.slice(w0, w1 - w0).to_pandas()
@@ -281,8 +292,10 @@ fig.update_layout(height=380, margin=dict(l=50, r=10, t=10, b=40), yaxis_title="
 fig
 ```
 
-- The largest reading is `{python} N['spike_y']` kWh at `{python} N['spike_ds']`. The 48-step rolling mean goes from `{python} N['sp_mean_before']` just before it to `{python} N['sp_mean_after']` on the next row (a jump of `{python} N['sp_mean_jump']`). The rolling median goes from `{python} N['sp_med_before']` to `{python} N['sp_med_after']` (a jump of `{python} N['sp_med_jump']`).
-- The rolling max goes from `{python} N['sp_max_before']` to `{python} N['sp_max_after']` and the rolling std from `{python} N['sp_std_before']` to `{python} N['sp_std_after']`. After the spike leaves the window (49 rows later) they are `{python} N['sp_max_gone']` and `{python} N['sp_std_gone']`.
+- The largest reading is `{python} N['spike_y']` kWh at `{python} N['spike_ds']`. The rolling max goes from `{python} N['sp_max_before']` to `{python} N['sp_max_after']` on the next row and equals the spike on `{python} N['sp_max_rows']` rows, one full window. The max is the feature a single reading controls completely.
+- The rolling std goes from `{python} N['sp_std_before']` to `{python} N['sp_std_after']`. After the spike leaves the window (49 rows later) the max and std are `{python} N['sp_max_gone']` and `{python} N['sp_std_gone']`: this day had other large readings, so neither falls back to a quiet level.
+- The 48-step rolling mean goes from `{python} N['sp_mean_before']` to `{python} N['sp_mean_after']`, a jump of only `{python} N['sp_mean_jump']`. A rolling mean changes by (value entering minus value leaving) divided by $w$. Here the value leaving is the reading at the same time the day before, `{python} N['sp_out']` kWh, itself large, so the jump is `{python} N['sp_mean_jump_formula']`. An isolated spike after a quiet day would move the mean by up to its full size divided by 48.
+- The rolling median goes from `{python} N['sp_med_before']` to `{python} N['sp_med_after']` (a jump of `{python} N['sp_med_jump']`): one reading cannot move the middle of 48 values much.
 - Zeros: `{python} N['zero_min_share']`% of rows have a 48-step rolling minimum of exactly 0. That column then says little, and any feature that divides by a rolling statistic needs a guard against zero.
 - Options when spikes are not wanted in a feature: use the median or a quantile, clip the series before computing features (winsorize using only past data), or add both a mean and a median and let the model compare them.
 
@@ -328,9 +341,23 @@ N["mae_srm7"] = f"{two['e_day'].mean():.3f}"
 N["mae_lag48"] = f"{two['e_lag48'].mean():.3f}"
 N["mae_srm4w"] = f"{two['e_week'].mean():.3f}"
 N["mae_lag336"] = f"{two['e_lag336'].mean():.3f}"
+# noise check: paired difference of daily MAEs (averaging minus single lag), over all days
+by_day = two.group_by(pl.col("ds").dt.date().alias("day")).agg(
+    d_day=pl.col("e_day").mean() - pl.col("e_lag48").mean(),
+    d_week=pl.col("e_week").mean() - pl.col("e_lag336").mean(),
+)
+N["sr_n_days"] = by_day.height
+for key in ("d_day", "d_week"):
+    d = by_day[key].to_numpy()
+    se = d.std(ddof=1) / np.sqrt(len(d))
+    assert d.mean() < -2 * se, f"{key}: averaging no longer clearly beats the single lag"
+    N[f"sr_{key}_se"] = f"{se:.4f}"
+    N[f"sr_{key}_win"] = f"{(d < 0).mean() * 100:.0f}"
 ```
 
-- As a direct predictor of $y_t$ over the whole series, the mean of the same half hour over 7 days has MAE `{python} N['mae_srm7']`, against `{python} N['mae_lag48']` for the single lag 48. The 4-week same-time-of-week mean has MAE `{python} N['mae_srm4w']`, against `{python} N['mae_lag336']` for lag 336. Averaging several cycles is the same idea as the seasonal naive of chapter 3 with a smoother estimate of the profile.
+- As a direct predictor of $y_t$ over the whole series, the mean of the same half hour over 7 days has MAE `{python} N['mae_srm7']`, against `{python} N['mae_lag48']` for the single lag 48. It is lower on `{python} N['sr_d_day_win']`% of the `{python} N['sr_n_days']` days (standard error of the mean daily difference `{python} N['sr_d_day_se']`).
+- The 4-week same-time-of-week mean has MAE `{python} N['mae_srm4w']`, against `{python} N['mae_lag336']` for lag 336, lower on `{python} N['sr_d_week_win']`% of days (standard error `{python} N['sr_d_week_se']`).
+- Averaging several cycles is the same idea as the seasonal naive of chapter 3 with a less noisy estimate of the profile. Both features use only values at least 48 (or 336) steps back, so they are as available at forecast time as the single lag.
 
 **Expanding window.** It uses all of the past, so it moves slowly. We compare it with a 4-week rolling mean at daily resolution (every 48th row, to keep the plot light).
 
@@ -396,8 +423,11 @@ cal = cal_mlf.preprocess(series.select("unique_id", "ds", "y", "is_holiday"), st
 
 ```{python}
 #| label: tbl-calendar
-#| tbl-cap: "Calendar columns added by date_features (rows around midnight on a holiday-free day). The sine and cosine columns encode the hour on a circle."
-print(cal.filter(pl.col("ds").dt.date() == pl.date(2013, 6, 4)).slice(44, 6).drop("unique_id").to_pandas().to_markdown(index=False, floatfmt=".3f"))
+#| tbl-cap: "Calendar columns added by date_features, 22:00 on 4 June 2013 to 01:00 on 5 June (no holiday). Look at the hour column jumping from 23 to 0 while hour_sin and hour_cos change by the same small step as between any two half hours."
+#| output: asis
+around_midnight = cal.filter(pl.col("ds").is_between(pl.datetime(2013, 6, 4, 22), pl.datetime(2013, 6, 5, 1)))
+assert around_midnight["is_holiday"].sum() == 0
+print(around_midnight.drop("unique_id").to_pandas().to_markdown(index=False, floatfmt=".3f"))
 ```
 
 ```{python}
@@ -415,6 +445,15 @@ N["kwh_holiday"] = f"{daily.filter(pl.col('hol') == 1)['kwh'].mean():.1f}"
 N["kwh_workday"] = f"{daily.filter((pl.col('hol') == 0) & (pl.col('wd') <= 5))['kwh'].mean():.1f}"
 N["kwh_weekend"] = f"{daily.filter((pl.col('hol') == 0) & (pl.col('wd') >= 6))['kwh'].mean():.1f}"
 N["n_hol_days_used"] = int(daily.filter(pl.col("hol") == 1).height)
+hol_kwh = daily.filter(pl.col("hol") == 1)["kwh"]
+work_kwh = daily.filter((pl.col("hol") == 0) & (pl.col("wd") <= 5))["kwh"]
+hol_gap = hol_kwh.mean() - work_kwh.mean()
+hol_se = np.sqrt(hol_kwh.var() / hol_kwh.len() + work_kwh.var() / work_kwh.len())  # two independent samples
+N["kwh_hol_gap"], N["kwh_hol_gap_se"] = f"{hol_gap:+.1f}", f"{hol_se:.1f}"
+N["hol_gap_verdict"] = (
+    "smaller than two standard errors, so the data do not show that holidays differ from workdays"
+    if abs(hol_gap) < 2 * hol_se else "larger than two standard errors"
+)
 ```
 
 ```{python}
@@ -446,7 +485,8 @@ fig
 ```
 
 - As integers, hour 23 and hour 0 are 23 apart. On the circle, 23:30 and 00:00 are `{python} N['dist_circle']` apart, the same as any two neighbouring half hours.
-- Holidays: the mean daily use on the `{python} N['n_hol_days_used']` bank holidays in the data is `{python} N['kwh_holiday']` kWh, against `{python} N['kwh_workday']` kWh on ordinary Monday to Friday days and `{python} N['kwh_weekend']` kWh on ordinary weekend days. With so few holidays (`{python} N['n_holiday_days']` days) a model gets very little data to learn from. The flag is still cheap and known years ahead (it is a public calendar).
+- Holidays: the mean daily use on the `{python} N['n_hol_days_used']` bank holidays in the data is `{python} N['kwh_holiday']` kWh, against `{python} N['kwh_workday']` kWh on ordinary Monday to Friday days and `{python} N['kwh_weekend']` kWh on ordinary weekend days.
+- The holiday-minus-workday gap is `{python} N['kwh_hol_gap']` kWh with a standard error of `{python} N['kwh_hol_gap_se']` kWh: `{python} N['hol_gap_verdict']`. For this household the flag has little to learn from. It is still cheap and known years ahead (it is a public calendar).
 - The flag is built from the `holidays` column of the data: `is_holiday` is 1 when that column is not missing for the date. The text of the column has an encoding problem (apostrophes appear as `?`), which does not matter for a 0/1 flag.
 
 ## Exogenous variables and the availability rule
@@ -483,7 +523,7 @@ N["pred_rows"] = pred.height
 Leakage means a feature carries information that will not exist at forecast time. We show a concrete one and measure how much it flatters the validation score.
 
 - **Leaky feature:** the mean of the last 3 values **including the current one**, $\frac13(y_t + y_{t-1} + y_{t-2})$. It comes from forgetting the offset (a rolling window with $L=0$).
-- **Correct counterpart:** the same statistic with a lag offset that respects the forecast horizon. For a day-ahead forecast made at midnight, every one of the 48 steps is predicted without knowing the previous day's last hours of the day being forecast, so a feature for step $t$ may use only values up to $t-48$.
+- **Correct counterpart:** the same statistic with a lag offset that respects the forecast horizon. A day-ahead forecast is made at midnight, so none of the 48 target half hours (00:00 to 23:30) may use a reading after midnight. For the target at time $t$ the last allowed reading is 23:30 the day before, which is $y_{t-1}$ for the first target (00:00) and $y_{t-48}$ for the last (23:30). A lag offset of 48 or more is therefore safe for every step at once.
 
 ```{python}
 #| label: leak-corr
@@ -505,7 +545,7 @@ The test uses a **day-ahead direct design** so that every feature has a clear av
 - forecast origin: midnight; the target is the next 48 half hours;
 - allowed features: those built from values at least 48 steps back (lag offset 48 or more), plus calendar columns;
 - model: LightGBM with 100 trees, trained on the 8 weeks before the origin;
-- origins: the last 5 days of the series (one 48-step window each). It is a small, noisy test and the numbers are **not logged**: the logged comparison is in chapter 11.
+- origins: the last 5 days of the series (one 48-step window each). It is a small test, so each comparison below comes with the paired standard error over the 5 windows. The numbers are **not logged**; chapter 11 logs feature-set comparisons on the book protocol.
 
 Three scenarios, same model, same windows:
 
@@ -588,66 +628,196 @@ def run_origin(origin, cols, leak=None):
     return float(np.mean(np.abs(te["y"].to_numpy() - pred)))
 
 
-def mean_mae(cols, leak=None):
-    return float(np.mean([run_origin(o, cols, leak) for o in origins]))
+def origin_maes(cols, leak=None):
+    """MAE of each of the 5 windows, in origin order."""
+    return np.array([run_origin(o, cols, leak) for o in origins])
 
 
-# a model trained with leak='actual' is the same model for 'actual' and 'deployed'
-rows = [
-    ("correct (offset 48, g1 to g3)", mean_mae(cols_for(3))),
-    ("leaky, scored on actual features", mean_mae(cols_for(3), "actual")),
-    ("leaky, deployed (feature from data up to origin)", mean_mae(cols_for(3), "deployed")),
-]
-naive = float(np.mean([
-    np.abs(tab.filter((pl.col("ds") >= o) & (pl.col("ds") < o + timedelta(minutes=30 * config.H)))
-           .select(pl.col("y") - pl.col("lag48")).to_series().to_numpy()).mean()
-    for o in origins
-]))
-rows.append(("reference: yesterday's value (lag 48)", naive))
-leak_df = pd.DataFrame(rows, columns=["scenario", "MAE (kWh per half hour)"])
-for k, (_, v) in zip(("correct", "leak_actual", "leak_deployed", "naive48"), rows):
-    N[f"mae_{k}"] = f"{v:.3f}"
+def paired(a, b):
+    """Mean of the per-window differences a - b, its standard error, and how many windows have a < b."""
+    d = np.asarray(a) - np.asarray(b)
+    return d.mean(), d.std(ddof=1) / np.sqrt(len(d)), int((d < 0).sum())
+
+
+# the model fitted for 'actual' and 'deployed' is the same (same rows, same seed); only the test feature differs
+per_origin = {
+    "correct": origin_maes(cols_for(3)),
+    "leak_actual": origin_maes(cols_for(3), "actual"),
+    "leak_deployed": origin_maes(cols_for(3), "deployed"),
+    "naive48": np.array([
+        np.abs(tab.filter((pl.col("ds") >= o) & (pl.col("ds") < o + timedelta(minutes=30 * config.H)))
+               .select(pl.col("y") - pl.col("lag48")).to_series().to_numpy()).mean()
+        for o in origins
+    ]),
+}
+SCENARIO = {
+    "correct": "correct (offset 48, g1 to g3)",
+    "leak_actual": "leaky, scored on actual features",
+    "leak_deployed": "leaky, deployed (feature from data up to origin)",
+    "naive48": "reference: yesterday's value (lag 48)",
+}
+leak_df = pd.DataFrame(
+    [(SCENARIO[k], *v, v.mean()) for k, v in per_origin.items()],
+    columns=["scenario", *[str(o.date()) for o in origins], "mean"],
+)
+for k, v in per_origin.items():
+    N[f"mae_{k}"] = f"{v.mean():.3f}"
+N["n_origins"] = len(origins)
+N["first_origin"], N["last_origin"] = str(origins[0].date()), str(origins[-1].date())
 ```
 
 ```{python}
 #| label: tbl-leakage
-#| tbl-cap: "Mean MAE over 5 day-ahead windows for LightGBM (100 trees, 8-week training window, not logged). The leaky model looks best when scored on actual features and is evaluated again with only the data available at the origin."
+#| tbl-cap: "MAE (kWh per half hour) of each day-ahead window (column = forecast day) and their mean, LightGBM with 100 trees and an 8-week training window, not logged. Compare the second row with the third: the same leaky model looks best when scored on actual features and worst when its feature is built only from data available at the origin."
+#| output: asis
 print(leak_df.to_markdown(index=False, floatfmt=".3f"))
 ```
 
-- MAE of the correct feature set: `{python} N['mae_correct']`. The leaky feature, scored with actual features, gives `{python} N['mae_leak_actual']`. The same leaky model deployed with only what is known at the origin gives `{python} N['mae_leak_deployed']`. Yesterday's value (lag 48) alone gives `{python} N['mae_naive48']`.
-- The gap between the second and third rows is the size of the illusion: it is the error a validation score hides when a feature cannot be built at forecast time. The third row, not the second, is the honest score of that model.
+```{python}
+#| label: leak-noise
+# paired differences over the 5 windows: mean, standard error, number of windows where the first is lower
+def put_paired(key, a, b):
+    m, se, n_lower = paired(per_origin[a], per_origin[b])
+    N[f"{key}_diff"], N[f"{key}_se"], N[f"{key}_nlower"] = f"{m:+.3f}", f"{se:.3f}", n_lower
+    N[f"{key}_z"] = f"{abs(m) / se:.1f}"
+    return m, se
+
+
+m_ac, se_ac = put_paired("actual_vs_correct", "leak_actual", "correct")
+m_dc, se_dc = put_paired("deployed_vs_correct", "leak_deployed", "correct")
+m_dn, se_dn = put_paired("deployed_vs_naive", "leak_deployed", "naive48")
+m_cn, se_cn = put_paired("correct_vs_naive", "correct", "naive48")
+# the conclusions below are written for these directions; a re-render that breaks them must fail
+assert m_ac < -2 * se_ac, "leaky-on-actual no longer clearly below correct"
+assert m_dc > 2 * se_dc, "leaky-deployed no longer clearly above correct"
+assert m_dn > 2 * se_dn, "leaky-deployed no longer clearly above lag 48"
+assert m_cn < -2 * se_cn, "correct no longer clearly below lag 48"
+assert (per_origin["leak_deployed"] > per_origin["naive48"]).all(), "text says: worse than lag 48 on every window"
+```
+
+- **The leak flatters validation.** Scored on actual features, the leaky model has MAE `{python} N['mae_leak_actual']` against `{python} N['mae_correct']` for the correct model: a paired difference of `{python} N['actual_vs_correct_diff']` kWh (standard error `{python} N['actual_vs_correct_se']`, `{python} N['actual_vs_correct_z']` standard errors), lower on `{python} N['actual_vs_correct_nlower']` of `{python} N['n_origins']` windows.
+- **Deployed, the same model is the worst row.** With the feature built only from data available at midnight, its MAE is `{python} N['mae_leak_deployed']`, `{python} N['deployed_vs_correct_diff']` above the correct model (standard error `{python} N['deployed_vs_correct_se']`) and `{python} N['deployed_vs_naive_diff']` above yesterday's value (`{python} N['mae_naive48']`, standard error `{python} N['deployed_vs_naive_se']`). It is worse than yesterday's value on every window.
+- **The correct model is the only useful one.** Its MAE is `{python} N['correct_vs_naive_diff']` against yesterday's value (standard error `{python} N['correct_vs_naive_se']`), lower on `{python} N['correct_vs_naive_nlower']` of `{python} N['n_origins']` windows.
+- The gap between the second and third rows is the size of the illusion: the error a validation score hides when a feature cannot be built at forecast time. The third row, not the second, is the honest score of that model.
+- All four directions hold by more than two standard errors of the paired differences, and the chunk asserts them, so the conclusion does not rest on one lucky day. The `{python} N['n_origins']` windows are consecutive days (`{python} N['first_origin']` to `{python} N['last_origin']`) of one household, so the size of the gaps, not their direction, is the uncertain part.
+- How the deployed feature is filled is a choice: here readings after midnight are replaced by the last known value, which turns the leaky column into a flat line over the day. Any other fill (the model's own forecasts, yesterday's profile) also lacks $y_t$. That the model leans on the leaky column so much that every such fill hurts is a hypothesis we did not test.
 - A related leak is in **how the validation is split**: shuffling rows lets a model see the days around a test day. Always split by time, as every protocol in this book does.
 - Other common leaks: a daily total or daily mean of the day being forecast, a centred rolling window, scaling or imputing with statistics of the whole series, and target encodings that include the row's own target.
 
 ## A light look at how a feature set changes a fit
 
-This is the same setup as above (5 origins, 8-week window, not logged), adding one feature group at a time. It illustrates the idea only: with 5 windows the differences are noisy. The full, logged comparison of feature sets across models and 10 windows is in chapter 11.
+This is the same setup as above (5 origins, 8-week window, not logged), adding one feature group at a time. It illustrates the idea only: with 5 windows most differences are within noise. Chapter 11 logs a comparison of its own four cumulative feature sets (lags, rolling means, calendar, temperature; no holiday flag) for linear regression and LightGBM over 10 windows.
 
 ```{python}
 #| label: groups-experiment
-grp_rows = [(LABEL[n], len(cols_for(n)), mean_mae(cols_for(n))) for n in range(1, 6)]
-grp_df = pd.DataFrame(grp_rows, columns=["feature set", "n features", "MAE (kWh per half hour)"])
-for n, (_, _, v) in enumerate(grp_rows, start=1):
-    N[f"mae_g{n}"] = f"{v:.3f}"
+grp_mae = {n: (per_origin["correct"] if n == 3 else origin_maes(cols_for(n))) for n in range(1, 6)}
+grp_rows = []
+for n in range(1, 6):
+    if n == 1:
+        diff = se = None
+    else:
+        diff, se, _ = paired(grp_mae[n], grp_mae[n - 1])
+    grp_rows.append((LABEL[n], len(cols_for(n)), grp_mae[n].mean(), diff, se))
+grp_df = pd.DataFrame(
+    grp_rows, columns=["feature set", "n features", "MAE (kWh per half hour)", "change vs previous row", "standard error"]
+)
+for n in range(1, 6):
+    N[f"mae_g{n}"] = f"{grp_mae[n].mean():.3f}"
+
+
+def verdict(diff, se):
+    """Wording for a paired difference: only call a direction when it exceeds two standard errors."""
+    if se == 0 and diff == 0:
+        return "identical on every window"
+    if abs(diff) < 2 * se:
+        return "not distinguishable from zero (less than two standard errors)"
+    return "lower by more than two standard errors" if diff < 0 else "higher by more than two standard errors"
+
+
+for n in range(2, 6):
+    d, s, n_lower = paired(grp_mae[n], grp_mae[n - 1])
+    N[f"g{n}_diff"], N[f"g{n}_se"], N[f"g{n}_verdict"] = f"{d:+.3f}", f"{s:.3f}", verdict(d, s)
+    N[f"g{n}_nhigher"] = int((grp_mae[n] > grp_mae[n - 1]).sum())
+d13, s13, _ = paired(grp_mae[3], grp_mae[1])
+N["g3_vs_g1_diff"], N["g3_vs_g1_se"], N["g3_vs_g1_verdict"] = f"{d13:+.3f}", f"{s13:.3f}", verdict(d13, s13)
+d5, s5, _ = paired(grp_mae[5], grp_mae[4])
+N["g5_effect"] = (
+    "did not lower the MAE" if d5 >= 0 else
+    ("lowered the MAE, but by less than two standard errors" if abs(d5) < 2 * s5 else "lowered the MAE")
+)
+# holiday flag: how many holiday rows the test windows and the training windows contain
+hol_test = [int(tab.filter((pl.col("ds") >= o) & (pl.col("ds") < o + timedelta(minutes=30 * config.H)))["is_holiday"].sum()) for o in origins]
+hol_train_days = (
+    tab.filter((pl.col("ds") >= origins[0] - timedelta(minutes=30 * train_len)) & (pl.col("ds") < origins[-1]) & (pl.col("is_holiday") == 1))
+    ["ds"].dt.date().unique().sort()
+)
+N["hol_test_rows"] = sum(hol_test)
+N["hol_train_days"] = ", ".join(str(d) for d in hol_train_days.to_list()) or "none"
+N["g4_identical"] = bool(np.allclose(grp_mae[4], grp_mae[3]))
+N["hol_cost"] = (
+    "on these ordinary days adding it leaves the MAE of every window unchanged" if N["g4_identical"]
+    else "on these ordinary days it only adds a column the trees can split on by chance"
+)
 ```
 
 ```{python}
 #| label: tbl-groups
-#| tbl-cap: "LightGBM with 1 to 5 cumulative feature groups, day-ahead direct design, mean MAE over the last 5 days of the series (not logged, noisy). Lag-offset 48 or more throughout, so every column is available at midnight."
-print(grp_df.to_markdown(index=False, floatfmt=".3f"))
+#| tbl-cap: "LightGBM with 1 to 5 cumulative feature groups, day-ahead direct design, mean MAE over the last 5 days of the series (not logged). The last two columns are the mean paired change against the row above over the 5 windows and its standard error: a change smaller than about two standard errors is noise. Lag offset 48 or more throughout, so every column is available at midnight."
+#| output: asis
+print(grp_df.astype(object).where(grp_df.notna(), None).to_markdown(index=False, floatfmt=".3f", missingval="-"))
 ```
 
-- MAE by number of groups: `{python} N['mae_g1']`, `{python} N['mae_g2']`, `{python} N['mae_g3']`, `{python} N['mae_g4']`, `{python} N['mae_g5']`. The table lists the feature groups in the order added.
-- Do not rank feature sets from 5 windows. Use this table to see what the columns are, then use chapter 11 for the comparison.
+- **Rolling and seasonal rolling features (row 2):** change `{python} N['g2_diff']` (standard error `{python} N['g2_se']`), `{python} N['g2_verdict']`.
+- **Calendar (row 3):** change `{python} N['g3_diff']` (standard error `{python} N['g3_se']`), `{python} N['g3_verdict']`. Taken together, rows 2 and 3 change the MAE by `{python} N['g3_vs_g1_diff']` against lags alone (standard error `{python} N['g3_vs_g1_se']`), `{python} N['g3_vs_g1_verdict']`.
+- **Holiday flag (row 4):** `{python} N['g4_verdict']`. The test windows contain `{python} N['hol_test_rows']` holiday half hours, and the only holiday in the training windows is `{python} N['hol_train_days']`. The test cannot show what the flag does on a holiday: `{python} N['hol_cost']`.
+- **Observed temperature (row 5):** change `{python} N['g5_diff']` (standard error `{python} N['g5_se']`), `{python} N['g5_verdict']`, higher on `{python} N['g5_nhigher']` of `{python} N['n_origins']` windows. Even with perfectly known future temperature, it `{python} N['g5_effect']` on these late-winter days. Five consecutive days of one household are not evidence that temperature is useless in general: chapter 11 tests it over 10 windows.
+- None of the single-step changes is a basis for choosing a feature set. Use the table to see what the columns do, and the logged comparison in chapter 11 to choose.
 
-## The feature sets used in later chapters
+### In context: the same 5 days in the logged runs
 
-Chapters 10 to 12 reuse the definitions below. They are named, cumulative sets so that results can be compared across chapters: `f1-lags`, `f2-rolling`, `f3-calendar`, `f4-holiday`, `f5-temperature`. The block is self-contained (copy it into `tsf` if it is promoted to the package). In a recursive forecast, lag 1 and 2 are filled by the model's own predictions, so the sets are meant for `MLForecast.fit` / `predict` or `cross_validation`, always with `static_features=[]`.
+The 5 test days are the last 5 of the 10 windows of the book protocol `single-h48-cv10`, so the logged forecasts of other chapters can be scored on exactly these days.
+
+```{python}
+#| label: leak-context
+import os
+
+from tsf import tracking
+
+os.environ.setdefault("MLFLOW_ENABLE_ARTIFACTS_PROGRESS_BAR", "false")  # keep download bars out of the page
+cv10 = tracking.latest_runs("single-h48-cv10")
+cutoffs = [o - timedelta(minutes=30) for o in origins]  # the logged cutoff is the last observed half hour
+
+
+def logged_window_maes(chapter, iteration, model):
+    run = cv10.filter((pl.col("chapter") == chapter) & (pl.col("iteration") == iteration) & (pl.col("model") == model))
+    fc = tracking.load_forecasts(run["run_id"][0])
+    by = fc.group_by("cutoff").agg(mae=(pl.col("y") - pl.col("y_hat")).abs().mean())
+    return np.array([by.filter(pl.col("cutoff") == c)["mae"][0] for c in cutoffs])
+
+
+per_origin["snaive_weekly"] = logged_window_maes("03-baselines", "v2-weekly-s336", "SeasonalNaive")
+per_origin["lgbm_ch11"] = logged_window_maes("11-machine-learning", "v3-lags-rolling-calendar", "LightGBM")
+N["mae_snaive_weekly_5"] = f"{per_origin['snaive_weekly'].mean():.3f}"
+N["mae_lgbm_ch11_5"] = f"{per_origin['lgbm_ch11'].mean():.3f}"
+for key, other in (("correct_vs_sn", "snaive_weekly"), ("correct_vs_ch11", "lgbm_ch11")):
+    m, se, n_lower = paired(per_origin["correct"], per_origin[other])
+    N[f"{key}_diff"], N[f"{key}_se"], N[f"{key}_nlower"] = f"{m:+.3f}", f"{se:.3f}", n_lower
+    N[f"{key}_verdict"] = verdict(m, se)
+```
+
+- On these 5 days the weekly seasonal naive (chapter 3) has MAE `{python} N['mae_snaive_weekly_5']`. The correct LightGBM of this chapter differs by `{python} N['correct_vs_sn_diff']` (standard error `{python} N['correct_vs_sn_se']`, lower on `{python} N['correct_vs_sn_nlower']` of `{python} N['n_origins']` days): `{python} N['correct_vs_sn_verdict']`.
+- Chapter 11's logged LightGBM with lags, rolling means and calendar (recursive, 10-week window) has MAE `{python} N['mae_lgbm_ch11_5']` on the same days. The difference to this chapter's direct design is `{python} N['correct_vs_ch11_diff']` (standard error `{python} N['correct_vs_ch11_se']`): `{python} N['correct_vs_ch11_verdict']`.
+- These 5 days are half of the protocol, so none of this replaces the 10-window results of chapters 11 and 12.
+
+## The feature sets this chapter defines
+
+The block below collects the features this chapter uses into named, cumulative sets: `f1-lags`, `f2-rolling`, `f3-calendar`, `f4-holiday`, `f5-temperature`. It is self-contained, so it can be copied or moved into `tsf`. In a recursive forecast, lags 1 and 2 are filled by the model's own predictions, so the sets are meant for `MLForecast.fit` / `predict` or `cross_validation`, always with `static_features=[]`.
+
+- Chapters 10 to 12 build their own, smaller tables and do not import this block. All three use the same lags 1, 2, 48 and 336. They differ in the rolling and calendar columns, and none uses the holiday flag. Each chapter states its features where it defines them.
 
 ```{python}
 #| label: feature-sets
-# ---- Canonical feature sets (import these definitions in chapter 11) ----
+# ---- Named feature sets of this chapter (recursive forecasting with MLForecast) ----
 LAGS = [1, 2, 48, 336]  # previous half hour, hour, day, week (see the ACF above)
 
 LAG_TRANSFORMS = {
@@ -686,6 +856,7 @@ def frame_columns(feature_set):
 ```{python}
 #| label: tbl-feature-sets
 #| tbl-cap: "Number of model input columns produced by each named feature set on the default household (training table built with preprocess)."
+#| output: asis
 fs_rows = []
 for name in FEATURE_SETS:
     t = make_mlforecast([], name).preprocess(series.select(frame_columns(name)), static_features=[])
@@ -695,11 +866,21 @@ fs_df = pd.DataFrame(fs_rows, columns=["feature set", "n input columns", "traini
 print(fs_df.to_markdown(index=False))
 ```
 
+## Takeaways
+
+- **Leakage reverses the verdict.** A rolling mean that includes $y_t$ lowers the validation MAE from `{python} N['mae_correct']` to `{python} N['mae_leak_actual']`, but the same model built only from data available at midnight scores `{python} N['mae_leak_deployed']`, worse than yesterday's value (`{python} N['mae_naive48']`) on every one of the `{python} N['n_origins']` windows. Check every column against the question "where does its value for the last horizon step come from?"
+- **A leak-free day-ahead table beats yesterday's value, but these 5 days cannot rank it against the baselines.** With only lag offsets of 48 or more plus calendar columns, LightGBM scores `{python} N['mae_correct']` against `{python} N['mae_naive48']` for lag 48 (lower on `{python} N['correct_vs_naive_nlower']` of `{python} N['n_origins']` days). Against the weekly seasonal naive (`{python} N['mae_snaive_weekly_5']`) the difference is `{python} N['correct_vs_sn_verdict']`. Use the 10-window results of chapters 11 and 12 for the ranking.
+- **Average several cycles instead of one lag.** The 7-day same-half-hour mean predicts $y_t$ with MAE `{python} N['mae_srm7']` against `{python} N['mae_lag48']` for lag 48, lower on `{python} N['sr_d_day_win']`% of days, and it is just as available at forecast time.
+- **Pick robust statistics when spikes matter.** The largest reading sets the 48-step rolling max for `{python} N['sp_max_rows']` rows, while the rolling median moves by `{python} N['sp_med_jump']`.
+- **Do not choose features from a handful of windows.** On 5 windows the rolling step (`{python} N['g2_diff']`) is `{python} N['g2_verdict']`, and the calendar step (`{python} N['g3_diff']`) is `{python} N['g3_verdict']`. The holiday flag cannot be judged without a holiday in the test, and observed temperature `{python} N['g5_effect']`.
+- **When to use what:** for a direct day-ahead model, keep every lag offset at or above the horizon (48 here); for a recursive model, lags 1 and 2 are allowed because the library fills them with its own forecasts. Sine and cosine encodings matter for linear models, while trees can split on plain integers (not tested here). Add an exogenous column only if a forecast of it will exist at prediction time.
+
 ## Exercises
 
 - Add lag 96 and lag 144 to `f2-rolling` and compare the correlation of each lag with $y_t$ in the table. Which lags are redundant given the seasonal rolling mean?
 - Replace the leaky feature with a centred rolling window (`rolling_mean(3, center=True)`) and repeat the leakage test.
-- Add `RollingQuantile(p=0.5, window_size=48)` to the feature set and check what happens to the rolling-max spike example.
+- Find the largest reading that follows a quiet day (small value 48 steps earlier) and repeat the spike numbers. How large is the jump of the rolling mean now, compared with the formula (value entering minus value leaving) / 48?
+- Repeat the feature-group table on all 10 windows of `single-h48-cv10`. Which changes stay within two standard errors?
 - Build the day-ahead design with the horizon changed to 96 steps. Which lag offsets stay valid?
 
 ## Further reading

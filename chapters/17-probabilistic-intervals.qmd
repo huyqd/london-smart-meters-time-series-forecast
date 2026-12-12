@@ -1,0 +1,965 @@
+---
+title: "Prediction intervals and probabilistic forecasts"
+---
+
+## Why this chapter
+
+- Every earlier chapter ranked models by the error of a single number per half hour. A point forecast says nothing about **how wrong it may be**, and for electricity that is often the question that matters: a supplier buys enough energy for a bad case, not for the average case, and a network planner sizes for the peak.
+- This chapter turns forecasts into **ranges with a probability attached**: prediction intervals and quantile forecasts. It compares three families of methods on the same household, split and windows as the rest of the book: intervals from a statistical model's error distribution, quantile regression, and empirical intervals built from past errors.
+- It also asks how to **score** a range. A wide interval almost always contains the actual value and is useless; a narrow one is useful only if it is right often enough. We use coverage, the Winkler score and the pinball loss, and look at calibration by time of day, because this household's errors are much larger at its peaks than at night.
+
+```{python}
+#| label: setup
+import time
+import warnings
+
+import numpy as np
+import pandas as pd
+import plotly.graph_objects as go
+import polars as pl
+from lightgbm import LGBMRegressor
+from mlforecast import MLForecast
+from mlforecast.lag_transforms import RollingMean, SeasonalRollingMean, SeasonalRollingStd
+from plotly.subplots import make_subplots
+from scipy.stats import norm, spearmanr
+from statsforecast import StatsForecast
+from statsforecast.models import ARIMA, AutoETS
+
+from tsf import config, tracking
+from tsf.data import load_series
+from tsf.evaluation import metrics_dict, paired_compare, score
+from tsf.plotting import setup_plotly
+
+warnings.filterwarnings("ignore")
+setup_plotly()
+CHAPTER = "17-probabilistic-intervals"
+FAMILY = "probabilistic"
+LOG = True  # log every variant to MLflow
+SINGLE, CV10 = "single-h48", "single-h48-cv10"
+KEYS = ["unique_id", "ds", "cutoff"]
+LEVELS_ALL = [50, 80, 95]  # interval levels produced by every variant (80 and 95 are the shared config.LEVELS)
+TAUS = [0.025, 0.1, 0.25, 0.5, 0.75, 0.9, 0.975]  # the quantiles those intervals imply
+TAUS_Q5 = [0.025, 0.1, 0.5, 0.9, 0.975]  # quantiles available for every earlier chapter (80 and 95 intervals)
+assert set(config.LEVELS) <= set(LEVELS_ALL)
+N = {}  # numbers quoted in the text
+series = load_series()
+y_all = series["y"].to_numpy()
+hh_all = (series["ds"].dt.hour() * 2 + series["ds"].dt.minute() // 30).to_numpy()
+```
+
+## Intuition
+
+- A weather forecast that says "70% chance of rain" is a probabilistic forecast. It can be checked: on the days it says 70%, it should rain on about 70% of them. A forecast that is right in that sense is **calibrated**.
+- A **prediction interval** is the same idea for a number: "between 0.1 and 0.9 kWh, with 80% probability". Over many half hours, about 80% of the actual values should fall inside the 80% intervals. That share is the **coverage**.
+- Calibration alone is easy to fake. An interval from 0 to 10 kWh covers every half hour of this household and tells us nothing. Among calibrated forecasts we want the **sharpest**, the narrowest intervals. The scores below reward both at once.
+- Uncertainty is not the same all day. At 3 a.m. this household uses almost nothing, and next week at 3 a.m. it will use almost nothing again. At its daily peak it may cook, run a washing machine, or be out. A good interval should be **narrow at night and wide at the peak**. Whether each method manages that is the main diagnostic of this chapter.
+
+## The model in depth
+
+### Prediction intervals and quantiles
+
+Let $y_{t+h}$ be the value $h$ steps after the forecast origin $t$, and $\mathcal F_t$ the information available at $t$.
+
+- The **$\tau$-quantile forecast** $\hat q_{\tau,t+h}$ is a value such that $P(y_{t+h} \le \hat q_{\tau,t+h} \mid \mathcal F_t) = \tau$, for $0 < \tau < 1$. The median is $\tau = 0.5$.
+- A **central prediction interval** at level $1-\alpha$ (for example $1 - \alpha = 0.8$) is built from two quantiles:
+
+$$\big[L_{t+h},\, U_{t+h}\big] = \big[\hat q_{\alpha/2,\,t+h},\ \hat q_{1-\alpha/2,\,t+h}\big], \qquad P\big(L_{t+h} \le y_{t+h} \le U_{t+h} \mid \mathcal F_t\big) = 1 - \alpha .$$
+
+- So the 80% interval is the pair of 10% and 90% quantiles, and the 95% interval the 2.5% and 97.5% quantiles. Every variant in this chapter produces the 50%, 80% and 95% intervals, which is seven quantiles: $\tau \in \{0.025, 0.1, 0.25, 0.5, 0.75, 0.9, 0.975\}$.
+- A prediction interval is not a confidence interval. A confidence interval is about a parameter (for example the mean level) and shrinks as data grows. A prediction interval is about one future observation: it can never be narrower than the noise in that observation.
+
+### Family 1: intervals from a model's error distribution
+
+A statistical model gives a point forecast $\hat y_{t+h|t}$ and a forecast variance $\sigma_h^2$. If the errors are Gaussian,
+
+$$\hat y_{t+h|t} \pm z_{1-\alpha/2}\,\sigma_h ,$$
+
+where $z_{1-\alpha/2}$ is the standard normal quantile ($z_{0.9} = 1.28$ for 80%, $z_{0.975} = 1.96$ for 95%). The interval is symmetric around the point forecast by construction. What changes between models is $\sigma_h$:
+
+- **ETS(A,N,A)** (additive error, no trend, additive season of length $m$), the best ETS of chapter 04, has
+  $$\sigma_h^2 = \sigma^2\left[1 + \alpha^2 (h-1) + \gamma\, k\,(2\alpha + \gamma)\right], \qquad k = \lfloor (h-1)/m \rfloor ,$$
+  with $\sigma^2$ the variance of the one-step errors, $\alpha$ the level smoothing and $\gamma$ the seasonal smoothing parameter. For $h \le m = 48$, $k = 0$ and the width grows only through $\alpha^2(h-1)$.
+- **ARIMA** writes the forecast error as a sum of future shocks, $y_{t+h} - \hat y_{t+h|t} = \sum_{j=0}^{h-1} \psi_j\,\varepsilon_{t+h-j}$, so
+  $$\sigma_h^2 = \sigma^2 \sum_{j=0}^{h-1} \psi_j^2 ,$$
+  where $\psi_0 = 1$ and $\psi_j$ are the weights of the model's moving average representation.
+- **Seasonal naive** with season $m$ repeats the value from one season ago. Its error for $h \le m$ is the seasonal difference $y_{t+h} - y_{t+h-m}$, so $\sigma_h = \sigma$ (constant), estimated from past seasonal differences. Chapter 03 logged these intervals.
+
+In all three, $\sigma_h$ depends on the horizon $h$ but **not on the time of day**. A model-based interval at 3 a.m. and at the peak, at the same $h$, has the same width.
+
+### Family 2: quantile regression
+
+Instead of a variance, estimate each quantile directly. The **pinball loss** (quantile loss) of a forecast $q$ for the quantile $\tau$ is
+
+$$\rho_\tau(y, q) = \begin{cases} \tau\,(y - q) & \text{if } y \ge q, \\ (1-\tau)\,(q - y) & \text{if } y < q. \end{cases}$$
+
+- For $\tau = 0.9$, a forecast that is too low costs 0.9 per kWh and one that is too high costs 0.1 per kWh, so the forecast settles high, at the point that is exceeded 10% of the time.
+- **The expected pinball loss is minimised by the true $\tau$-quantile.** (Differentiate $E[\rho_\tau(y,q)]$ in $q$: the derivative is $P(y < q) - \tau$, zero at the quantile.) For $\tau = 0.5$ the loss is half the absolute error, which is why the median minimises MAE.
+- Any learner that minimises the pinball loss over features $x_t$ estimates a **conditional** quantile $q_\tau(x_t)$. If the features include the time of day, the width can change with the time of day. We use LightGBM with `objective="quantile"`, one model per $\tau$.
+- Separate models can **cross**: the 10% forecast may come out above the 25% one. We sort the seven quantiles at each half hour (the rearrangement of Chernozhukov, Fernández-Val and Galichon, who show that sorting can only bring the estimated quantile curve closer to the true one) and report how often it was needed.
+
+### Family 3: empirical intervals from past errors
+
+- Keep any point forecast, collect its past forecast errors $e$, and use their empirical quantiles: $\big[\hat y_{t+h|t} + Q_e(\alpha/2),\ \hat y_{t+h|t} + Q_e(1-\alpha/2)\big]$, where $Q_e(p)$ is the $p$-quantile of the past errors. No distribution is assumed, and the interval need not be symmetric.
+- The errors must be **of the same kind as the future errors**: out of sample, at the same horizon. In-sample one-step residuals are smaller than 48-step forecast errors, so they give intervals that are too narrow.
+- The weekly seasonal naive makes this easy. Its forecast for any $h \le 336$ is the value one week earlier, so its past $h$-step errors are exactly the weekly differences $e_s = y_s - y_{s-336}$, available at every past time $s$ without refitting anything.
+- Taking the quantiles **per half hour of the day** (only the errors at the same clock time) lets the width follow the daily pattern of uncertainty. Pooling all errors gives one width for the whole day, like the model-based intervals.
+- A related, cheap fix for family 1: keep a model's interval but **rescale** its half-width at each half hour by $s_{hh}/s$, the root mean square of the model's in-sample residuals at that half hour divided by the overall one. This keeps the model's point forecast and horizon profile and borrows the time-of-day shape from the residuals. It inherits the one-step residuals' scale problem only through the ratio, not the level.
+
+### Scoring a probabilistic forecast
+
+For $n$ forecast points with observations $y_i$ and intervals $[L_i, U_i]$ at level $1-\alpha$:
+
+- **Coverage**: the share inside the interval, $\frac{1}{n}\sum_i \mathbf 1\{L_i \le y_i \le U_i\}$. It should be close to $1-\alpha$. Below is **under-coverage** (overconfident), above is over-coverage (too cautious). Coverage alone cannot rank forecasts, as the 0 to 10 kWh example shows.
+- **Sharpness**: the mean width $\frac{1}{n}\sum_i (U_i - L_i)$, in kWh. Lower is better, if coverage holds.
+- **Winkler (interval) score**:
+  $$W_\alpha(L, U; y) = (U - L) + \frac{2}{\alpha}(L - y)\,\mathbf 1\{y < L\} + \frac{2}{\alpha}(y - U)\,\mathbf 1\{y > U\} .$$
+  The width, plus a penalty for every kWh by which the observation misses the interval, scaled by $2/\alpha$ (10 for the 80% interval, 40 for the 95% one). Lower is better. It is a proper score for the pair of quantiles $(\alpha/2, 1-\alpha/2)$: in expectation it is minimised by the true quantiles, so it cannot be gamed by widening or narrowing. In fact $W_\alpha = \frac{2}{\alpha}\big[\rho_{\alpha/2}(y, L) + \rho_{1-\alpha/2}(y, U)\big]$. These are the `winkler_80` and `winkler_95` metrics logged by every chapter (computed by `utilsforecast.losses.winkler_score`, which uses this formula).
+- **Pinball loss over several quantiles**. We log `pinball_q5`, the mean of $\rho_\tau(y_i, \hat q_{\tau,i})$ over all points and over the five quantiles $\tau \in \{0.025, 0.1, 0.5, 0.9, 0.975\}$, using the point forecast as the median. These five are available for every run in the book that logged 80% and 95% intervals, so the comparison table can compute `pinball_q5` for earlier chapters too. It is in kWh; lower is better.
+- **CRPS** (continuous ranked probability score) scores a whole predictive distribution $F$: $\text{CRPS}(F, y) = \int_{-\infty}^{\infty} \big(F(z) - \mathbf 1\{y \le z\}\big)^2 dz$. It equals $2\int_0^1 \rho_\tau\big(y, F^{-1}(\tau)\big)\,d\tau$, twice the pinball loss averaged over all quantiles. So $2 \times$ `pinball_q5` is a **coarse five-point approximation** of CRPS. We do not log a metric named CRPS, because five quantiles are not enough to call it that, and no other chapter computes the same thing.
+- **Calibration plots**. A reliability diagram plots, for each $\tau$, the observed share of $y_i \le \hat q_{\tau,i}$ against $\tau$. A calibrated forecast lies on the diagonal. We also plot coverage by time of day.
+
+### How noisy is a coverage estimate?
+
+- The 10-window protocol has $n = 480$ half hours. If misses were independent, the standard error of an 80% coverage estimate would be $\sqrt{0.8 \times 0.2 / 480} \approx 0.018$.
+- Misses are **not** independent: when a day is unusual, the model misses many half hours of it in a row. A more honest standard error treats each window as one unit: compute the coverage of each of the 10 windows and use $\text{sd}/\sqrt{10}$. The ratio of the two variances is the design effect; $480$ divided by it is the effective number of independent observations.
+- The window standard error has its own blind spot. If an interval misses at the **same clock times every day** (always at the peak, never at night), every day has a similar coverage, the window standard error comes out small, and yet the misses are not random at all. We therefore use the larger of the two standard errors, and check coverage by time of day separately.
+- With 10 windows, an estimate "consistent with 80%" only means the data cannot tell it apart from 80%. It does not prove calibration.
+
+## Assumptions and failure modes
+
+- **Gaussian, constant-variance errors** (family 1). This household's errors are right-skewed (use cannot go below zero but can spike) and their spread depends on the time of day. Symmetric intervals then put probability below zero at night and too little above the forecast at the peak.
+- **Negative lower bounds.** A symmetric interval around a small forecast can go below zero, which is impossible for energy use. Clipping at zero fixes the display and the width, but not the shape of the distribution. We log unclipped intervals, as chapters 03 to 07 did, and measure the effect of clipping separately.
+- **Uncertainty from the model itself is ignored.** Model-based intervals assume the model and its parameters are right. Parameter uncertainty and a wrong model both make real errors larger than $\sigma_h$ suggests, so these intervals tend to under-cover on real data.
+- **Quantile regression needs data in the tails.** A 2.5% quantile estimated from 16 weeks (5,376 half hours) rests on about 134 points below it, spread across all times of day. Extreme quantiles are noisy and the models can cross.
+- **Recursive forecasting breaks quantile models.** In a recursive forecast (chapter 11), each step feeds the prediction back as the lag-1 input of the next step. A 10% quantile model would then be fed its own low predictions and predict the 10% quantile of a path that is already low, not the 10% quantile of $y_{t+h}$. We avoid it by using only lags of 48 or more, which are observed for the whole day ahead; a check below shows the effect.
+- **Empirical intervals assume the future errors look like the past ones.** A window of 16 weeks spans a season. If the household's behaviour changes (holidays, heating), the error distribution changes too.
+- **Ten windows of 48 correlated points** cannot separate small calibration differences. We say so wherever it matters.
+
+## Implementation
+
+- **Model-based intervals**: [`statsforecast`](https://nixtlaverse.nixtla.io/statsforecast/) `cross_validation(..., level=[50, 80, 95])` returns `{model}-lo-{level}` and `{model}-hi-{level}` columns, computed from the Gaussian formulas above. We use the best ETS of chapter 04 (`AutoETS(model="ANA", season_length=48)`, full history) and the best ARIMA of chapter 05 (`ARIMA(order=(2,0,0), seasonal_order=(0,1,1), season_length=48)`, latest 8 weeks), with the same settings, so their point forecasts match those chapters.
+- **In-sample residuals** for the rescaled ETS come from `cross_validation(..., fitted=True)` and `cross_validation_fitted_values()`. In `statsforecast` 2.1.1 the latter fails on a polars input (it indexes a polars Series with a boolean mask), so the `statsforecast` cross-validation in this chapter runs on a pandas copy of the series and converts the result back to polars.
+- **Quantile regression**: [`mlforecast`](https://nixtlaverse.nixtla.io/mlforecast/) `MLForecast` with seven [`LGBMRegressor(objective="quantile", alpha=tau)`](https://lightgbm.readthedocs.io/en/latest/Parameters.html#objective) models. `cross_validation` builds the features, refits every model at every cutoff and forecasts the day. Features are chosen so that no prediction is fed back (lags 48 and 336 only).
+- **Empirical intervals and the rescaling** are a few lines of `numpy`.
+- **Scoring**: `tsf.evaluation.score(cv, models, series, levels=config.LEVELS)` gives the shared metrics (`mae`, `rmse`, `mase`, `smape`, `coverage_80`, `coverage_95`, `winkler_80`, `winkler_95`). This chapter adds `pinball_q5`, `mean_width_80` and `mean_width_95`, defined above.
+
+### Checking the library's ETS interval against the formula
+
+```{python}
+#| label: ets-formula-check
+# Fit ETS(A,N,A) on everything before the last day, then recover sigma_h from the 80% interval.
+sf_chk = StatsForecast(models=[AutoETS(model="ANA", season_length=config.SEASON_LENGTH, alias="ETS")], freq=config.FREQ)
+sf_chk.fit(df=series.head(-config.H))
+m_chk = sf_chk.fitted_[0, 0].model_
+fc_chk = sf_chk.predict(h=config.H, level=[80])
+sigma_lib = (fc_chk["ETS-hi-80"] - fc_chk["ETS"]).to_numpy() / norm.ppf(0.9)
+h_steps = np.arange(1, config.H + 1)
+alpha_chk, gamma_chk = float(m_chk["par"][0]), float(m_chk["par"][2])
+sigma_formula = np.sqrt(m_chk["sigma2"] * (1 + alpha_chk**2 * (h_steps - 1)))  # k = 0 for h <= 48
+N["ets_formula_maxdiff"] = float(np.abs(sigma_lib - sigma_formula).max())
+assert N["ets_formula_maxdiff"] < 1e-6, "statsforecast ETS interval no longer matches the textbook formula"
+N["ets_alpha"], N["ets_gamma"], N["ets_sigma"] = alpha_chk, gamma_chk, float(np.sqrt(m_chk["sigma2"]))
+N["ets_width_growth"] = 100 * (sigma_lib[-1] / sigma_lib[0] - 1)
+```
+
+- On the last training window the fitted ETS has $\alpha =$ `{python} f"{N['ets_alpha']:.4f}"`, $\gamma =$ `{python} f"{N['ets_gamma']:.4f}"` and $\sigma =$ `{python} f"{N['ets_sigma']:.3f}"` kWh. The $\sigma_h$ implied by the library's 80% interval matches $\sigma\sqrt{1 + \alpha^2(h-1)}$ to within `{python} f"{N['ets_formula_maxdiff']:.1e}"` kWh at every step.
+- With so small an $\alpha$, the interval widens by only `{python} f"{N['ets_width_growth']:.2f}"`% from step 1 to step 48: in practice a band of constant width around the forecast, at every time of day.
+
+## Fit on London data
+
+### How uncertain is each half hour?
+
+Before fitting anything: the weekly differences $y_s - y_{s-336}$ are the errors of the weekly seasonal naive. Their spread by half hour of the day shows how uncertainty moves through the day. We use the 16 weeks before the first test window.
+
+```{python}
+#| label: error-spread
+EMP_WEEKS = 16  # history used by the empirical intervals and the quantile models
+n_obs = len(y_all)
+cfg10 = config.PROTOCOLS[CV10]
+first_cut = n_obs - 1 - cfg10["h"] - (cfg10["n_windows"] - 1) * cfg10["step_size"]  # index of the first cutoff
+idx = np.arange(first_cut - EMP_WEEKS * config.WEEK_LENGTH + 1, first_cut + 1)
+e_hist = y_all[idx] - y_all[idx - config.WEEK_LENGTH]
+spread = (
+    pl.DataFrame({"hh": hh_all[idx], "e": e_hist, "y": y_all[idx]})
+    .group_by("hh")
+    .agg(
+        q025=pl.col("e").quantile(0.025), q10=pl.col("e").quantile(0.1), q90=pl.col("e").quantile(0.9),
+        q975=pl.col("e").quantile(0.975), mean_y=pl.col("y").mean(),
+    )
+    .sort("hh")
+    .with_columns(range80=pl.col("q90") - pl.col("q10"))
+)
+r80 = spread["range80"].to_numpy()
+N["spread_max_hh"], N["spread_min_hh"] = int(np.argmax(r80)), int(np.argmin(r80))
+N["spread_max"], N["spread_min"] = float(r80.max()), float(r80.min())
+N["spread_ratio"] = float(r80.max() / r80.min())
+N["skew_n_hh"] = int((spread["q90"].abs() > spread["q10"].abs()).sum())
+hhmm = lambda k: f"{k // 2:02d}:{30 * (k % 2):02d}"
+# busy and quiet half hours, fixed here from the data before the first test window (8 each)
+BUSY = set(np.argsort(r80)[-8:].tolist())
+QUIET = set(np.argsort(r80)[:8].tolist())
+N["busy_txt"] = ", ".join(hhmm(k) for k in sorted(BUSY))
+N["quiet_txt"] = ", ".join(hhmm(k) for k in sorted(QUIET))
+```
+
+```{python}
+#| label: fig-error-spread
+#| fig-cap: "Weekly differences y(s) - y(s - 336) by half hour of the day, over the 16 weeks before the first test window (kWh per half hour). Bands: 10% to 90% and 2.5% to 97.5% quantiles. Look at how much wider the bands are in the busy hours than at night, and that they are not symmetric around zero."
+x_hh = [hhmm(k) for k in spread["hh"].to_list()]
+fig = go.Figure()
+fig.add_scatter(x=x_hh, y=spread["q975"].to_list(), line=dict(width=0), showlegend=False, hoverinfo="skip")
+fig.add_scatter(x=x_hh, y=spread["q025"].to_list(), fill="tonexty", fillcolor="rgba(31,119,180,0.15)", line=dict(width=0), name="2.5% to 97.5%")
+fig.add_scatter(x=x_hh, y=spread["q90"].to_list(), line=dict(width=0), showlegend=False, hoverinfo="skip")
+fig.add_scatter(x=x_hh, y=spread["q10"].to_list(), fill="tonexty", fillcolor="rgba(31,119,180,0.35)", line=dict(width=0), name="10% to 90%")
+fig.add_scatter(x=x_hh, y=spread["mean_y"].to_list(), name="mean use", line=dict(color="black", dash="dot"))
+fig.update_layout(height=380, xaxis_title="time of day", yaxis_title="kWh per half hour", margin=dict(l=40, r=10, t=30, b=40))
+fig.show()
+```
+
+- **The errors are heteroscedastic.** The 10% to 90% range of the weekly difference is `{python} f"{N['spread_max']:.2f}"` kWh at `{python} hhmm(N['spread_max_hh'])` and `{python} f"{N['spread_min']:.2f}"` kWh at `{python} hhmm(N['spread_min_hh'])`, a ratio of `{python} f"{N['spread_ratio']:.0f}"` to 1.
+- **They are skewed.** At `{python} N['skew_n_hh']` of 48 half hours the 90% quantile is further from zero than the 10% quantile: surprises are more often up than down.
+- For the coverage checks below we fix two groups of 8 half hours from this pre-test data: **busy** (widest range: `{python} N['busy_txt']`) and **quiet** (narrowest: `{python} N['quiet_txt']`).
+
+### Variants
+
+| iteration | model | method | interval width varies with |
+|:--|:--|:--|:--|
+| `v1-ets-ana-normal` | ETS | ETS(A,N,A), Gaussian interval, full history | horizon (barely) |
+| `v2-sarima-200-011-normal` | ARIMA | SARIMA(2,0,0)(0,1,1)[48], Gaussian interval, 8 weeks | horizon |
+| `v3-sn-weekly-empirical-pooled` | SeasonalNaive | weekly seasonal naive + quantiles of all past weekly differences (16 weeks) | nothing |
+| `v4-sn-weekly-empirical-by-halfhour` | SeasonalNaive | the same, quantiles taken per half hour of the day | time of day |
+| `v5-ets-ana-rescaled-by-halfhour` | ETS | the v1 interval, half-width rescaled by in-sample residual RMS per half hour (16 weeks) | time of day |
+| `v6-lgbm-quantile` | LightGBMQuantile | 7 LightGBM quantile models, lags 48 and 336, calendar, 16 weeks | features |
+
+: The six variants, in the order tried. All produce 50%, 80% and 95% intervals. {#tbl-variants}
+
+- The order follows the chapter: the two model-based intervals from earlier chapters, then empirical intervals without and with time of day, then the same time-of-day idea applied to ETS, then quantile regression.
+- v1 and v2 reproduce the best ETS and ARIMA runs of chapters 04 and 05, with an extra 50% level for the calibration plot.
+- Training windows and LightGBM settings were fixed before looking at test scores: 16 weeks for the empirical and quantile methods (about 112 errors per half hour of the day), and the same LightGBM size as chapter 11 with fewer leaves.
+
+```{python}
+#| label: helpers
+def tau_column(col, tau):
+    """Column holding the tau-quantile of a forecast: the point forecast for 0.5, else an interval bound."""
+    if tau == 0.5:
+        return col
+    level = round(100 * abs(1 - 2 * tau))
+    return f"{col}-{'lo' if tau < 0.5 else 'hi'}-{level}"
+
+
+def to_pl(df):
+    """Pandas statsforecast output to polars, with the same datetime unit as the series."""
+    return pl.from_pandas(df.reset_index(drop=("unique_id" in df.columns))).with_columns(
+        pl.col("ds").cast(pl.Datetime("us")), *([pl.col("cutoff").cast(pl.Datetime("us"))] if "cutoff" in df.columns else [])
+    )
+
+
+SERIES_PD = series.to_pandas()
+
+
+def sf_cv(estimator, cfg, input_size=None, fitted=False):
+    """statsforecast cross-validation with all interval levels; also returns in-sample fitted values if asked."""
+    sf = StatsForecast(models=[estimator], freq="30min")
+    cv = sf.cross_validation(df=SERIES_PD, h=cfg["h"], n_windows=cfg["n_windows"], step_size=cfg["step_size"],
+                             level=LEVELS_ALL, input_size=input_size, fitted=fitted)
+    return to_pl(cv), (to_pl(sf.cross_validation_fitted_values()) if fitted else None)
+
+
+def cutoff_indices(cfg):
+    """Index (into the series) of the last training point of each window, oldest first."""
+    return [n_obs - 1 - cfg["h"] - (cfg["n_windows"] - 1 - i) * cfg["step_size"] for i in range(cfg["n_windows"])]
+```
+
+### Model-based intervals (v1, v2) and the rescaled ETS (v5)
+
+```{python}
+#| label: model-based
+ARIMA_WEEKS = 8
+
+
+def ets_and_rescaled(cfg):
+    """v1 and v5 from one ETS fit per window. v5 rescales the half-width by residual RMS per half hour."""
+    start = time.perf_counter()
+    cv, fv = sf_cv(AutoETS(model="ANA", season_length=config.SEASON_LENGTH, alias="ETS"), cfg, fitted=True)
+    secs = time.perf_counter() - start
+    start = time.perf_counter()
+    fv = fv.with_columns(r=pl.col("y") - pl.col("ETS"), hh=pl.col("ds").dt.hour() * 2 + pl.col("ds").dt.minute() // 30)
+    fv = fv.filter(pl.col("ds") > pl.col("cutoff") - pl.duration(weeks=EMP_WEEKS))
+    rms_hh = fv.group_by("cutoff", "hh").agg(rms_hh=(pl.col("r") ** 2).mean().sqrt())
+    rms_all = fv.group_by("cutoff").agg(rms=(pl.col("r") ** 2).mean().sqrt())
+    ratio = rms_hh.join(rms_all, on="cutoff").select("cutoff", "hh", ratio=pl.col("rms_hh") / pl.col("rms"))
+    out = cv.with_columns(hh=pl.col("ds").dt.hour() * 2 + pl.col("ds").dt.minute() // 30).join(ratio, on=["cutoff", "hh"], how="left")
+    assert out["ratio"].null_count() == 0
+    resc = [pl.col("ETS").alias("ETSRescaled")]
+    for lv in LEVELS_ALL:
+        resc += [
+            (pl.col("ETS") - (pl.col("ETS") - pl.col(f"ETS-lo-{lv}")) * pl.col("ratio")).alias(f"ETSRescaled-lo-{lv}"),
+            (pl.col("ETS") + (pl.col(f"ETS-hi-{lv}") - pl.col("ETS")) * pl.col("ratio")).alias(f"ETSRescaled-hi-{lv}"),
+        ]
+    v5 = out.select(KEYS + ["y"] + resc)
+    v1 = cv.select(KEYS + ["y"] + [c for c in cv.columns if c.startswith("ETS")])
+    return v1, v5, secs, secs + time.perf_counter() - start
+
+
+def arima_cv(cfg):
+    est = ARIMA(order=(2, 0, 0), seasonal_order=(0, 1, 1), season_length=config.SEASON_LENGTH, alias="ARIMA")
+    cv, _ = sf_cv(est, cfg, input_size=ARIMA_WEEKS * config.WEEK_LENGTH)
+    return cv
+```
+
+### Empirical intervals from the weekly seasonal naive (v3, v4)
+
+```{python}
+#| label: empirical
+def sn_empirical(cfg, by_halfhour, col):
+    """Weekly seasonal naive forecast plus quantiles of the past EMP_WEEKS weeks of weekly differences."""
+    W = config.WEEK_LENGTH
+    rows = []
+    for c in cutoff_indices(cfg):
+        test = np.arange(c + 1, c + 1 + cfg["h"])
+        past = np.arange(c - EMP_WEEKS * W + 1, c + 1)
+        e = y_all[past] - y_all[past - W]  # past h-step errors of the weekly seasonal naive (any h <= 336)
+        frame = {"unique_id": config.DEFAULT_ID, "ds": series["ds"].to_numpy()[test],
+                 "cutoff": np.repeat(series["ds"].to_numpy()[c], len(test)), "y": y_all[test], col: y_all[test - W]}
+        for tau in TAUS:
+            if tau == 0.5:
+                continue
+            if by_halfhour:
+                q = {k: np.quantile(e[hh_all[past] == k], tau) for k in range(config.SEASON_LENGTH)}
+                shift = np.array([q[k] for k in hh_all[test]])
+            else:
+                shift = np.quantile(e, tau)
+            frame[tau_column(col, tau)] = y_all[test - W] + shift
+        rows.append(pl.DataFrame(frame))
+    return pl.concat(rows).with_columns(pl.col("ds", "cutoff").cast(pl.Datetime("us")))
+```
+
+### Quantile regression with LightGBM (v6)
+
+```{python}
+#| label: quantile-lgbm
+def half_hour(dates):
+    """Half hour of the day, 0 to 47 (polars expression, as mlforecast expects)."""
+    return dates.dt.hour() * 2 + dates.dt.minute() // 30
+
+
+LGBM_PARAMS = dict(n_estimators=200, learning_rate=0.05, num_leaves=15, min_child_samples=20, subsample=0.8,
+                   subsample_freq=1, random_state=config.SEED, verbose=-1, n_jobs=2)
+Q_LAGS = [48, 336]
+Q_TRANSFORMS = {48: [RollingMean(window_size=48), SeasonalRollingMean(season_length=48, window_size=7),
+                     SeasonalRollingStd(season_length=48, window_size=7)]}
+
+
+def quantile_mlf(taus, lags=Q_LAGS, transforms=Q_TRANSFORMS):
+    models = {f"q{tau}": LGBMRegressor(objective="quantile", alpha=tau, **LGBM_PARAMS) for tau in taus}
+    return MLForecast(models=models, freq=config.FREQ, lags=lags, lag_transforms=transforms,
+                      date_features=[half_hour, "weekday"])
+
+
+def train_span(cfg, weeks=EMP_WEEKS):
+    """Rows to keep: `weeks` of training before the first cutoff, the feature warm-up (one week) and the test span."""
+    return (weeks + 1) * config.WEEK_LENGTH + cfg["h"] + (cfg["n_windows"] - 1) * cfg["step_size"]
+
+
+CROSSING = {}
+
+
+def lgbm_quantile_cv(cfg, col="LGBMQ"):
+    cv = quantile_mlf(TAUS).cross_validation(series.tail(train_span(cfg)), h=cfg["h"], n_windows=cfg["n_windows"],
+                                              step_size=cfg["step_size"], static_features=[])
+    qcols = [f"q{tau}" for tau in TAUS]
+    Q = cv.select(qcols).to_numpy()
+    CROSSING[cfg["n_windows"]] = float((np.diff(Q, axis=1) < 0).any(axis=1).mean())
+    Q = np.sort(Q, axis=1)  # rearrangement: monotone quantiles at every half hour
+    return cv.select(KEYS + ["y"]).with_columns(
+        [pl.Series(tau_column(col, tau), Q[:, j]) for j, tau in enumerate(TAUS)]
+    )
+
+
+probe = quantile_mlf([0.5]).preprocess(series.tail(train_span(config.PROTOCOLS[SINGLE])), static_features=[])
+N["q_features"] = ", ".join(c for c in probe.columns if c not in ("unique_id", "ds", "y"))
+N["q_train_rows"] = probe.height - config.H
+```
+
+- Features of the quantile models: `{python} N['q_features']`. Each fit uses the `{python} f"{N['q_train_rows']:,}"` half hours (16 weeks) before the first cutoff, with later windows refitted on a few more days.
+
+### Why only lags of 48 and more
+
+A quick check of the recursion problem from the failure modes section, on the 10 windows: the 10% and 90% LightGBM models with the lag-1 and lag-2 features of chapter 11 added (forecast recursively, each model fed its own predictions), against the same models with lags 48 and 336 only. Not logged.
+
+```{python}
+#| label: tbl-recursion
+#| tbl-cap: "80% intervals from the 10% and 90% LightGBM models over the 10 windows of single-h48-cv10, with and without short lags. 'early' is steps 1 to 12 of each day, 'late' steps 37 to 48. Not logged."
+#| output: asis
+def recursion_check(lags):
+    cv = quantile_mlf([0.1, 0.9], lags=lags).cross_validation(
+        series.tail(train_span(cfg10)), h=cfg10["h"], n_windows=cfg10["n_windows"], step_size=cfg10["step_size"],
+        static_features=[])
+    cv = cv.with_columns(step=pl.int_range(1, pl.len() + 1).over("cutoff"))
+    out = {}
+    for name, sub in [("all", cv), ("early", cv.filter(pl.col("step") <= 12)), ("late", cv.filter(pl.col("step") > 36))]:
+        out[f"coverage_80_{name}"] = float(sub["y"].is_between(sub["q0.1"], sub["q0.9"]).mean())
+        out[f"width_80_{name}"] = float((sub["q0.9"] - sub["q0.1"]).mean())
+    return out
+
+
+rec = pd.DataFrame([
+    dict(features="lags 1, 2, 48, 336 (recursive)", **recursion_check([1, 2, 48, 336])),
+    dict(features="lags 48, 336 (no feedback)", **recursion_check(Q_LAGS)),
+])
+print(rec.to_markdown(index=False, floatfmt=".3f"))
+N["rec_cov_short_early"], N["rec_cov_short_late"] = rec.loc[0, "coverage_80_early"], rec.loc[0, "coverage_80_late"]
+N["rec_w_short_early"], N["rec_w_short_late"] = rec.loc[0, "width_80_early"], rec.loc[0, "width_80_late"]
+N["rec_cov_long_early"], N["rec_cov_long_late"] = rec.loc[1, "coverage_80_early"], rec.loc[1, "coverage_80_late"]
+N["rec_w_long_early"], N["rec_w_long_late"] = rec.loc[1, "width_80_early"], rec.loc[1, "width_80_late"]
+N["rec_cov_short"], N["rec_cov_long"] = rec.loc[0, "coverage_80_all"], rec.loc[1, "coverage_80_all"]
+N["rec_w_dir"] = "narrower" if N["rec_w_short_late"] < N["rec_w_short_early"] else "wider"
+```
+
+- With short lags, the average 80% width is `{python} f"{N['rec_w_short_early']:.3f}"` kWh in the first 12 steps and `{python} f"{N['rec_w_short_late']:.3f}"` kWh in the last 12 (`{python} N['rec_w_dir']` late in the day), with coverage `{python} f"{N['rec_cov_short_early']:.2f}"` early and `{python} f"{N['rec_cov_short_late']:.2f}"` late. Without short lags: width `{python} f"{N['rec_w_long_early']:.3f}"` and `{python} f"{N['rec_w_long_late']:.3f}"`, coverage `{python} f"{N['rec_cov_long_early']:.2f}"` and `{python} f"{N['rec_cov_long_late']:.2f}"`.
+- Early steps of the recursive version use real recent values; late steps use the model's own quantile predictions as inputs. Whatever the coverage numbers on these 10 days, the late-step forecasts are no longer quantiles of $y_{t+h}$ given the observed past, which is the reason to keep the features observed. Overall coverage: `{python} f"{N['rec_cov_short']:.2f}"` with short lags, `{python} f"{N['rec_cov_long']:.2f}"` without.
+
+### Running and logging the variants
+
+Each variant runs under both protocols and is logged to MLflow with family `probabilistic`. Besides the shared metrics, each run logs `pinball_q5`, `mean_width_80` and `mean_width_95`.
+
+```{python}
+#| label: scoring-helpers
+def as_frame(cv, col):
+    """Standard forecast frame: unique_id, ds, cutoff, y, y_hat and y_hat-lo/hi-{level}."""
+    return tracking.forecast_frame(cv, col)
+
+
+def pinball(f, taus=TAUS_Q5):
+    """Per-row pinball loss averaged over the quantiles `taus` (point forecast used as the median)."""
+    terms = []
+    for tau in taus:
+        d = pl.col("y") - pl.col(tau_column("y_hat", tau))
+        terms.append(pl.max_horizontal(tau * d, (tau - 1) * d))
+    return pl.sum_horizontal(terms) / len(taus)
+
+
+def winkler(f_level):
+    lv = f_level
+    a = 1 - lv / 100
+    lo, hi, yy = pl.col(f"y_hat-lo-{lv}"), pl.col(f"y_hat-hi-{lv}"), pl.col("y")
+    return (hi - lo) + (2 / a) * (lo - yy).clip(lower_bound=0) + (2 / a) * (yy - hi).clip(lower_bound=0)
+
+
+def row_scores(f):
+    """Per-row losses of a forecast frame: absolute error, coverage, width, Winkler and pinball."""
+    cols = [(pl.col("y") - pl.col("y_hat")).abs().alias("ae"), pinball(f).alias("pinball_q5"),
+            (pl.col("ds").dt.hour() * 2 + pl.col("ds").dt.minute() // 30).alias("hh")]
+    for lv in config.LEVELS:
+        cols += [
+            pl.col("y").is_between(pl.col(f"y_hat-lo-{lv}"), pl.col(f"y_hat-hi-{lv}")).cast(pl.Float64).alias(f"cov_{lv}"),
+            (pl.col(f"y_hat-hi-{lv}") - pl.col(f"y_hat-lo-{lv}")).alias(f"width_{lv}"),
+            winkler(lv).alias(f"wink_{lv}"),
+        ]
+    return f.with_columns(cols)
+
+
+def per_window(f):
+    r = row_scores(f)
+    return r.group_by("cutoff").agg(pl.col("ae", "pinball_q5", "cov_80", "cov_95", "width_80", "width_95",
+                                            "wink_80", "wink_95").mean()).sort("cutoff")
+
+
+def extra_metrics(f):
+    r = row_scores(f)
+    return {"pinball_q5": float(r["pinball_q5"].mean()), "mean_width_80": float(r["width_80"].mean()),
+            "mean_width_95": float(r["width_95"].mean())}
+```
+
+```{python}
+#| label: run-variants
+SPECS = [  # column, model, iteration, params
+    ("ETS", "ETS", "v1-ets-ana-normal",
+     dict(method="Gaussian interval from ETS(A,N,A)", season_length=48, train="full history")),
+    ("ARIMA", "ARIMA", "v2-sarima-200-011-normal",
+     dict(method="Gaussian interval from ARIMA", spec="ARIMA(2,0,0)(0,1,1)[48]", train_weeks=ARIMA_WEEKS)),
+    ("SNEmpPooled", "SeasonalNaive", "v3-sn-weekly-empirical-pooled",
+     dict(method="weekly seasonal naive + empirical quantiles of weekly differences", by="pooled", error_weeks=EMP_WEEKS)),
+    ("SNEmpHH", "SeasonalNaive", "v4-sn-weekly-empirical-by-halfhour",
+     dict(method="weekly seasonal naive + empirical quantiles of weekly differences", by="half hour", error_weeks=EMP_WEEKS)),
+    ("ETSRescaled", "ETS", "v5-ets-ana-rescaled-by-halfhour",
+     dict(method="ETS(A,N,A) interval, half-width x residual RMS ratio per half hour", residual_weeks=EMP_WEEKS)),
+    ("LGBMQ", "LightGBMQuantile", "v6-lgbm-quantile",
+     dict(method="LightGBM quantile regression, one model per quantile, sorted", quantiles=TAUS, lags=Q_LAGS,
+          lag_transforms="lag48: rolling mean 48, seasonal rolling mean and std (48 x 7)",
+          date_features="half_hour, weekday", train_weeks=EMP_WEEKS, **{k: v for k, v in LGBM_PARAMS.items() if k != "verbose"})),
+]
+COLS = [s[0] for s in SPECS]
+LABEL = {s[0]: s[2] for s in SPECS}
+
+
+def run_protocol(protocol):
+    cfg = config.PROTOCOLS[protocol]
+    frames, secs = {}, {}
+    frames["ETS"], frames["ETSRescaled"], secs["ETS"], secs["ETSRescaled"] = ets_and_rescaled(cfg)
+    for col, fn in [("ARIMA", arima_cv), ("SNEmpPooled", lambda c: sn_empirical(c, False, "SNEmpPooled")),
+                    ("SNEmpHH", lambda c: sn_empirical(c, True, "SNEmpHH")), ("LGBMQ", lgbm_quantile_cv)]:
+        start = time.perf_counter()
+        frames[col] = fn(cfg)
+        secs[col] = time.perf_counter() - start
+    ref = frames["ETS"].select(KEYS + ["y"]).sort(KEYS)
+    for col, f in frames.items():  # every variant forecasts the same rows with the same target
+        g = f.select(KEYS + ["y"]).sort(KEYS)
+        assert g.select(KEYS).equals(ref.select(KEYS)), f"{col}: different rows"
+        assert np.allclose(g["y"].to_numpy(), ref["y"].to_numpy()), f"{col}: different target"
+    ff = {col: as_frame(frames[col], col) for col in COLS}
+    scores = pl.concat([score(frames[col], [col], series, levels=config.LEVELS) for col in COLS])
+    if LOG:
+        for col, model, iteration, params in SPECS:
+            tracking.log_forecast_run(
+                protocol=protocol, chapter=CHAPTER, model=model, family=FAMILY, iteration=iteration,
+                metrics={**metrics_dict(scores, col), **extra_metrics(ff[col])}, params=params,
+                fit_seconds=secs[col], forecasts=ff[col],
+            )
+    return ff, scores, secs
+
+
+ff_single, scores_single, secs_single = run_protocol(SINGLE)
+ff_cv, scores_cv, secs_cv = run_protocol(CV10)
+N["total_seconds"] = sum(secs_cv.values()) + sum(secs_single.values()) - secs_cv["ETSRescaled"] - secs_single["ETSRescaled"]
+N["secs"] = {LABEL[c]: secs_cv[c] for c in COLS}
+N["crossing_pct"] = 100 * CROSSING[cfg10["n_windows"]]
+N["n_points"] = ff_cv["ETS"].height
+N["n_windows"] = ff_cv["ETS"]["cutoff"].n_unique()
+```
+
+- All six variants on both protocols took `{python} f"{N['total_seconds']:.0f}"` seconds (v5 shares the ETS fit, so it is counted once). On 10 windows: ARIMA `{python} f"{N['secs']['v2-sarima-200-011-normal']:.0f}"` s, ETS `{python} f"{N['secs']['v1-ets-ana-normal']:.0f}"` s, LightGBM quantiles `{python} f"{N['secs']['v6-lgbm-quantile']:.0f}"` s (70 fits), the empirical intervals `{python} f"{N['secs']['v4-sn-weekly-empirical-by-halfhour']:.2f}"` s.
+- v5's logged `fit_seconds` include the ETS fit it reuses, so its cost is not understated.
+- The LightGBM quantiles crossed at `{python} f"{N['crossing_pct']:.1f}"`% of the `{python} f"{N['n_points']}"` test half hours before sorting.
+
+## Diagnostics
+
+### What the intervals look like
+
+```{python}
+#| label: fig-fan
+#| fig-cap: "The last two test days of single-h48-cv10 (96 half hours): actual use (black), the point forecast and the 80% and 95% intervals of the ETS interval (v1, top) and the LightGBM quantiles (v6, bottom). Compare the width at night with the width at the peaks, and the lower bound at night."
+last2 = sorted(ff_cv["ETS"]["cutoff"].unique().to_list())[-2:]
+fig = make_subplots(rows=2, cols=1, shared_xaxes=True, vertical_spacing=0.08,
+                    subplot_titles=["ETS, Gaussian interval (v1)", "LightGBM quantile regression (v6)"])
+for r, col in enumerate(["ETS", "LGBMQ"], start=1):
+    d = ff_cv[col].filter(pl.col("cutoff").is_in(last2)).sort("ds")
+    x = d["ds"].to_list()
+    for lv, alpha in [(95, 0.15), (80, 0.3)]:
+        fig.add_scatter(x=x, y=d[f"y_hat-hi-{lv}"].to_list(), line=dict(width=0), showlegend=False, hoverinfo="skip", row=r, col=1)
+        fig.add_scatter(x=x, y=d[f"y_hat-lo-{lv}"].to_list(), fill="tonexty", fillcolor=f"rgba(31,119,180,{alpha})",
+                        line=dict(width=0), name=f"{lv}% interval", legendgroup=str(lv), showlegend=(r == 1), row=r, col=1)
+    fig.add_scatter(x=x, y=d["y_hat"].to_list(), name="forecast", line=dict(color="#1f77b4"), legendgroup="f", showlegend=(r == 1), row=r, col=1)
+    fig.add_scatter(x=x, y=d["y"].to_list(), name="actual", line=dict(color="black", width=1.2), legendgroup="a", showlegend=(r == 1), row=r, col=1)
+fig.update_yaxes(title_text="kWh per half hour")
+fig.update_layout(height=560, margin=dict(l=40, r=10, t=40, b=40))
+fig.show()
+```
+
+- The ETS band has the same width at 3 a.m. as at the peak, so at night a large part of it lies below zero and at the peaks the actual use often leaves it. The quantile band is almost closed at night and opens at the times of day when use varies. The tables below put numbers on both.
+
+### Calibration: reliability diagram
+
+```{python}
+#| label: fig-reliability
+#| fig-cap: "Reliability diagram over the 480 test half hours of single-h48-cv10: for each quantile level tau (x), the share of actual values at or below the forecast quantile (y). A calibrated forecast lies on the dashed diagonal. Points below the diagonal at high tau mean the upper quantiles are too low; points above it at low tau mean the lower quantiles are too high."
+rel_rows = []
+for col in COLS:
+    f = ff_cv[col]
+    for tau in TAUS:
+        rel_rows.append(dict(variant=LABEL[col], tau=tau, observed=float((f["y"] <= f[tau_column("y_hat", tau)]).mean())))
+rel = pd.DataFrame(rel_rows)
+fig = go.Figure()
+fig.add_scatter(x=[0, 1], y=[0, 1], mode="lines", line=dict(color="grey", dash="dash"), name="calibrated")
+for v, sub in rel.groupby("variant", sort=False):
+    fig.add_scatter(x=sub["tau"], y=sub["observed"], mode="lines+markers", name=v)
+fig.update_layout(height=430, xaxis_title="quantile level tau", yaxis_title="share of y at or below the quantile",
+                  margin=dict(l=40, r=10, t=30, b=40))
+fig.show()
+N["rel_lo_tail"] = {LABEL[c]: float(rel[(rel.variant == LABEL[c]) & (rel.tau == 0.025)]["observed"].iloc[0]) for c in COLS}
+N["rel_hi_tail"] = {LABEL[c]: float(rel[(rel.variant == LABEL[c]) & (rel.tau == 0.975)]["observed"].iloc[0]) for c in COLS}
+N["rel_median"] = {LABEL[c]: float(rel[(rel.variant == LABEL[c]) & (rel.tau == 0.5)]["observed"].iloc[0]) for c in COLS}
+```
+
+- **The ETS point forecast is not a median.** `{python} f"{100 * N['rel_median']['v1-ets-ana-normal']:.0f}"`% of the actual values lie at or below the ETS forecast, against 50% for a median. ETS estimates a mean, and on right-skewed use the mean sits above the median. A symmetric interval around it is shifted upwards. The LightGBM median has `{python} f"{100 * N['rel_median']['v6-lgbm-quantile']:.0f}"`%, the seasonal naive forecasts `{python} f"{100 * N['rel_median']['v4-sn-weekly-empirical-by-halfhour']:.0f}"`%.
+- **Upper tails.** The share of values at or below the 97.5% quantile is `{python} f"{100 * N['rel_hi_tail']['v1-ets-ana-normal']:.1f}"`% for ETS, `{python} f"{100 * N['rel_hi_tail']['v2-sarima-200-011-normal']:.1f}"`% for ARIMA, `{python} f"{100 * N['rel_hi_tail']['v6-lgbm-quantile']:.1f}"`% for the LightGBM quantiles and `{python} f"{100 * N['rel_hi_tail']['v4-sn-weekly-empirical-by-halfhour']:.1f}"`% for the per-half-hour empirical interval. Values below 97.5% mean the top of the 95% interval is too low, so the largest values are underestimated.
+- Each point of the diagram comes from 480 correlated half hours; read differences of a few points as noise (see the coverage noise table below).
+
+### Calibration and sharpness by time of day
+
+```{python}
+#| label: by-time
+BLOCK = 6  # half hours per block: 3-hour blocks, 60 test points each over 10 windows
+tod = []
+for col in COLS:
+    r = row_scores(ff_cv[col]).with_columns(block=pl.col("hh") // BLOCK)
+    by_hh = r.group_by("hh").agg(pl.col("width_80", "ae").mean()).sort("hh")
+    by_block = r.group_by("block").agg(pl.col("cov_80").mean()).sort("block")
+    tod.append((col, by_hh, by_block, r))
+```
+
+```{python}
+#| label: fig-by-time
+#| fig-cap: "Top: mean width of the 80% interval by half hour of the day (lines), with the mean absolute error of the ETS point forecast (grey bars) for scale, kWh. Bottom: coverage of the 80% interval in 3-hour blocks (60 test half hours per block over 10 windows); the dashed line is 80%. Look for intervals whose width follows the bars, and for blocks where coverage falls far below 80%."
+fig = make_subplots(rows=2, cols=1, vertical_spacing=0.12,
+                    subplot_titles=["mean 80% width and ETS absolute error by half hour", "80% coverage by 3-hour block"])
+ae_ets = tod[0][1]
+fig.add_bar(x=[hhmm(k) for k in ae_ets["hh"].to_list()], y=ae_ets["ae"].to_list(), name="ETS |error|",
+            marker_color="lightgrey", row=1, col=1)
+for j, (col, by_hh, by_block, _) in enumerate(tod):
+    color = f"hsl({int(360 * j / len(COLS))},60%,45%)"
+    fig.add_scatter(x=[hhmm(k) for k in by_hh["hh"].to_list()], y=by_hh["width_80"].to_list(), name=LABEL[col],
+                    legendgroup=col, line=dict(color=color), row=1, col=1)
+    fig.add_scatter(x=[f"{hhmm(BLOCK * b)}-{hhmm(BLOCK * (b + 1) - 1)}" for b in by_block["block"].to_list()],
+                    y=by_block["cov_80"].to_list(), mode="lines+markers", name=LABEL[col], legendgroup=col,
+                    showlegend=False, line=dict(color=color), row=2, col=1)
+fig.add_hline(y=0.8, line_dash="dash", line_color="grey", row=2, col=1)
+fig.update_yaxes(title_text="kWh per half hour", row=1, col=1)
+fig.update_yaxes(title_text="coverage", row=2, col=1)
+fig.update_layout(height=680, margin=dict(l=40, r=10, t=40, b=40))
+fig.show()
+```
+
+```{python}
+#| label: tbl-adapt
+#| tbl-cap: "Does the interval follow the error? Per variant over single-h48-cv10: Spearman correlation across the 48 half hours between mean 80% width and mean absolute error of the point forecast; mean 80% width and 80% coverage in the 8 busy and the 8 quiet half hours (80 test points each, groups fixed from data before the test windows)."
+#| output: asis
+adapt = []
+for col, by_hh, _, r in tod:
+    busy, quiet = r.filter(pl.col("hh").is_in(list(BUSY))), r.filter(pl.col("hh").is_in(list(QUIET)))
+    adapt.append(dict(
+        variant=LABEL[col],
+        rank_corr_width_error=float(spearmanr(by_hh["width_80"].to_numpy(), by_hh["ae"].to_numpy()).statistic),
+        width_busy=float(busy["width_80"].mean()), width_quiet=float(quiet["width_80"].mean()),
+        coverage_busy=float(busy["cov_80"].mean()), coverage_quiet=float(quiet["cov_80"].mean()),
+    ))
+adapt = pd.DataFrame(adapt)
+adapt["width_ratio"] = adapt["width_busy"] / adapt["width_quiet"]
+print(adapt.astype(object).where(adapt.notna(), None).to_markdown(index=False, floatfmt=".2f", missingval="-"))
+A = adapt.set_index("variant")
+N["busy_ae_ratio"] = float(tod[0][3].filter(pl.col("hh").is_in(list(BUSY)))["ae"].mean()
+                           / tod[0][3].filter(pl.col("hh").is_in(list(QUIET)))["ae"].mean())
+```
+
+```{python}
+#| label: adapt-checks
+MB = ["v1-ets-ana-normal", "v2-sarima-200-011-normal", "v3-sn-weekly-empirical-pooled"]
+AD = ["v4-sn-weekly-empirical-by-halfhour", "v5-ets-ana-rescaled-by-halfhour", "v6-lgbm-quantile"]
+# structural facts the text relies on
+assert all(abs(A.loc[v, "width_ratio"] - 1) < 0.05 for v in MB), "a constant-width method is no longer constant"
+assert all(A.loc[v, "width_ratio"] > 3 for v in AD), "an adaptive method no longer adapts"
+assert all(A.loc[v, "coverage_busy"] < A.loc[v, "coverage_quiet"] for v in MB)
+N["mb_cov_busy_max"] = float(A.loc[MB, "coverage_busy"].max())
+N["mb_cov_busy_min"] = float(A.loc[MB, "coverage_busy"].min())
+N["mb_cov_quiet_min"] = float(A.loc[MB, "coverage_quiet"].min())
+N["ad_ratio_min"], N["ad_ratio_max"] = float(A.loc[AD, "width_ratio"].min()), float(A.loc[AD, "width_ratio"].max())
+gap = (A["coverage_quiet"] - A["coverage_busy"]).abs()
+N["most_even"] = gap.idxmin()
+N["most_even_busy"], N["most_even_quiet"] = float(A.loc[N["most_even"], "coverage_busy"]), float(A.loc[N["most_even"], "coverage_quiet"])
+```
+
+- **Errors in the busy half hours are `{python} f"{N['busy_ae_ratio']:.0f}"` times those in the quiet ones** (mean absolute error of the ETS forecast over the test windows). The groups were fixed before the test windows, so this confirms the pre-test picture.
+- **Constant-width intervals miss at the peaks and waste width at night.** For ETS, ARIMA and the pooled empirical interval the busy/quiet width ratio is 1 by construction; their 80% coverage is `{python} f"{N['mb_cov_busy_min']:.2f}"` to `{python} f"{N['mb_cov_busy_max']:.2f}"` in the busy half hours, against `{python} f"{N['mb_cov_quiet_min']:.2f}"` or more in the quiet ones. The overall coverage near 80% is an average of the two failures.
+- **The three time-of-day methods adapt.** Their intervals are `{python} f"{N['ad_ratio_min']:.0f}"` to `{python} f"{N['ad_ratio_max']:.0f}"` times wider in the busy half hours than in the quiet ones, and the width follows the error across the day (rank correlations in the table). The most even coverage between the two groups is `{python} N['most_even']`: `{python} f"{N['most_even_busy']:.2f}"` busy, `{python} f"{N['most_even_quiet']:.2f}"` quiet.
+- Each group has 80 test points from 10 days, so busy and quiet coverages carry roughly ±0.1 of noise (two binomial standard errors, more if days differ). The contrast between 1.00 and the busy-hour values of the constant-width methods is far larger than that.
+
+### Negative lower bounds and clipping
+
+```{python}
+#| label: tbl-clip
+#| tbl-cap: "Share of test half hours with a negative lower bound of the 80% interval, and the 80% Winkler score before and after clipping both bounds at zero (single-h48-cv10). Coverage does not change: the actual values are never negative."
+#| output: asis
+clip_rows = []
+for col in COLS:
+    f = ff_cv[col]
+    fc = f.with_columns(pl.col("y_hat-lo-80").clip(lower_bound=0), pl.col("y_hat-hi-80").clip(lower_bound=0))
+    clip_rows.append(dict(
+        variant=LABEL[col], share_negative_lo80=float((f["y_hat-lo-80"] < 0).mean()),
+        winkler_80=float(row_scores(f)["wink_80"].mean()), winkler_80_clipped=float(row_scores(fc)["wink_80"].mean()),
+        coverage_80=float(row_scores(f)["cov_80"].mean()), coverage_80_clipped=float(row_scores(fc)["cov_80"].mean()),
+    ))
+clip = pd.DataFrame(clip_rows)
+assert np.allclose(clip["coverage_80"], clip["coverage_80_clipped"])
+assert (series["y"].min() >= 0)
+print(clip.drop(columns="coverage_80_clipped").to_markdown(index=False, floatfmt=".3f"))
+C = clip.set_index("variant")
+N["neg_ets"] = 100 * C.loc["v1-ets-ana-normal", "share_negative_lo80"]
+N["neg_arima"] = 100 * C.loc["v2-sarima-200-011-normal", "share_negative_lo80"]
+N["clip_gain_ets"] = 100 * (1 - C.loc["v1-ets-ana-normal", "winkler_80_clipped"] / C.loc["v1-ets-ana-normal", "winkler_80"])
+N["neg_lgbm"] = 100 * C.loc["v6-lgbm-quantile", "share_negative_lo80"]
+```
+
+- `{python} f"{N['neg_ets']:.0f}"`% of the ETS and `{python} f"{N['neg_arima']:.0f}"`% of the ARIMA 80% lower bounds are negative: the household spends most of the day near zero, and a constant-width symmetric band reaches below it. The LightGBM quantiles have `{python} f"{N['neg_lgbm']:.0f}"`%.
+- Clipping at zero lowers the ETS 80% Winkler score by `{python} f"{N['clip_gain_ets']:.0f}"`% and changes no coverage. It is a free improvement for display and for the score, but it does not fix the shape: the upper bound stays too low at the peaks.
+
+## Results
+
+### Tables read from MLflow
+
+The references, read from MLflow: weekly and daily seasonal naive (chapter 03), and for each of chapters 03 to 07 the logged run with the lowest `winkler_80` on `single-h48-cv10`, which includes the best ETS (04) and ARIMA (05) where they are also the lowest. `pinball_q5` and the widths of the references are computed here from their logged forecasts.
+
+```{python}
+#| label: results
+REF_FIXED = [("03-baselines", "v1-daily-s48"), ("03-baselines", "v2-weekly-s336"),
+             ("04-exponential-smoothing", "v4-ana-s48"), ("05-arima", "v4-sarima-200-011-s48")]
+runs_cv_all = tracking.latest_runs(CV10)
+has_iv = runs_cv_all.filter(pl.col("coverage_80").is_not_null() & pl.col("coverage_80").is_not_nan()
+                            & (pl.col("chapter") >= "03") & (pl.col("chapter") < CHAPTER))
+best_per_ch = has_iv.sort("winkler_80").group_by("chapter", maintain_order=True).first()
+REFS = list(dict.fromkeys(REF_FIXED + list(zip(best_per_ch["chapter"], best_per_ch["iteration"]))))
+REF_MODEL = {(r["chapter"], r["iteration"]): r["model"] for r in has_iv.iter_rows(named=True)}
+
+
+def results(protocol):
+    runs = tracking.latest_runs(protocol)
+    ref_expr = pl.any_horizontal([(pl.col("chapter") == c) & (pl.col("iteration") == i) for c, i in REFS])
+    sub = runs.filter((pl.col("chapter") == CHAPTER) | ref_expr)
+    rows = []
+    for r in sub.iter_rows(named=True):
+        f = tracking.load_forecasts(r["run_id"])
+        ex = extra_metrics(f) if "y_hat-lo-95" in f.columns else {}
+        rows.append({**{k: r[k] for k in ["chapter", "model", "iteration", "mae", "coverage_80", "coverage_95",
+                                          "winkler_80", "winkler_95", "fit_seconds"]}, **ex, "run_id": r["run_id"]})
+    out = pd.DataFrame(rows).sort_values("winkler_80").reset_index(drop=True)
+    return out
+
+
+res_cv10, res_single = results(CV10), results(SINGLE)
+SHOW = ["chapter", "model", "iteration", "mae", "coverage_80", "coverage_95", "mean_width_80", "winkler_80",
+        "winkler_95", "pinball_q5", "fit_seconds"]
+missing_refs = [ref for ref in REFS if not ((res_cv10.chapter == ref[0]) & (res_cv10.iteration == ref[1])).any()]
+assert not missing_refs, f"reference runs missing from MLflow: {missing_refs}"
+```
+
+```{python}
+#| label: tbl-results-cv10
+#| tbl-cap: "Interval forecasts on 10 daily windows (single-h48-cv10), this chapter's variants and the references, sorted by winkler_80 (lower is better). coverage should be close to 0.80 and 0.95; mean_width_80 is in kWh; pinball_q5 is the mean pinball loss over the quantiles 0.025, 0.1, 0.5, 0.9, 0.975 (kWh); fit_seconds is the total for 10 windows."
+#| output: asis
+print(res_cv10[SHOW].to_markdown(index=False, floatfmt=".3f", missingval="-"))
+```
+
+```{python}
+#| label: tbl-results-single
+#| tbl-cap: "The same on the single test day (single-h48), 48 half hours. One day: coverage can only move in steps of 1/48."
+#| output: asis
+print(res_single[SHOW].to_markdown(index=False, floatfmt=".3f", missingval="-"))
+```
+
+### Numbers for the text
+
+```{python}
+#| label: numbers
+R = res_cv10.set_index("iteration")
+mine = res_cv10[res_cv10.chapter == CHAPTER].set_index("iteration")
+get = lambda it, k: float(mine.loc[it, k])
+ref = lambda ch, it, k: float(res_cv10[(res_cv10.chapter == ch) & (res_cv10.iteration == it)][k].iloc[0])
+for it in mine.index:
+    for k in ["mae", "coverage_80", "coverage_95", "winkler_80", "winkler_95", "pinball_q5", "mean_width_80"]:
+        N[f"{it}:{k}"] = get(it, k)
+N["sn_w80"], N["sn_cov80"] = ref("03-baselines", "v2-weekly-s336", "winkler_80"), ref("03-baselines", "v2-weekly-s336", "coverage_80")
+N["sn_pin"] = ref("03-baselines", "v2-weekly-s336", "pinball_q5")
+N["ets04_cov80"] = ref("04-exponential-smoothing", "v4-ana-s48", "coverage_80")
+N["arima05_cov80"] = ref("05-arima", "v4-sarima-200-011-s48", "coverage_80")
+N["ets_repro"] = "matches" if abs(N["ets04_cov80"] - get("v1-ets-ana-normal", "coverage_80")) < 1e-9 else "differs from"
+N["arima_repro"] = "matches" if abs(N["arima05_cov80"] - get("v2-sarima-200-011-normal", "coverage_80")) < 1e-9 else "differs from"
+best_w80 = res_cv10.iloc[0]
+N["best_w80_it"], N["best_w80_ch"], N["best_w80"] = best_w80["iteration"], best_w80["chapter"], float(best_w80["winkler_80"])
+by_pin = res_cv10.sort_values("pinball_q5").reset_index(drop=True)
+N["best_pin_it"], N["best_pin_ch"], N["best_pin"] = by_pin.loc[0, "iteration"], by_pin.loc[0, "chapter"], float(by_pin.loc[0, "pinball_q5"])
+by_w95 = res_cv10.sort_values("winkler_95").reset_index(drop=True)
+N["best_w95_it"], N["best_w95"] = by_w95.loc[0, "iteration"], float(by_w95.loc[0, "winkler_95"])
+N["n_rows_table"] = len(res_cv10)
+N["mine_cov80_min"], N["mine_cov80_max"] = float(mine["coverage_80"].min()), float(mine["coverage_80"].max())
+N["mine_cov95_min"], N["mine_cov95_max"] = float(mine["coverage_95"].min()), float(mine["coverage_95"].max())
+N["n_under95"] = int((res_cv10["coverage_95"] < 0.95).sum())
+N["lgbm_mae"], N["arima_mae"] = get("v6-lgbm-quantile", "mae"), get("v2-sarima-200-011-normal", "mae")
+N["single_best_w80_it"] = res_single.iloc[0]["iteration"]
+N["single_same"] = "the same" if N["single_best_w80_it"] == N["best_w80_it"] else "a different"
+# width adaptation
+for col in COLS:
+    N[f"{LABEL[col]}:rank"] = float(A.loc[LABEL[col], "rank_corr_width_error"])
+    N[f"{LABEL[col]}:wratio"] = float(A.loc[LABEL[col], "width_ratio"])
+    N[f"{LABEL[col]}:cov_busy"] = float(A.loc[LABEL[col], "coverage_busy"])
+    N[f"{LABEL[col]}:cov_quiet"] = float(A.loc[LABEL[col], "coverage_quiet"])
+```
+
+```{python}
+#| label: wording
+N["n_mine_beat_sn_w80"] = int((mine["winkler_80"] < N["sn_w80"]).sum())
+N["n_mine"] = len(mine)
+earlier = res_cv10[res_cv10.chapter != CHAPTER]
+N["best_earlier_w80"] = float(earlier["winkler_80"].min())
+N["best_earlier_w80_it"] = earlier.sort_values("winkler_80").iloc[0]["iteration"]
+N["best_earlier_w80_ch"] = earlier.sort_values("winkler_80").iloc[0]["chapter"]
+N["lgbm_vs_earlier_pct"] = 100 * (1 - N["best_w80"] / N["best_earlier_w80"])
+N["lgbm_width_vs_arima"] = 100 * (1 - get("v6-lgbm-quantile", "mean_width_80") / get("v2-sarima-200-011-normal", "mean_width_80"))
+N["lgbm_cov_dir"] = "below" if get("v6-lgbm-quantile", "coverage_80") < 0.8 else "above"
+N["mae_book_best"] = float(tracking.latest_runs(CV10).filter(pl.col("chapter") != CHAPTER)["mae"].min())
+N["lgbm_mae_rank"] = "lower than" if N["lgbm_mae"] < N["mae_book_best"] else "not lower than"
+N["single_v4_w80"] = float(res_single[res_single.iteration == "v4-sn-weekly-empirical-by-halfhour"]["winkler_80"].iloc[0])
+N["single_best_w80"] = float(res_single.iloc[0]["winkler_80"])
+```
+
+- **Lowest Winkler score: `{python} N['best_w80_it']`** (`{python} N['best_w80_ch']`), `{python} f"{N['best_w80']:.3f}"` at 80%. The lowest of any earlier chapter is `{python} N['best_earlier_w80_it']` (`{python} N['best_earlier_w80_ch']`), `{python} f"{N['best_earlier_w80']:.3f}"`: `{python} f"{N['lgbm_vs_earlier_pct']:.0f}"`% lower. The same run also has the lowest 95% Winkler score (`{python} N['best_w95_it']`) and the lowest `pinball_q5` (`{python} N['best_pin_it']`).
+- **The LightGBM quantile interval wins on sharpness, not on coverage.** Its mean 80% width is `{python} f"{N['lgbm_width_vs_arima']:.0f}"`% smaller than ARIMA's, while its 80% coverage is `{python} f"{N['v6-lgbm-quantile:coverage_80']:.3f}"`, `{python} N['lgbm_cov_dir']` nominal (whether that is more than noise is checked below). The Winkler score accepts that trade here: what the narrower intervals save in width outweighs the penalties for the extra misses.
+- **Time of day matters more than the model.** Rescaling the ETS interval by half hour (v5) lowers its 80% Winkler score from `{python} f"{N['v1-ets-ana-normal:winkler_80']:.3f}"` to `{python} f"{N['v5-ets-ana-rescaled-by-halfhour:winkler_80']:.3f}"` with the same point forecast. For the weekly seasonal naive, per-half-hour quantiles (v4) give `{python} f"{N['v4-sn-weekly-empirical-by-halfhour:winkler_80']:.3f}"` against `{python} f"{N['v3-sn-weekly-empirical-pooled:winkler_80']:.3f}"` pooled, with the same point forecast and the same errors. The paired checks below show both gaps are far outside the noise.
+- **Model-based ETS and ARIMA reproduce chapters 04 and 05.** v1's 80% coverage `{python} N['ets_repro']` chapter 04's run and v2's `{python} N['arima_repro']` chapter 05's. They sit in the middle of the table: their point forecasts are good (MAE `{python} f"{N['v1-ets-ana-normal:mae']:.3f}"` and `{python} f"{N['v2-sarima-200-011-normal:mae']:.3f}"`), their intervals are not shaped like the errors.
+- **95% intervals under-cover almost everywhere.** `{python} N['n_under95']` of the `{python} N['n_rows_table']` rows have 95% coverage below 0.95; this chapter's variants range from `{python} f"{N['mine_cov95_min']:.3f}"` to `{python} f"{N['mine_cov95_max']:.3f}"`. A hypothesis, not tested here: the spikes in use are larger than a Gaussian tail allows, and too rare for 16 weeks of data to pin down the 2.5% tails.
+- **A point-forecast side effect.** The median of the quantile models has MAE `{python} f"{N['lgbm_mae']:.3f}"`, `{python} N['lgbm_mae_rank']` the best MAE logged by any earlier chapter (`{python} f"{N['mae_book_best']:.3f}"`). The paired check against ARIMA is below.
+- **Single day.** On `single-h48` the lowest 80% Winkler score belongs to `{python} N['single_best_w80_it']` (`{python} f"{N['single_best_w80']:.3f}"`), `{python} N['single_same']` run as on 10 windows. The per-half-hour empirical interval scores `{python} f"{N['single_v4_w80']:.3f}"` there. One day of 48 points moves coverage in steps of 0.021: use the 10-window table.
+
+### Is the coverage different from nominal?
+
+Two standard errors for each coverage: one that treats each window as a unit (coverage of each of the 10 days, sd over $\sqrt{10}$) and the binomial one that assumes 480 independent half hours. The verdict uses the larger of the two.
+
+```{python}
+#| label: tbl-coverage-noise
+#| tbl-cap: "80% and 95% coverage on single-h48-cv10 with two standard errors: over the 10 windows (sd/sqrt(10)) and binomial over 480 independent points. design_effect_80 is the ratio of the two variances for the 80% interval. Verdict: 'below nominal' or 'above nominal' when the gap exceeds two of the larger standard error, otherwise 'consistent with nominal'."
+#| output: asis
+def cov_noise(f, lv):
+    pw = per_window(f)[f"cov_{lv}"].to_numpy()
+    p, nom = pw.mean(), lv / 100
+    se_w = pw.std(ddof=1) / np.sqrt(len(pw))
+    se_b = np.sqrt(nom * (1 - nom) / f.height)
+    se = max(se_w, se_b)  # the larger of the two: neither captures every kind of dependence
+    v = "consistent with nominal" if abs(p - nom) < 2 * se else ("below nominal" if p < nom else "above nominal")
+    return p, se_w, se_b, v
+
+
+noise_rows = []
+for col in COLS:
+    p80, sw80, sb80, v80 = cov_noise(ff_cv[col], 80)
+    p95, sw95, sb95, v95 = cov_noise(ff_cv[col], 95)
+    noise_rows.append(dict(variant=LABEL[col], coverage_80=p80, se_window_80=sw80, se_binomial_80=sb80,
+                           design_effect_80=(sw80 / sb80) ** 2, verdict_80=v80, coverage_95=p95, se_window_95=sw95, verdict_95=v95))
+cov_tab = pd.DataFrame(noise_rows)
+print(cov_tab.to_markdown(index=False, floatfmt=".3f"))
+CT = cov_tab.set_index("variant")
+N["deff_min"], N["deff_max"] = float(cov_tab["design_effect_80"].min()), float(cov_tab["design_effect_80"].max())
+N["n_eff_min"], N["n_eff_max"] = N["n_points"] / N["deff_max"], N["n_points"] / N["deff_min"]
+N["se_w_min"], N["se_w_max"] = float(cov_tab["se_window_80"].min()), float(cov_tab["se_window_80"].max())
+N["n_cons80"] = int((cov_tab["verdict_80"] == "consistent with nominal").sum())
+N["n_cons95"] = int((cov_tab["verdict_95"] == "consistent with nominal").sum())
+N["below95_txt"] = ", ".join(cov_tab.loc[cov_tab["verdict_95"] == "below nominal", "variant"]) or "none"
+N["below80_txt"] = ", ".join(cov_tab.loc[cov_tab["verdict_80"] == "below nominal", "variant"]) or "none"
+N["deff_lt1"] = ", ".join(cov_tab.loc[cov_tab["design_effect_80"] < 1, "variant"]) or "none"
+N["deff_gt1"] = ", ".join(cov_tab.loc[cov_tab["design_effect_80"] >= 1, "variant"]) or "none"
+N["lgbm_cov_v"] = CT.loc["v6-lgbm-quantile", "verdict_80"]
+```
+
+- **The window standard error is not always larger than the binomial one.** The design effect ranges from `{python} f"{N['deff_min']:.2f}"` to `{python} f"{N['deff_max']:.2f}"`. Below 1 (`{python} N['deff_lt1']`): every day has a similar coverage, as expected when the misses fall at the same clock times every day, a pattern the window standard error cannot see. At or above 1 (`{python} N['deff_gt1']`): some days are missed much more than others, and the effective sample is as small as `{python} f"{N['n_eff_min']:.0f}"` of the 480 points.
+- **80% coverage**: `{python} N['n_cons80']` of 6 variants are consistent with 80% at two standard errors; below nominal: `{python} N['below80_txt']`. The LightGBM quantiles' `{python} f"{N['v6-lgbm-quantile:coverage_80']:.3f}"` is `{python} N['lgbm_cov_v']`: its coverage varies a lot from day to day, so 10 days cannot settle whether it under-covers.
+- **95% coverage**: `{python} N['n_cons95']` of 6 are consistent with 95%; below nominal: `{python} N['below95_txt']`. This is the clearest calibration failure in the chapter, and it holds for both Gaussian and quantile-regression intervals.
+- Being "consistent with nominal" overall says nothing about the time of day: the constant-width methods pass at 80% while covering `{python} f"{N['mb_cov_busy_min']:.2f}"` to `{python} f"{N['mb_cov_busy_max']:.2f}"` in the busy half hours.
+
+### Paired comparisons of interval scores
+
+For the score differences we use the same paired idea as the earlier chapters: per-window score of A minus per-window score of B, mean over the 10 windows, standard error $\text{sd}/\sqrt{10}$, and $|t| \ge 2$ as the threshold. MAE comparisons use `tsf.evaluation.paired_compare`.
+
+```{python}
+#| label: tbl-paired
+#| tbl-cap: "Paired per-window differences on single-h48-cv10 (A minus B; negative favours A). t is the mean difference over its standard error; 'A wins' counts the windows where A has the lower score."
+#| output: asis
+def ref_frame(chapter, iteration):
+    rid = res_cv10[(res_cv10.chapter == chapter) & (res_cv10.iteration == iteration)]["run_id"].iloc[0]
+    return tracking.load_forecasts(rid)
+
+
+FR = {LABEL[c]: ff_cv[c] for c in COLS}
+FR["SN weekly normal (03)"] = ref_frame("03-baselines", "v2-weekly-s336")
+for r in best_per_ch.iter_rows(named=True):
+    FR.setdefault(f"{r['model']} {r['iteration']} ({r['chapter'][:2]})", ref_frame(r["chapter"], r["iteration"]))
+
+
+def paired_metric(a, b, metric):
+    wa, wb = per_window(FR[a]), per_window(FR[b])
+    j = wa.join(wb, on="cutoff", suffix="_b")
+    d = (j[metric] - j[f"{metric}_b"]).to_numpy()
+    se = d.std(ddof=1) / np.sqrt(len(d))
+    t = d.mean() / se
+    return dict(A=a, B=b, metric=metric, mean_diff=d.mean(), se=se, t=t, A_wins=int((d < 0).sum()), n=len(d),
+                verdict="not distinguishable" if abs(t) < 2 else ("A better" if t < 0 else "B better"))
+
+
+best_mine = mine.sort_values("winkler_80").index[0]
+N["best_mine"] = best_mine
+PAIRS = [(best_mine, "v1-ets-ana-normal", "wink_80"), (best_mine, "v2-sarima-200-011-normal", "wink_80"),
+         (best_mine, "SN weekly normal (03)", "wink_80"),
+         ("v4-sn-weekly-empirical-by-halfhour", "v3-sn-weekly-empirical-pooled", "wink_80"),
+         ("v5-ets-ana-rescaled-by-halfhour", "v1-ets-ana-normal", "wink_80"),
+         ("v6-lgbm-quantile", "v2-sarima-200-011-normal", "wink_80"),
+         ("v6-lgbm-quantile", "v2-sarima-200-011-normal", "pinball_q5"),
+         ("v5-ets-ana-rescaled-by-halfhour", "v1-ets-ana-normal", "wink_95"),
+         ("v6-lgbm-quantile", "v2-sarima-200-011-normal", "wink_95")]
+PAIRS = [p for p in dict.fromkeys(PAIRS) if p[0] != p[1]]
+ptab = pd.DataFrame([paired_metric(a, b, m) for a, b, m in PAIRS])
+mae_lgbm_arima = paired_compare(FR["v6-lgbm-quantile"], FR["v2-sarima-200-011-normal"])
+mae_lgbm_ets = paired_compare(FR["v6-lgbm-quantile"], FR["v1-ets-ana-normal"])
+for nm, pc in [("v2-sarima-200-011-normal", mae_lgbm_arima), ("v1-ets-ana-normal", mae_lgbm_ets)]:
+    ptab.loc[len(ptab)] = dict(A="v6-lgbm-quantile", B=nm, metric="mae (paired_compare)", mean_diff=pc["mean_diff"],
+                               se=pc["se"], t=pc["t"], A_wins=pc["a_wins"], n=pc["n"],
+                               verdict={"a better": "A better", "b better": "B better"}.get(pc["verdict"], pc["verdict"]))
+print(ptab.to_markdown(index=False, floatfmt=".4f"))
+
+
+def pv(a, b, m):
+    row = ptab[(ptab.A == a) & (ptab.B == b) & (ptab.metric == m)].iloc[0]
+    return dict(diff=float(row["mean_diff"]), t=float(row["t"]), v=row["verdict"], wins=int(row["A_wins"]))
+
+
+N["p_best_ets"] = pv(best_mine, "v1-ets-ana-normal", "wink_80") if best_mine != "v1-ets-ana-normal" else None
+N["p_best_arima"] = pv(best_mine, "v2-sarima-200-011-normal", "wink_80") if best_mine != "v2-sarima-200-011-normal" else None
+N["p_best_sn"] = pv(best_mine, "SN weekly normal (03)", "wink_80")
+N["p_hh_pooled"] = pv("v4-sn-weekly-empirical-by-halfhour", "v3-sn-weekly-empirical-pooled", "wink_80")
+N["p_resc"] = pv("v5-ets-ana-rescaled-by-halfhour", "v1-ets-ana-normal", "wink_80")
+N["p_resc95"] = pv("v5-ets-ana-rescaled-by-halfhour", "v1-ets-ana-normal", "wink_95")
+N["p_lgbm_arima"] = pv("v6-lgbm-quantile", "v2-sarima-200-011-normal", "wink_80")
+N["p_lgbm_arima95"] = pv("v6-lgbm-quantile", "v2-sarima-200-011-normal", "wink_95")
+N["p_lgbm_arima_pin"] = pv("v6-lgbm-quantile", "v2-sarima-200-011-normal", "pinball_q5")
+N["p_lgbm_arima_mae"] = pv("v6-lgbm-quantile", "v2-sarima-200-011-normal", "mae (paired_compare)")
+N["p_lgbm_ets_mae"] = pv("v6-lgbm-quantile", "v1-ets-ana-normal", "mae (paired_compare)")
+```
+
+- **Quantile regression against the model-based intervals**: 80% Winkler `{python} f"{N['p_lgbm_arima']['diff']:+.3f}"` against ARIMA (|t| = `{python} f"{abs(N['p_lgbm_arima']['t']):.1f}"`, better in `{python} N['p_lgbm_arima']['wins']` of 10 windows): `{python} N['p_lgbm_arima']['v']`. At 95%: `{python} f"{N['p_lgbm_arima95']['diff']:+.3f}"`, |t| = `{python} f"{abs(N['p_lgbm_arima95']['t']):.1f}"`, `{python} N['p_lgbm_arima95']['v']`. On `pinball_q5`: |t| = `{python} f"{abs(N['p_lgbm_arima_pin']['t']):.1f}"`, `{python} N['p_lgbm_arima_pin']['v']`.
+- **Time of day, same point forecast**: v5 against v1, |t| = `{python} f"{abs(N['p_resc']['t']):.1f}"` at 80% (`{python} N['p_resc']['v']`) and `{python} f"{abs(N['p_resc95']['t']):.1f}"` at 95% (`{python} N['p_resc95']['v']`); v4 against v3, |t| = `{python} f"{abs(N['p_hh_pooled']['t']):.1f}"` (`{python} N['p_hh_pooled']['v']`). These are the comparisons that isolate the effect of shaping the interval by time of day.
+- **Point accuracy of the quantile median**: against ARIMA, MAE difference `{python} f"{N['p_lgbm_arima_mae']['diff']:+.4f}"` kWh, |t| = `{python} f"{abs(N['p_lgbm_arima_mae']['t']):.2f}"`, lower in `{python} N['p_lgbm_arima_mae']['wins']` of 10 windows: `{python} N['p_lgbm_arima_mae']['v']`. Against ETS: |t| = `{python} f"{abs(N['p_lgbm_ets_mae']['t']):.1f}"`, `{python} N['p_lgbm_ets_mae']['v']`. The median is the MAE-optimal forecast, so this is a fair point comparison, but one LightGBM configuration on 10 windows is not enough to call it the best point model of the book.
+- The LightGBM settings were fixed before testing and only one configuration was run, so its rank is not the result of a search over these windows. The references from chapters 03 to 07 were chosen here as the best of each chapter on the same windows, which flatters them, not this chapter's runs.
+
+```{python}
+#| label: takeaway-checks
+#| include: false
+# The takeaways rely on these directions; fail loudly if a re-render changes them.
+assert N["best_w80_it"] == "v6-lgbm-quantile" and N["best_pin_it"] == "v6-lgbm-quantile"
+assert N["p_resc"]["v"] == "A better" and N["p_hh_pooled"]["v"] == "A better"
+assert N["p_lgbm_arima"]["v"] == "A better"
+assert N["n_cons95"] < 6
+assert N["lgbm_width_vs_arima"] > 0
+assert N["mb_cov_busy_max"] < 0.7  # "cover only ... of the busy half hours"
+```
+
+## Takeaways
+
+- **Shape the interval by time of day.** This household's errors are `{python} f"{N['busy_ae_ratio']:.0f}"` times larger in its busy half hours than at night. Constant-width intervals (ETS, ARIMA, seasonal naive) cover only `{python} f"{N['mb_cov_busy_min']:.2f}"` to `{python} f"{N['mb_cov_busy_max']:.2f}"` of the busy half hours at 80% while covering the quiet ones almost always, and their overall coverage hides it.
+- **The cheapest fix is a large one.** Rescaling the ETS interval by the residual spread per half hour cuts its 80% Winkler score from `{python} f"{N['v1-ets-ana-normal:winkler_80']:.3f}"` to `{python} f"{N['v5-ets-ana-rescaled-by-halfhour:winkler_80']:.3f}"` (|t| = `{python} f"{abs(N['p_resc']['t']):.1f}"`); per-half-hour empirical quantiles do the same for the seasonal naive (|t| = `{python} f"{abs(N['p_hh_pooled']['t']):.1f}"`). Neither needs a new model.
+- **Quantile regression gave the best intervals here.** LightGBM quantiles reach an 80% Winkler score of `{python} f"{N['v6-lgbm-quantile:winkler_80']:.3f}"`, `{python} f"{N['lgbm_vs_earlier_pct']:.0f}"`% below the best interval logged by chapters 03 to 07, with `{python} f"{N['lgbm_width_vs_arima']:.0f}"`% narrower intervals than ARIMA. The price is coverage: `{python} f"{N['v6-lgbm-quantile:coverage_80']:.3f}"` at 80% (`{python} N['lgbm_cov_v']` on 10 days) and too low at 95%. They need features that are observed for the whole day ahead (lags of 48 or more): with recursive short lags the late-day intervals were `{python} f"{N['rec_w_short_late'] / N['rec_w_long_late']:.1f}"` times wider.
+- **95% intervals are too narrow for every method.** `{python} N['n_under95']` of `{python} N['n_rows_table']` runs in the comparison table cover less than 95%. Treat the top of a 95% interval on this household as optimistic, whatever the method.
+- **Coverage on 10 days is a blunt instrument.** Its standard error is `{python} f"{N['se_w_min']:.3f}"` to `{python} f"{N['se_w_max']:.3f}"` over windows, the effective sample can drop to about `{python} f"{N['n_eff_min']:.0f}"` points, and a pass can hide systematic misses at the peaks. Use the Winkler or pinball score to rank, and coverage by time of day to diagnose.
+- **When to use what.** Need intervals from a model you already run: rescale its interval by time of day and clip at zero. Need the sharpest calibrated intervals and have a few months of history: quantile regression with day-ahead features. Model-based Gaussian intervals are a quick first answer, not a good one, for skewed, time-of-day dependent load.
+
+## Exercises
+
+1. Add a 99% interval to v4 and v6. How close to 99% does each get, and how many test points does a 1% tail rest on?
+2. Replace the per-half-hour empirical quantiles of v4 with quantiles per half hour **and** weekday or weekend. Does the extra split help, or do the smaller samples hurt?
+3. Rescale the ARIMA interval by half hour as v5 does for ETS. Does it overtake the LightGBM quantiles on `winkler_80`?
+4. Compute an exact CRPS for the Gaussian intervals of v1 and v2 (the closed form for a normal distribution) and compare it with $2	imes$`pinball_q5`. How coarse is the five-quantile approximation?
+5. Fit the LightGBM quantile models on the log1p scale (chapter 10) and transform the quantiles back. Quantiles survive a monotone transform; does the calibration improve?
+6. Chapter 18 calibrates intervals with conformal prediction. Predict which of this chapter's variants it will improve most, then check.
+
+## Further reading
+
+- Hyndman & Athanasopoulos, [*Forecasting: Principles and Practice* (3rd ed.), Section 5.5, Distributional forecasts and prediction intervals](https://otexts.com/fpp3/prediction-intervals.html), and [Section 5.9 on evaluating distributional forecast accuracy](https://otexts.com/fpp3/distaccuracy.html).
+- Gneiting & Raftery (2007), *Strictly proper scoring rules, prediction, and estimation*, Journal of the American Statistical Association: Winkler, pinball and CRPS as proper scores.
+- Koenker & Bassett (1978), *Regression quantiles*, Econometrica: the origin of quantile regression.
+- Chernozhukov, Fernández-Val & Galichon (2010), *Quantile and probability curves without crossing*, Econometrica: the rearrangement used here.
+- Hong et al. (2016), *Probabilistic energy forecasting: Global Energy Forecasting Competition 2014 and beyond*, International Journal of Forecasting: pinball loss as the standard score for load forecasting.
+- Winkler (1972), *A decision-theoretic approach to interval estimation*, Journal of the American Statistical Association.

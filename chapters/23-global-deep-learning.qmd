@@ -1,0 +1,555 @@
+---
+title: "Global deep learning: one network for many households"
+---
+
+## Why this chapter
+
+- Chapters 20 to 22 trained neural networks on **one household**. This chapter trains **one network on all 34 households** of the block 7 panel and asks whether it beats the local models of chapter 15, household by household.
+- Deep forecasting models are almost always used **globally**. The reason is data: a network with tens of thousands of weights needs many training examples, and one household offers far fewer than a panel does (numbers below).
+- Chapter 16 made the same local-versus-global comparison with gradient boosting. Here the global model is a neural network: NHITS and an LSTM from [`neuralforecast`](https://nixtlaverse.nixtla.io/neuralforecast/).
+- New topics: **scaling per series** when households differ by a factor of more than 20, what the network knows about **which household** it is forecasting, how training **batches mix windows from many series**, and **cold start**: forecasting a household the network never saw.
+- Protocol `block7-h48`, as in chapters 15 and 16: one forecast origin, the next 48 half hours, every household scored, so every result here can be paired with a local result on the same household.
+
+```{python}
+#| label: setup
+import logging
+import time
+import warnings
+from datetime import timedelta
+
+import numpy as np
+import pandas as pd
+import plotly.express as px
+import plotly.graph_objects as go
+import polars as pl
+import torch
+from neuralforecast import NeuralForecast
+from neuralforecast.losses.pytorch import MAE
+from neuralforecast.models import LSTM, NHITS
+
+from tsf import config, tracking
+from tsf.cvrun import CVVariant, run_variants
+from tsf.data import load_panel
+from tsf.evaluation import paired_compare, score_by_series
+from tsf.plotting import setup_plotly
+torch.set_num_threads(config.TORCH_THREADS)  # fixed thread count: repeatable numbers between renders
+
+warnings.filterwarnings("ignore")
+for name in ("pytorch_lightning", "lightning.pytorch", "lightning_fabric"):
+    logging.getLogger(name).setLevel(logging.ERROR)
+setup_plotly()
+CHAPTER = "23-global-deep-learning"
+PROTOCOL = "block7-h48"
+CFG = config.PROTOCOLS[PROTOCOL]
+KEYS = ["unique_id", "ds", "cutoff"]
+N = {}  # numbers quoted in the text
+panel = load_panel()
+IDS = sorted(panel["unique_id"].unique().to_list())
+N["n_series"] = len(IDS)
+N["n_obs"] = f"{panel.height:,}"
+```
+
+## Intuition
+
+- A **local** model (chapter 15) is a tailor who cuts one suit per customer from that customer's measurements. A **global** model is a pattern maker who studies thousands of customers and learns how bodies vary, then adjusts one pattern to each new customer.
+- For a neural network the global route is close to mandatory. A network learns by seeing many input-output examples. One household's history gives one set of examples; 34 households give 34 times more, of daily rhythms that are similar in shape but different in level and timing.
+- The network does not learn "household MAC000193 cooks at 10:30". It learns a mapping **from a recent window of readings to the next day**. Whatever is specific to a household must be visible in its recent window (or given as an extra feature).
+- That same property gives **cold start** for free: a household the network never saw can be forecast as soon as it has one input window of history, because the mapping does not depend on the identity of the series.
+- The price: one set of weights must serve households of very different size. Without care, the largest households dominate the loss. Scaling every window to a common range is the standard fix.
+
+## The model in depth
+
+### Global training
+
+For households $i = 1, \dots, n$, a global model with input length $L$ and horizon $H$ forecasts
+
+$$\hat{\mathbf y}_{i,t+1:t+H} = s_{i,t} \, f_\theta\!\left(\frac{\mathbf y_{i,t-L+1:t} - m_{i,t}}{s_{i,t}}\right) + m_{i,t}, \qquad \hat\theta = \arg\min_\theta \sum_{i=1}^{n} \sum_{t \in \mathcal T_i} \frac{1}{H}\sum_{h=1}^{H} \left| y_{i,t+h} - \hat y_{i,t+h} \right|$$
+
+- $\mathbf y_{i,t-L+1:t}$ is the input window of household $i$ ending at time $t$ ($L$ half hours), $\hat{\mathbf y}_{i,t+1:t+H}$ the $H = 48$ forecasts.
+- $m_{i,t}$ and $s_{i,t}$ are the location and scale of that input window (for `scaler_type="standard"`, its mean and standard deviation). The network $f_\theta$ only sees scaled values, and its output is scaled back.
+- $\theta$ are the network weights, **one set for all households**; $\mathcal T_i$ is the set of forecast origins available in household $i$'s training data. The loss is the mean absolute error, the same quantity as the book's `mae` metric.
+- A local model would have one $\theta_i$ per household (chapter 15). Here the number of training windows grows with $n$ and the number of weights does not.
+
+### Why scaling matters here
+
+- Mean use per half hour differs by a factor of more than 20 between the smallest and largest household (measured below). With the MAE loss on raw kWh, an error of 10% on a large household costs 20 times more than 10% on a small one, so the gradient follows the large households.
+- `neuralforecast` scales **each window**, not each series: in `scaler_type="standard"` the mean and standard deviation are computed over the $L$ input values of that window only (the horizon is masked out to avoid leakage), and the forecast is mapped back with the same two numbers. This is the `TemporalNorm` in the library source. A household's level can change over the years and every window is still centred.
+- `scaler_type="identity"` switches scaling off. We fit both to measure what it buys on this panel.
+
+### The two networks
+
+- **NHITS** (Challu et al., 2023): a stack of fully connected blocks. Each block max-pools the input window to a coarser resolution, predicts a small number of points and interpolates them to the full 48-step horizon. Early blocks with heavy pooling capture the daily shape, later blocks the detail. Each block subtracts what it explained from the input (a residual, "backcast") before the next block sees it. It forecasts all 48 steps at once.
+- **LSTM**: a recurrent network reads the input window one half hour at a time and updates a hidden state $\mathbf h_t = \text{LSTM}(\mathbf h_{t-1}, z_t)$, where $z_t$ is the scaled reading. In `neuralforecast` 3.x with the default `recurrent=False`, an MLP decoder maps the final hidden states to all 48 outputs at once (no feedback of predictions). Chapter 21 explains the LSTM cell itself.
+
+### Batches across series
+
+- One training step draws `batch_size` households, cuts every complete window of length $L + H$ from their histories, and samples `windows_batch_size` of those windows at random. One gradient step therefore mixes windows from many households and many dates.
+- The total training cost is set by `max_steps` times `windows_batch_size`, not by the number of households. Adding households adds variety to the pool of windows, not steps.
+
+### What the network knows about the household
+
+- Nothing beyond the input window, unless we add features. `unique_id` is used only to group rows into series; it is not an input.
+- Static features (one value per household) can be passed with `stat_exog_list`. The obvious candidate in this dataset is the ACORN socio-demographic group. In this panel it is **constant** (measured below), so it would carry no information.
+- One-hot household identifiers as static features would let the network learn household offsets, but would break cold start (a new household has no trained identifier). We do not use them.
+
+## Assumptions and failure modes
+
+- **Similar dynamics.** Global training assumes households share a forecasting mapping after scaling. A household whose pattern is unlike the others' (night storage heating, say) can be served badly.
+- **Short memory.** The network sees only the last $L$ readings. With $L = 336$ (one week) it can copy last week's shape; anything slower (seasonal level, holidays) is invisible.
+- **Training randomness.** Initial weights, sampled batches and dropout depend on the seed. Two runs with different seeds give different forecasts, so a difference between two networks smaller than the seed-to-seed spread is not a result. We measure that spread.
+- **Fixed training budget.** We stop after a fixed number of steps with no validation set. A larger budget, early stopping or tuning could change the results in either direction.
+- **One test day.** The panel protocol scores one day. Differences are tested across households (paired), which says nothing about day-to-day variation.
+
+## Implementation
+
+- [`NeuralForecast(models, freq)`](https://nixtlaverse.nixtla.io/neuralforecast/core.html) takes a long frame `unique_id, ds, y` (polars is accepted) and fits each model **globally** on all series.
+- `cross_validation(df, n_windows=1, step_size=48, h=48)` holds out the last 48 half hours of every series, fits once on everything before and forecasts the held-out day. With one window, `refit` makes no difference. It returns `unique_id, ds, cutoff, y` and one column per model, the same shape as `statsforecast`, so `tsf.cvrun.run_variants` can time, score and log it.
+- Series of different length are fine: shorter series are padded on the left and windows with missing input are dropped (`available_mask`).
+- Settings we fix explicitly: `accelerator="cpu"` (reproducible, no GPU needed), `random_seed=config.SEED` plus `torch.manual_seed`, `input_size=336`, `loss=MAE()`, `scaler_type`, and a fixed `max_steps`. Lightning's progress bar, logger and checkpoints are switched off.
+- Library defaults worth knowing: NHITS defaults to `scaler_type="identity"` and the LSTM to `"robust"`, so leaving it out gives different scaling for the two models. We set it.
+- The [NHITS](https://nixtlaverse.nixtla.io/neuralforecast/models.nhits.html) and [LSTM](https://nixtlaverse.nixtla.io/neuralforecast/models.lstm.html) pages list every argument.
+
+## Data: how much there is to learn from
+
+```{python}
+#| label: data
+INPUT_SIZE = config.WEEK_LENGTH  # one week of input
+lengths = panel.group_by("unique_id").agg(n=pl.len(), mean_kwh=pl.col("y").mean()).sort("unique_id")
+# training windows per household: every start position with L inputs and H targets before the test day
+lengths = lengths.with_columns(windows=pl.col("n") - CFG["h"] - INPUT_SIZE - CFG["h"] + 1)
+N["n_one_min"] = f"{int(lengths['n'].min()):,}"
+N["n_one_max"] = f"{int(lengths['n'].max()):,}"
+N["win_one_default"] = f"{int(lengths.filter(pl.col('unique_id') == config.DEFAULT_ID)['windows'][0]):,}"
+N["win_total"] = int(lengths["windows"].sum())
+N["win_total_fmt"] = f"{N['win_total']:,}"
+N["scale_ratio"] = float(lengths["mean_kwh"].max() / lengths["mean_kwh"].min())
+assert N["scale_ratio"] > 20  # "more than 20" in the text
+
+acorn = load_panel(columns=["Acorn", "Acorn_grouped"]).group_by("unique_id").agg(
+    pl.col("Acorn").first(), pl.col("Acorn_grouped").first()
+)
+N["acorn_n"] = acorn["Acorn"].n_unique()
+N["acorn_value"] = acorn["Acorn"][0]
+N["acorn_grouped_value"] = acorn["Acorn_grouped"][0]
+```
+
+- The panel has `{python} N['n_series']` households and `{python} N['n_obs']` half-hourly readings. One household has `{python} N['n_one_min']` to `{python} N['n_one_max']` readings.
+- With a one-week input and a one-day target, the default household of chapters 20 to 22 offers `{python} N['win_one_default']` overlapping training windows. The panel offers `{python} N['win_total_fmt']`. Overlapping windows are far from independent, so the real gain in information is smaller than this ratio, but the panel adds households with different timing and levels, which one household cannot provide.
+- Mean use per household differs by a factor of `{python} f"{N['scale_ratio']:.0f}"` (chapter 15 shows the distribution).
+- **Static features:** the panel has `{python} N['acorn_n']` distinct ACORN group (`{python} N['acorn_value']`, "`{python} N['acorn_grouped_value']`"). Every household has the same value, so a static ACORN feature cannot help here and we do not fit it. A panel drawn from several blocks would have several groups (exercise 3).
+
+## Fit on London data
+
+- **Settings shared by all networks**: input of `{python} INPUT_SIZE` half hours (one week), horizon 48, MAE loss, Adam with the library's default learning rate (0.001), `batch_size` = all 34 households per step, CPU, seed `{python} config.SEED`. No validation set and no early stopping: training stops at `max_steps`.
+- **Budget**: the settings were chosen so the whole chapter, including a seed check and a cold-start experiment, trains in a few minutes on a laptop CPU. They were not tuned on the test day.
+- **Iterations**, in the order tried:
+  - `v1-nhits-standard`: NHITS, per-window standard scaling.
+  - `v2-nhits-identity`: the same network without scaling, to measure what scaling buys.
+  - `v3-lstm-standard`: a small LSTM with the same scaling.
+  - `v4-nhits-cold-start`: NHITS as in v1, but every household is forecast by a network that **never saw it** (two folds, below).
+
+```{python}
+#| label: model-factories
+MAX_STEPS_NHITS = 1000
+MAX_STEPS_LSTM = 500
+TRAINER = dict(accelerator="cpu", enable_progress_bar=False, enable_model_summary=False, logger=False,
+               enable_checkpointing=False)
+NHITS_ARGS = dict(h=CFG["h"], input_size=INPUT_SIZE, loss=MAE(), max_steps=MAX_STEPS_NHITS,
+                  mlp_units=[[256, 256]] * 3, n_pool_kernel_size=[8, 4, 1], n_freq_downsample=[24, 4, 1],
+                  batch_size=N["n_series"], windows_batch_size=256)
+LSTM_ARGS = dict(h=CFG["h"], input_size=INPUT_SIZE, loss=MAE(), max_steps=MAX_STEPS_LSTM,
+                 encoder_hidden_size=64, encoder_n_layers=2, decoder_hidden_size=64, decoder_layers=2,
+                 batch_size=N["n_series"], windows_batch_size=128)
+TRAINED = {}  # fitted NeuralForecast objects, kept for the training-curve plot
+
+
+def make_model(kind, alias, scaler, seed=config.SEED):
+    args = NHITS_ARGS if kind == "NHITS" else LSTM_ARGS
+    cls = NHITS if kind == "NHITS" else LSTM
+    return cls(**args, scaler_type=scaler, random_seed=seed, alias=alias, **TRAINER)
+
+
+def global_cv(kind, alias, scaler, seed=config.SEED):
+    """Fit one network on all households and forecast the test day of each (one window)."""
+    def run(cfg):
+        torch.manual_seed(seed)
+        nf = NeuralForecast(models=[make_model(kind, alias, scaler, seed)], freq=config.FREQ)
+        cv = nf.cross_validation(panel, n_windows=cfg["n_windows"], step_size=cfg["step_size"], h=cfg["h"])
+        TRAINED[alias] = nf
+        return cv.select(KEYS + ["y", alias])
+    return run
+
+
+def params_for(kind, scaler, **extra):
+    args = NHITS_ARGS if kind == "NHITS" else LSTM_ARGS
+    keep = {k: (str(v) if isinstance(v, list) else v) for k, v in args.items() if k != "loss"}
+    return {**keep, "loss": "MAE", "scaler_type": scaler, "random_seed": config.SEED, "accelerator": "cpu",
+            "scope": "global, all households", **extra}
+```
+
+NHITS uses three blocks pooling the input by 8, 4 and 1 and predicting 2, 12 and 48 points (48 divided by `n_freq_downsample` 24, 4 and 1), each with two hidden layers of 256 units. The LSTM has two layers of 64 hidden units and a two-layer MLP decoder.
+
+```{python}
+#| label: fit-global
+variants = [
+    CVVariant("NHITS", "NHITS", "v1-nhits-standard", global_cv("NHITS", "NHITS", "standard"),
+              params_for("NHITS", "standard")),
+    CVVariant("NHITS_identity", "NHITS", "v2-nhits-identity", global_cv("NHITS", "NHITS_identity", "identity"),
+              params_for("NHITS", "identity")),
+    CVVariant("LSTM", "LSTM", "v3-lstm-standard", global_cv("LSTM", "LSTM", "standard"),
+              params_for("LSTM", "standard")),
+]
+run_global = run_variants(panel, variants, protocol=PROTOCOL, chapter=CHAPTER, family="deep-learning")
+assert not run_global.failures, run_global.failures
+```
+
+### Cold start: forecasting households the network never saw
+
+We split the households into two folds (alternating in sorted order). A network trained on fold A forecasts the test day of every household in fold B from its last week of readings, and the other way round. Every household thus gets a forecast from a model that never saw any of its data, and the result can be paired with v1 on the same household.
+
+```{python}
+#| label: fit-cold-start
+FOLDS = [IDS[0::2], IDS[1::2]]
+cutoff = panel["ds"].max() - timedelta(minutes=30 * CFG["h"])  # the common forecast origin
+
+
+def cold_start_cv(cfg):
+    parts = []
+    for k, train_ids in enumerate(FOLDS):
+        test_ids = FOLDS[1 - k]
+        torch.manual_seed(config.SEED)
+        nf = NeuralForecast(models=[make_model("NHITS", "NHITS_cold", "standard")], freq=config.FREQ)
+        nf.fit(panel.filter(pl.col("unique_id").is_in(train_ids) & (pl.col("ds") <= cutoff)))
+        hist = panel.filter(pl.col("unique_id").is_in(test_ids) & (pl.col("ds") <= cutoff))
+        parts.append(nf.predict(df=hist))
+    fc = pl.concat(parts).with_columns(pl.lit(cutoff).alias("cutoff"))
+    actual = panel.filter(pl.col("ds") > cutoff).select("unique_id", "ds", "y")
+    return fc.join(actual, on=["unique_id", "ds"], how="inner").select(KEYS + ["y", "NHITS_cold"])
+
+
+run_cold = run_variants(
+    panel,
+    [CVVariant("NHITS_cold", "NHITS", "v4-nhits-cold-start", cold_start_cv,
+               params_for("NHITS", "standard", scope="trained on the other half of the households (2 folds)"))],
+    protocol=PROTOCOL, chapter=CHAPTER, family="deep-learning",
+)
+assert run_cold.cv.height == N["n_series"] * CFG["h"]
+```
+
+- Each fold network is trained on `{python} len(FOLDS[0])` households with the same number of steps as v1, so it sees the same number of windows drawn from half as many households.
+
+### Training time
+
+```{python}
+#| label: fit-seconds
+SECONDS = {**run_global.seconds, **run_cold.seconds}
+N["sec"] = SECONDS
+N["sec_total"] = sum(SECONDS.values())
+N["torch_threads"] = torch.get_num_threads()
+N["windows_seen_nhits"] = MAX_STEPS_NHITS * NHITS_ARGS["windows_batch_size"]
+N["windows_seen_share"] = N["windows_seen_nhits"] / N["win_total"]
+fit_table = pd.DataFrame({"model": list(SECONDS), "seconds": list(SECONDS.values())})
+```
+
+```{python}
+#| label: tbl-fit-seconds
+#| tbl-cap: "Wall-clock seconds to train and forecast each global network on CPU (the cold-start row trains two networks, one per fold)."
+#| output: asis
+print(fit_table.to_markdown(index=False, floatfmt=".1f"))
+```
+
+- All four iterations took `{python} f"{N['sec_total']:.0f}"` seconds on CPU with `{python} N['torch_threads']` PyTorch threads. Timings depend on the machine and on what else is running.
+- NHITS sees `{python} MAX_STEPS_NHITS` steps of `{python} NHITS_ARGS['windows_batch_size']` windows, `{python} f"{N['windows_seen_nhits']:,}"` windows in total, about `{python} f"{100 * N['windows_seen_share']:.0f}"`% of the available training windows. The network does not see every window once; a larger budget might help (exercise 1).
+
+```{python}
+#| label: fig-training-loss
+#| fig-cap: "Training loss (MAE on scaled values for the standard-scaled networks, on kWh for the identity network) by training step, smoothed with a 50-step rolling mean. The identity curve is on a different scale and is not comparable in level; look at whether each curve has flattened by the last step."
+rows = []
+for alias, nf in TRAINED.items():
+    traj = nf.models[0].train_trajectories
+    if traj:
+        d = pd.DataFrame(traj, columns=["step", "loss"])
+        d["loss"] = d["loss"].astype(float).rolling(50, min_periods=1).mean()
+        d["model"] = alias
+        rows.append(d)
+curves = pd.concat(rows)
+fig = px.line(curves, x="step", y="loss", color="model", log_y=True,
+              labels={"step": "Training step", "loss": "Training loss, 50-step mean (log axis)", "model": ""})
+fig.update_layout(height=380, margin=dict(l=40, r=10, t=10, b=40))
+fig
+```
+
+### Seed check: how much does a rerun move the result?
+
+```{python}
+#| label: seed-check
+SEEDS_EXTRA = [1, 2]
+seed_frames = {config.SEED: run_global.cv.select(KEYS + ["y", "NHITS"])}
+for s in SEEDS_EXTRA:
+    seed_frames[s] = global_cv("NHITS", "NHITS", "standard", seed=s)(CFG)  # not logged: a diagnostic
+seed_scores = pd.DataFrame([
+    {"seed": s, **score_by_series(f, ["NHITS"], panel).select(pl.col("mae").mean(), pl.col("mase").mean()).row(0, named=True)}
+    for s, f in seed_frames.items()
+])
+N["seed_mase_min"] = float(seed_scores["mase"].min())
+N["seed_mase_max"] = float(seed_scores["mase"].max())
+N["seed_mase_range"] = N["seed_mase_max"] - N["seed_mase_min"]
+```
+
+```{python}
+#| label: tbl-seed
+#| tbl-cap: "NHITS v1 settings trained with three seeds (block7-h48). Mean MAE (kWh per half hour) and mean MASE over households. Only the seed-42 run is logged."
+#| output: asis
+print(seed_scores.to_markdown(index=False, floatfmt=".4f"))
+```
+
+- Over three seeds, mean MASE ranges from `{python} f"{N['seed_mase_min']:.3f}"` to `{python} f"{N['seed_mase_max']:.3f}"`, a spread of `{python} f"{N['seed_mase_range']:.3f}"`. Differences between networks smaller than this are within training noise, even when the paired test across households passes.
+
+## Diagnostics
+
+```{python}
+#| label: fig-forecasts
+#| fig-cap: "Test-day forecasts of the global NHITS and LSTM and the local ETS(A,N,A) of chapter 15 for the largest and the smallest household, with the two days before (black). Each panel has its own y axis in kWh per half hour."
+ref15 = tracking.latest_runs(PROTOCOL, chapter="15-local-forecasting")
+
+
+def load15(iteration, name):
+    rid = ref15.filter(pl.col("iteration") == iteration)["run_id"][0]
+    return tracking.load_forecasts(rid).rename({"y_hat": name}).select(KEYS + ["y", name])
+
+
+f_ets = load15("v1-ana-s48", "ETS_ANA")
+f_xgb = load15("v1-local-lags-rolling", "LocalXGB")
+f_weekly = load15("v2-weekly-s336", "WeeklySN")
+order = lengths.sort("mean_kwh")["unique_id"].to_list()
+ids_plot = [order[-1], order[0]]
+from plotly.subplots import make_subplots
+
+fig = make_subplots(rows=2, cols=1, subplot_titles=[f"{ids_plot[0]} (largest)", f"{ids_plot[1]} (smallest)"],
+                    vertical_spacing=0.12)
+for row, uid in enumerate(ids_plot, start=1):
+    hist = panel.filter((pl.col("unique_id") == uid) & (pl.col("ds") > cutoff - timedelta(days=2)))
+    fig.add_scatter(x=hist["ds"], y=hist["y"], name="Actual", line=dict(color="black", width=1.3),
+                    showlegend=(row == 1), legendgroup="Actual", row=row, col=1)
+    for k, (frame, col) in enumerate([(run_global.cv, "NHITS"), (run_global.cv, "LSTM"), (f_ets, "ETS_ANA")]):
+        fu = frame.filter(pl.col("unique_id") == uid).sort("ds")
+        fig.add_scatter(x=fu["ds"], y=fu[col], name=col, legendgroup=col, showlegend=(row == 1),
+                        line=dict(width=1.2, color=px.colors.qualitative.Set2[k]), row=row, col=1)
+fig.update_yaxes(title_text="kWh per half hour")
+fig.update_layout(height=620, margin=dict(l=40, r=10, t=30, b=40))
+fig
+```
+
+- Residual autocorrelation tests are not meaningful on 48 points per household, so the diagnostics here are the per-household comparisons below.
+
+## Results
+
+### Averages over households (from MLflow)
+
+```{python}
+#| label: results
+all_runs = tracking.latest_runs(PROTOCOL)
+ch16 = all_runs.filter(pl.col("chapter").str.starts_with("16-") & (pl.col("family") != "baseline"))
+best16 = ch16.sort("mase").head(1) if ch16.height else ch16
+N["has_ch16"] = best16.height == 1
+ref_rows = all_runs.filter(
+    (pl.col("chapter") == "15-local-forecasting")
+    & pl.col("iteration").is_in(["v1-daily-s48", "v2-weekly-s336", "v1-ana-s48", "v1-local-lags-rolling"])
+)
+mine = all_runs.filter(pl.col("chapter") == CHAPTER)
+res = (
+    pl.concat([mine, ref_rows] + ([best16] if N["has_ch16"] else []), how="diagonal_relaxed")
+    .select("chapter", "family", "model", "iteration", "mae", "rmse", "mase", "smape", "fit_seconds")
+    .sort("mase")
+    .to_pandas()
+)
+```
+
+```{python}
+#| label: tbl-results
+#| tbl-cap: "Global networks of this chapter next to the local models of chapter 15 (and the best non-baseline run of chapter 16 if it has been logged), block7-h48, one test day, sorted by mean MASE. mae and rmse are kWh per half hour, plain means over the 34 households; fit_seconds is wall-clock time for all households."
+#| output: asis
+print(res.astype(object).where(res.notna(), None).to_markdown(index=False, floatfmt=".3f", missingval="-"))
+```
+
+- The reference rows were each fitted per household in chapter 15: daily and weekly seasonal naive (the `03-baselines` rules applied to every household), ETS(A,N,A) (the chapter 04 model) and local XGBoost. ARIMA was not fitted on the panel. ETS(A,N,A) was the best local model in chapter 15, chosen on the same test day, which flatters it slightly.
+- `{python} "The best non-baseline run of chapter 16 is included." if N['has_ch16'] else "Chapter 16 had no logged runs when this chapter was built, so the global boosting comparison is skipped; it appears automatically once chapter 16 is logged."`
+
+### Per household: paired comparisons
+
+Every model is scored on the same 34 households, so we compare two models household by household with `paired_compare(..., by="unique_id")`: the mean of the per-household MAE difference (first minus second, negative favours the first), its standard error ($\text{sd}/\sqrt{34}$), $t$ = mean / standard error, and on how many households the first model wins. Within one household MASE is MAE divided by a constant, so a win in MAE is a win in MASE.
+
+```{python}
+#| label: paired
+FR = {
+    "NHITS": (run_global.cv, "NHITS"),
+    "NHITS_identity": (run_global.cv, "NHITS_identity"),
+    "LSTM": (run_global.cv, "LSTM"),
+    "NHITS_cold": (run_cold.cv, "NHITS_cold"),
+    "ETS_ANA": (f_ets, "ETS_ANA"),
+    "LocalXGB": (f_xgb, "LocalXGB"),
+    "WeeklySN": (f_weekly, "WeeklySN"),
+}
+if N["has_ch16"]:
+    f16 = tracking.load_forecasts(best16["run_id"][0]).rename({"y_hat": "Global16"}).select(KEYS + ["y", "Global16"])
+    FR["Global16"] = (f16, "Global16")
+    N["ch16_label"] = f"{best16['model'][0]} {best16['iteration'][0]}"
+
+PAIRS = [("NHITS", "ETS_ANA"), ("NHITS", "LocalXGB"), ("NHITS", "WeeklySN"), ("LSTM", "ETS_ANA"),
+         ("LSTM", "WeeklySN"), ("NHITS", "LSTM"), ("NHITS", "NHITS_identity"), ("NHITS_cold", "NHITS"),
+         ("NHITS_cold", "ETS_ANA")]
+if N["has_ch16"]:
+    PAIRS += [("NHITS", "Global16")]
+P = {}
+for a, b in PAIRS:
+    P[(a, b)] = paired_compare(FR[a][0], FR[b][0], FR[a][1], FR[b][1], by="unique_id")
+paired_tab = pd.DataFrame([{"comparison": f"{a} - {b}", **v} for (a, b), v in P.items()])
+assert (paired_tab["n"] == N["n_series"]).all()
+
+
+def verdict(a, b):
+    v = P[(a, b)]["verdict"]
+    return {"a better": f"{a} better", "b better": f"{b} better"}.get(v, "not distinguishable")
+
+
+N["v"] = {k: verdict(*k) for k in P}
+```
+
+```{python}
+#| label: tbl-paired
+#| tbl-cap: "Paired comparisons over the 34 households (block7-h48, one test day). mean_diff is the mean per-household MAE difference in kWh per half hour (first minus second; negative favours the first), se its standard error, t = mean_diff / se, a_wins the number of households where the first model has the lower MAE. verdict needs |t| >= 2."
+#| output: asis
+print(paired_tab.to_markdown(index=False, floatfmt=".4f"))
+```
+
+### Wins per household
+
+```{python}
+#| label: wins
+per = None
+for name, (frame, col) in FR.items():
+    s = score_by_series(frame, [col], panel).select("unique_id", pl.col("mase").alias(name))
+    per = s if per is None else per.join(s, on="unique_id")
+assert per.height == N["n_series"]
+COMPARE = ["NHITS", "LSTM", "ETS_ANA", "LocalXGB", "WeeklySN"] + (["Global16"] if N["has_ch16"] else [])
+winner = per.select(pl.concat_list(COMPARE).list.arg_min().alias("i"))["i"].to_list()
+wins = pd.Series([COMPARE[i] for i in winner]).value_counts().reindex(COMPARE, fill_value=0)
+N["wins"] = {k: int(v) for k, v in wins.items()}
+N["wins_global"] = N["wins"]["NHITS"] + N["wins"]["LSTM"] + N["wins"].get("Global16", 0)
+N["mean_mase"] = {m: float(per[m].mean()) for m in FR}
+N["median_mase"] = {m: float(per[m].median()) for m in FR}
+N["best_mean"] = min(COMPARE, key=lambda m: N["mean_mase"][m])
+win_tab = pd.DataFrame({"households won": wins,
+                        "mean MASE": [N["mean_mase"][m] for m in COMPARE],
+                        "median MASE": [N["median_mase"][m] for m in COMPARE]})
+```
+
+```{python}
+#| label: tbl-wins
+#| tbl-cap: "Number of households (out of 34) on which each model has the lowest MASE, with the mean and median MASE over households. One test day per household: a win by a small margin is weak evidence."
+#| output: asis
+print(win_tab.to_markdown(floatfmt=".3f"))
+```
+
+```{python}
+#| label: fig-scatter
+#| fig-cap: "Per-household MASE of the global NHITS (y) against the local ETS(A,N,A) of chapter 15 (x). Points below the diagonal are households where the global network is better. Hover shows the household."
+d = per.join(lengths.select("unique_id", "mean_kwh"), on="unique_id").to_pandas()
+lim = float(max(d["NHITS"].max(), d["ETS_ANA"].max())) * 1.05
+fig = px.scatter(d, x="ETS_ANA", y="NHITS", size="mean_kwh", hover_data=["unique_id", "mean_kwh"],
+                 labels={"ETS_ANA": "Local ETS(A,N,A) MASE", "NHITS": "Global NHITS MASE", "mean_kwh": "Mean kWh"})
+fig.add_shape(type="line", x0=0, y0=0, x1=lim, y1=lim, line=dict(dash="dot", color="grey"))
+fig.update_xaxes(range=[0, lim])
+fig.update_yaxes(range=[0, lim])
+fig.update_layout(height=450, margin=dict(l=40, r=10, t=10, b=40))
+fig
+```
+
+### Does scaling matter more for small households?
+
+```{python}
+#| label: scaling-by-size
+sizes = lengths.sort("mean_kwh")["unique_id"].to_list()
+half = len(sizes) // 2
+small, large = sizes[:half], sizes[half:]
+dd = per.with_columns(diff=pl.col("NHITS_identity") - pl.col("NHITS"))
+N["id_diff_small"] = float(dd.filter(pl.col("unique_id").is_in(small))["diff"].mean())
+N["id_diff_large"] = float(dd.filter(pl.col("unique_id").is_in(large))["diff"].mean())
+N["id_small_dir"] = "larger" if N["id_diff_small"] > N["id_diff_large"] else "smaller"
+```
+
+- Mean MASE difference, no scaling minus standard scaling: `{python} f"{N['id_diff_small']:+.3f}"` on the `{python} half` smallest households and `{python} f"{N['id_diff_large']:+.3f}"` on the `{python} len(large)` largest (positive means scaling helps). The effect of scaling is `{python} N['id_small_dir']` on the small households. This is a split of one test day into two groups of 17, not a test.
+
+### Reading the results
+
+```{python}
+#| label: numbers
+def pv(a, b, key):
+    return P[(a, b)][key]
+
+
+N["nhits_vs_ets"] = N["v"][("NHITS", "ETS_ANA")]
+N["nhits_ets_dir"] = "lower" if N["mean_mase"]["NHITS"] < N["mean_mase"]["ETS_ANA"] else "higher"
+N["lstm_ets_dir"] = "lower" if N["mean_mase"]["LSTM"] < N["mean_mase"]["ETS_ANA"] else "higher"
+N["cold_dir"] = "lower" if N["mean_mase"]["NHITS_cold"] < N["mean_mase"]["NHITS"] else "higher"
+N["cold_gap"] = abs(N["mean_mase"]["NHITS_cold"] - N["mean_mase"]["NHITS"])
+N["cold_within_seed"] = N["cold_gap"] <= N["seed_mase_range"]
+N["id_gap"] = N["mean_mase"]["NHITS_identity"] - N["mean_mase"]["NHITS"]
+N["id_dir"] = "worse" if N["id_gap"] > 0 else "better"
+N["id_within_seed"] = abs(N["id_gap"]) <= N["seed_mase_range"]
+N["nhits_ets_within_seed"] = abs(N["mean_mase"]["NHITS"] - N["mean_mase"]["ETS_ANA"]) <= N["seed_mase_range"]
+N["global_sec"] = SECONDS["NHITS"]
+N["ets_sec"] = float(ref_rows.filter(pl.col("iteration") == "v1-ana-s48")["fit_seconds"][0])
+N["xgb_sec"] = float(ref_rows.filter(pl.col("iteration") == "v1-local-lags-rolling")["fit_seconds"][0])
+N["cost_ratio"] = N["global_sec"] / N["ets_sec"]
+N["y_max"] = float(panel["y"].max())
+# paired MASE difference NHITS - ETS (per household), next to the MAE-based paired_compare
+dm = (per["NHITS"] - per["ETS_ANA"]).to_numpy()
+N["mase_diff"] = float(dm.mean())
+N["mase_t"] = float(dm.mean() / (dm.std(ddof=1) / np.sqrt(len(dm))))
+N["mase_verdict"] = "not distinguishable" if abs(N["mase_t"]) < 2 else ("NHITS better" if N["mase_t"] < 0 else "ETS_ANA better")
+N["mae_dir"] = "higher" if pv("NHITS", "ETS_ANA", "mean_diff") > 0 else "lower"
+N["comp_word"] = {"not distinguishable": "indistinguishable from", "NHITS better": "better than",
+                  "ETS_ANA better": "worse than"}[N["nhits_vs_ets"]]
+N["cold_ets_word"] = {"not distinguishable": "as accurate as, on this evidence,", "NHITS_cold better": "better than",
+                      "ETS_ANA better": "worse than"}[N["v"][("NHITS_cold", "ETS_ANA")]]
+N["id_word"] = ("a small gain" if N["id_gap"] > 0 else "no gain")
+assert N["mean_mase"]["NHITS"] < N["mean_mase"]["WeeklySN"] and N["mean_mase"]["LSTM"] < N["mean_mase"]["WeeklySN"]
+assert N["v"][("NHITS", "WeeklySN")] == "NHITS better"  # takeaway 2
+```
+
+- **Global NHITS against local ETS(A,N,A)**: mean MASE `{python} f"{N['mean_mase']['NHITS']:.3f}"` against `{python} f"{N['mean_mase']['ETS_ANA']:.3f}"` (`{python} N['nhits_ets_dir']` for NHITS), NHITS better on `{python} pv('NHITS', 'ETS_ANA', 'a_wins')` of `{python} N['n_series']` households. Paired over households, the MAE difference is `{python} f"{pv('NHITS', 'ETS_ANA', 'mean_diff'):+.4f}"` kWh (`{python} N['mae_dir']` for NHITS, t = `{python} f"{pv('NHITS', 'ETS_ANA', 't'):.1f}"`) and the MASE difference `{python} f"{N['mase_diff']:+.3f}"` (t = `{python} f"{N['mase_t']:.1f}"`). Verdicts: **`{python} N['nhits_vs_ets']`** on MAE, `{python} N['mase_verdict']` on MASE. The two averages weight households differently (MAE follows the large households, chapter 15), which is why their signs can differ; neither separates the models.
+- The seed spread of NHITS (`{python} f"{N['seed_mase_range']:.3f}"`) is `{python} "larger" if N['nhits_ets_within_seed'] else "smaller"` than the gap in mean MASE. `{python} "Training noise alone could explain the gap." if N['nhits_ets_within_seed'] else "So training noise is not what keeps the two models apart: the household-to-household variation is."`
+- **Global NHITS against local XGBoost**: t = `{python} f"{pv('NHITS', 'LocalXGB', 't'):.1f}"`, NHITS better on `{python} pv('NHITS', 'LocalXGB', 'a_wins')` households. Verdict: `{python} N['v'][('NHITS', 'LocalXGB')]`.
+- **Both networks against the weekly seasonal naive**: NHITS t = `{python} f"{pv('NHITS', 'WeeklySN', 't'):.1f}"` (`{python} N['v'][('NHITS', 'WeeklySN')]`), LSTM t = `{python} f"{pv('LSTM', 'WeeklySN', 't'):.1f}"` (`{python} N['v'][('LSTM', 'WeeklySN')]`).
+- **LSTM**: mean MASE `{python} f"{N['mean_mase']['LSTM']:.3f}"`, `{python} N['lstm_ets_dir']` than ETS (`{python} N['v'][('LSTM', 'ETS_ANA')]`), and against NHITS: `{python} N['v'][('NHITS', 'LSTM')]` (t = `{python} f"{pv('NHITS', 'LSTM', 't'):.1f}"`). The LSTM had half the steps and half the windows per step, so this compares two budgets as much as two architectures.
+- **Scaling**: without it NHITS has mean MASE `{python} f"{N['mean_mase']['NHITS_identity']:.3f}"`, `{python} N['id_dir']` than with it by `{python} f"{abs(N['id_gap']):.3f}"`. The gap is `{python} "within" if N['id_within_seed'] else "larger than"` the seed spread, but across households the paired verdict is `{python} N['v'][('NHITS', 'NHITS_identity')]` (t = `{python} f"{pv('NHITS', 'NHITS_identity', 't'):.1f}"`). On this panel the per-window scaler matters less than the `{python} f"{N['scale_ratio']:.0f}"`-fold scale spread suggests. A hypothesis, not tested: every reading lies between 0 and `{python} f"{N['y_max']:.1f}"` kWh, a range a network can train on without scaling.
+- **Cold start**: networks that never saw the household give mean MASE `{python} f"{N['mean_mase']['NHITS_cold']:.3f}"`, `{python} N['cold_dir']` than v1 by `{python} f"{N['cold_gap']:.3f}"` (`{python} "within" if N['cold_within_seed'] else "larger than"` the seed spread). Paired verdict against v1: `{python} N['v'][('NHITS_cold', 'NHITS')]` (t = `{python} f"{pv('NHITS_cold', 'NHITS', 't'):.1f}"`); against local ETS: `{python} N['v'][('NHITS_cold', 'ETS_ANA')]` (t = `{python} f"{pv('NHITS_cold', 'ETS_ANA', 't'):.1f}"`). Each fold network saw half the households, so part of this gap may come from less variety in training, not only from not seeing the household (a hypothesis).
+- **Wins**: the most frequent winner among `{python} ", ".join(COMPARE)` is `{python} max(N['wins'], key=N['wins'].get)` with `{python} max(N['wins'].values())` of `{python} N['n_series']` households; the two global networks together win `{python} N['wins_global']`. No model wins everywhere, as in chapter 15.
+- `{python} (f"**Global boosting (chapter 16, {N['ch16_label']})**: NHITS against it: {N['v'][('NHITS', 'Global16')]} (t = {pv('NHITS', 'Global16', 't'):.1f}).") if N['has_ch16'] else "**Global boosting (chapter 16)**: not logged yet, comparison skipped."`
+- **Cost**: NHITS trained and forecast in `{python} f"{N['global_sec']:.0f}"` s for all households, against `{python} f"{N['ets_sec']:.1f}"` s for 34 local ETS fits and `{python} f"{N['xgb_sec']:.1f}"` s for 34 local XGBoost fits (chapter 15, timed in a different run), a factor of about `{python} f"{N['cost_ratio']:.0f}"` over ETS. The local cost grows linearly with the number of households; the global training cost is set by the step budget (more households may need more steps to fit well, which we did not measure).
+
+## Takeaways
+
+- **One small global NHITS is `{python} N['comp_word']` the best local model.** Mean MASE `{python} f"{N['mean_mase']['NHITS']:.3f}"` against `{python} f"{N['mean_mase']['ETS_ANA']:.3f}"` for 34 local ETS(A,N,A) fits, NHITS better on `{python} pv('NHITS', 'ETS_ANA', 'a_wins')` of 34 households, paired t = `{python} f"{pv('NHITS', 'ETS_ANA', 't'):.1f}"` on MAE. It is clearly better than local XGBoost (t = `{python} f"{pv('NHITS', 'LocalXGB', 't'):.1f}"`).
+- **The networks clear the book's bar.** NHITS beats the weekly seasonal naive across households (mean MASE `{python} f"{N['mean_mase']['NHITS']:.3f}"` against `{python} f"{N['mean_mase']['WeeklySN']:.3f}"`, t = `{python} f"{pv('NHITS', 'WeeklySN', 't'):.1f}"`). The LSTM also has a lower mean than the weekly seasonal naive (`{python} f"{N['mean_mase']['LSTM']:.3f}"`, t = `{python} f"{pv('LSTM', 'WeeklySN', 't'):.1f}"`); against NHITS at our budget the verdict is `{python} N['v'][('NHITS', 'LSTM')]`.
+- **Measure training noise before ranking networks.** Three seeds moved NHITS's mean MASE by `{python} f"{N['seed_mase_range']:.3f}"`. Here that is small next to the differences between households, but it must be measured, not assumed.
+- **Cold start is the global model's distinctive strength.** A network that never saw a household forecasts it from one week of readings with mean MASE `{python} f"{N['mean_mase']['NHITS_cold']:.3f}"`, `{python} N['cold_ets_word']` local ETS fitted on years of that household's data, at a cost of `{python} f"{N['cold_gap']:.3f}"` against a network that did see it.
+- **Per-window scaling gave `{python} N['id_word']`** (`{python} f"{N['mean_mase']['NHITS_identity']:.3f}"` without, `{python} f"{N['mean_mase']['NHITS']:.3f}"` with; across households `{python} N['v'][('NHITS', 'NHITS_identity')]`). Keep it on: it costs nothing, and it makes the network's input independent of a household's level.
+- **When to use it in practice**: a global network is worth it when new series arrive often (cold start) or when one model must replace thousands. With a few dozen long, stable series, a local ETS per series is about `{python} f"{N['cost_ratio']:.0f}"` times cheaper to fit here, and the accuracy verdict against the global NHITS is `{python} N['nhits_vs_ets']`.
+
+## Exercises
+
+1. Double `MAX_STEPS_NHITS` and rerun the seed check. Does the mean MASE improve by more than the seed spread?
+2. Change `input_size` to two days (96) and to two weeks (672). Which households gain or lose, and does the cold-start gap change?
+3. Build a panel from several blocks with different ACORN groups and pass `Acorn_grouped` as a static feature (`stat_exog_list` with a one-hot encoding in `static_df`). Does it help, and for which groups?
+4. Train with `scaler_type="robust"` (median and interquartile range). Is it different from `"standard"` by more than the seed spread?
+5. Simulate a real cold start: give the held-out households only 8 days of history in `nf.predict`. How does it compare with a local seasonal naive on the same 8 days?
+
+## Further reading
+
+- Challu et al. (2023), *NHITS: Neural Hierarchical Interpolation for Time Series Forecasting*, AAAI.
+- Hochreiter & Schmidhuber (1997), *Long Short-Term Memory*, Neural Computation.
+- Montero-Manso & Hyndman (2021), *Principles and algorithms for forecasting groups of time series: locality and globality*, International Journal of Forecasting.
+- Salinas et al. (2020), *DeepAR: Probabilistic forecasting with autoregressive recurrent networks*, International Journal of Forecasting (global training and per-series scaling).
+- [neuralforecast documentation](https://nixtlaverse.nixtla.io/neuralforecast/), including the [cross-validation tutorial](https://nixtlaverse.nixtla.io/neuralforecast/docs/capabilities/cross_validation.html).

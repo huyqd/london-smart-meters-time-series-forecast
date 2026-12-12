@@ -1,0 +1,796 @@
+---
+title: "Conformal prediction intervals"
+---
+
+## Why this chapter
+
+- The earlier chapters scored intervals that come **from the model**: ETS and ARIMA derive them from a likelihood with normal errors, the seasonal naive from the spread of its residuals. A machine learning regressor such as LightGBM has no interval at all.
+- **Conformal prediction** builds an interval around *any* point forecast from the model's own past forecast errors. It needs no distributional assumption and no change to the model.
+- The question of this chapter: **are conformal intervals better calibrated or sharper than the model-based intervals of the same models**, on the same series, windows and metrics (coverage and Winkler score)?
+- The chapter is applied. The theory (proofs, variants, conformal under distribution shift) is in the conformal prediction appendices (B and C). The probabilistic intervals chapter (chapter 17) covers model-based and quantile intervals.
+
+```{python}
+#| label: setup
+import os
+import time
+
+import numpy as np
+import pandas as pd
+import plotly.graph_objects as go
+import polars as pl
+from lightgbm import LGBMRegressor
+from mlforecast import MLForecast
+from mlforecast.lag_transforms import RollingMean
+from mlforecast.utils import PredictionIntervals
+from plotly.subplots import make_subplots
+from statsforecast import StatsForecast
+from statsforecast.models import AutoETS, SeasonalNaive
+from statsforecast.utils import ConformalIntervals
+
+from tsf import config, tracking
+from tsf.data import load_series
+from tsf.evaluation import metrics_dict, paired_compare, score
+from tsf.plotting import setup_plotly
+
+os.environ["MLFLOW_ENABLE_ARTIFACTS_PROGRESS_BAR"] = "false"
+setup_plotly()
+CHAPTER = "18-conformal-prediction"
+FAMILY = "conformal"
+N = {}  # numbers quoted in the text
+H, STEP, LEVELS = config.H, config.STEP_SIZE, config.LEVELS
+N_TEST = config.PROTOCOLS["single-h48-cv10"]["n_windows"]  # the 10 test windows
+series = load_series()
+```
+
+## Intuition
+
+- Suppose a forecaster has made a one-day forecast every day for the last 50 days. For each half hour of the day we can look at how far off those 50 forecasts were. If 80% of the errors at 18:00 were smaller than 0.4 kWh, then "tomorrow's 18:00 forecast plus or minus 0.4 kWh" is a reasonable 80% interval.
+- That is the whole method. The model is a black box that produces point forecasts; the interval width is an **empirical quantile of its recent errors**.
+- Why it can be trusted: if tomorrow's error behaves like a random draw from the same pool as the past errors, it is equally likely to land at any rank among them. Its chance of being among the smallest 80% is then at least 80%, whatever the error distribution is.
+- Why it can fail on time series: tomorrow's error is not a random draw from the last 50 days. Errors drift with the season and cluster in spells of unusual weather or occupancy. The rank argument then holds only approximately.
+
+## The method in depth
+
+### Split conformal prediction
+
+- Fit the model on training data. On $n$ held-out **calibration** points compute a **conformity score**, here the absolute error
+$$s_i = |y_i - \hat y_i|, \qquad i = 1, \dots, n.$$
+- $y_i$ is the observed value and $\hat y_i$ the model's forecast for it, made without seeing $y_i$.
+- Sort the scores, $s_{(1)} \le \dots \le s_{(n)}$, and take
+$$\hat q = s_{(k)}, \qquad k = \lceil (n+1)(1-\alpha) \rceil,$$
+where $1-\alpha$ is the target coverage (0.8 or 0.95) and $\lceil \cdot \rceil$ rounds up. If $k > n$, $\hat q = \infty$.
+- The interval for a new point is $C(x_{n+1}) = [\hat y_{n+1} - \hat q,\; \hat y_{n+1} + \hat q]$.
+
+**The guarantee.** If the $n+1$ scores $s_1, \dots, s_n, s_{n+1}$ are **exchangeable** (their joint distribution does not change when they are reordered), the rank of $s_{n+1}$ among them is uniform on $\{1, \dots, n+1\}$, so
+$$1 - \alpha \;\le\; P\big(y_{n+1} \in C(x_{n+1})\big) \;\le\; 1 - \alpha + \frac{1}{n+1},$$
+the upper bound holding when there are no ties. This is a **finite-sample, distribution-free** statement: it holds for any $n$ and any error distribution, for any model. It is **marginal**: averaged over calibration sets and test points, not conditional on a particular day or half hour.
+
+- Independent and identically distributed data are exchangeable. Time series are not: the next error depends on the last one, and the distribution moves with the season.
+
+### What the guarantee still means for a time series
+
+- With dependence and drift there is **no finite-sample guarantee**. The procedure is still a sensible estimator: the interval is the empirical $(1-\alpha)$ quantile of recent forecast errors.
+- Two results (in the appendices) say when it still works approximately. If the series is stationary with fading dependence (mixing), coverage converges to $1-\alpha$ as $n$ grows, with an error term that shrinks more slowly than under exchangeability. Under drift, the coverage loss is bounded by how far the calibration score distribution is from the test score distribution (total variation distance; Barber et al. 2023).
+- Practical reading: **conformal intervals are as reliable as the assumption "the next day's errors look like the calibration days' errors"**. Calibration days that are recent, and similar in season, make that more plausible. This chapter tests it on the data instead of assuming it.
+
+### Forecasting $h$ steps ahead: one quantile per step
+
+- A day-ahead forecast has $H = 48$ steps. The error at step $h = 1$ (the first half hour after the forecast origin) and at $h = 48$ have different distributions.
+- **Rolling-origin calibration.** Take the $K$ forecast origins $c_1 < \dots < c_K$ just before the test origin $c$, spaced $H$ apart. For each, refit the model on data up to $c_k$ and forecast $H$ steps. This gives a $K \times H$ matrix of scores
+$$s_{k,h} = \big|y_{c_k+h} - \hat y_{c_k+h \mid c_k}\big|, \qquad k = 1,\dots,K,\; h = 1,\dots,H.$$
+- **Per-step quantile.** For each step $h$, compute $\hat q_h$ from the $K$ scores in column $h$, and set $C_h = [\hat y_{c+h \mid c} - \hat q_h,\; \hat y_{c+h \mid c} + \hat q_h]$.
+- Our forecast origins are at the end of a day (23:30), so **step $h$ is a fixed time of day**: $\hat q_h$ learns that the evening is harder to forecast than the night.
+- The coverage target holds **per step**, not for the whole day: the chance that all 48 half hours of a day are inside their 80% intervals is far lower than 80%. We measure it in the diagnostics.
+
+### The quantile rule the libraries use
+
+- `statsforecast` and `mlforecast` (method `"conformal_distribution"`, the default) do not use the rank $k$ above. They take the $1-\alpha/2$ quantile, with linear interpolation, of the $2K$ values $\{-s_{k,h}, +s_{k,h}\}$, which is the $(1-\alpha)$ empirical quantile of the $K$ absolute errors **without the $(K+1)$ correction**.
+- The difference is small for large $K$ and matters for small $K$, as the next chunk shows (rank 1 is the smallest score, rank $K$ the largest).
+
+```{python}
+#| label: tbl-ranks
+#| tbl-cap: "Which order statistic of the K absolute errors each rule uses for the half-width. Textbook: rank ceil((K+1)(1-alpha)), infinite if above K. Library: the linear-interpolation position used by statsforecast and mlforecast, expressed as a rank (fractional means interpolated between two ranks)."
+#| output: asis
+def textbook_rank(K, level):
+    k = int(np.ceil((K + 1) * level / 100 - 1e-9))
+    return k if k <= K else np.inf
+
+
+def library_rank(K, level):
+    alpha = 1 - level / 100
+    return (1 - alpha / 2) * (2 * K - 1) - K + 1  # position in the sorted {-s, +s}, converted to a rank of |s|
+
+
+K_GRID = [10, 20, 50, 100, 200]
+rank_rows = [dict(K=K, level=lv, textbook=textbook_rank(K, lv), library=library_rank(K, lv)) for K in K_GRID for lv in LEVELS]
+rank_tbl = pd.DataFrame(rank_rows)
+print(rank_tbl.assign(textbook=rank_tbl["textbook"].map(lambda r: "infinite" if np.isinf(r) else f"{r:.0f}"))
+      .to_markdown(index=False, floatfmt=".2f"))
+N["min_k95"] = min(K for K in range(2, 100) if np.isfinite(textbook_rank(K, 95)))
+```
+
+- With the textbook rule, a finite 95% interval needs at least `{python} N['min_k95']` calibration windows. The library rule always returns a finite interval, and it sits about one rank lower than the textbook rule, so it is slightly **less conservative**. With 10 windows its 95% half-width is an interpolation between the two largest errors, with no margin for a test error larger than all ten.
+
+### How many calibration windows?
+
+- **Stability.** The 95% quantile of $K$ scores rests on the few largest. With $K = 20$ it is essentially the largest error in 20 days, a noisy number.
+- **Recency.** A large $K$ reaches back into another season. With $K = 200$ the calibration days start in the summer before the winter test days.
+- **Cost.** With rolling-origin calibration every calibration window is a model refit. A library that calibrates at forecast time (below) refits the model $K$ times **for every forecast**, so a 10-window evaluation costs $10 \times (K+1)$ fits.
+
+### Adaptive conformal inference (an extra)
+
+- Adaptive conformal inference (ACI, Gibbs and Candès 2021) does not assume exchangeability. It adjusts the level used for the quantile after each outcome:
+$$\alpha_{t+1} = \alpha_t + \gamma\,(\alpha - \text{err}_t),$$
+where $\alpha$ is the target miscoverage, $\alpha_t$ the level used at day $t$, $\text{err}_t = 1$ if the observation fell outside the interval and $0$ otherwise, and $\gamma > 0$ a step size.
+- A miss lowers $\alpha_t$ (wider intervals next time), a hit raises it slightly. Over a long run the miss rate is guaranteed to approach $\alpha$ for **any** sequence, but there is no statement about any single day.
+- Here it is applied per step $h$, updated once per day, with the same quantile rule as the library.
+
+## Assumptions and failure modes
+
+- **Exchangeability is false for this series.** Errors on consecutive days are correlated and their size changes with the season; the diagnostics measure both. Coverage is then an empirical question.
+- **The interval is symmetric.** Absolute-error scores give $\hat y \pm \hat q_h$. Electricity use is skewed (rare high peaks), so the lower bound often falls below zero, where no observation can be.
+- **The width depends on the step, not on the day.** Within a test day, $\hat q_h$ is the same whether the household is away or at home. Model-based intervals are no better here (ETS and ARIMA widths do not depend on the day either).
+- **Calibration must use out-of-sample forecasts.** In-sample residuals are too small for flexible models, and give intervals that are too narrow.
+- **Coverage is measured on correlated points.** 10 test days of 48 half hours are 480 points, but misses cluster within days, so the effective sample is much closer to 10 than to 480. We give per-window standard errors.
+
+## Implementation
+
+- [`statsforecast.utils.ConformalIntervals(h, n_windows, method)`](https://nixtlaverse.nixtla.io/statsforecast/docs/tutorials/conformalprediction.html) is passed to a model as `prediction_intervals=`. When the model forecasts with `level=[80, 95]`, it **refits itself** on the data before each of the last `n_windows` blocks of `h` points, collects the $K \times h$ absolute errors and applies the per-step quantile rule above. These intervals replace the model's own.
+- [`mlforecast.utils.PredictionIntervals(n_windows, h)`](https://nixtlaverse.nixtla.io/mlforecast/docs/how-to-guides/prediction_intervals.html) is passed to `MLForecast.fit` or `cross_validation`. It calibrates with an internal `cross_validation(..., refit=False)`: **one model**, trained on the data before the first calibration block, forecasts all $K$ blocks (we read this in the `mlforecast` 1.1 source and check it below). The final model is then refitted on all the data. The calibration errors therefore come from a model trained on less, and older, data than the one that produces the forecast.
+- **A shortcut with identical results.** The calibration forecasts that `statsforecast` refits for test window $j$ are the forecasts made at the $K$ origins before it, and those are the same for every test window. One rolling cross-validation over $K + 10$ consecutive daily origins therefore contains every calibration forecast needed for all 10 test windows. This costs $K + 10$ fits instead of $10 \times (K+1)$. We use it and check that it reproduces `ConformalIntervals` exactly.
+
+```{python}
+#| label: conformal-helpers
+#| echo: true
+def matrix(cv, col):
+    """Values of one column as a (windows x H) array, windows in cutoff order."""
+    cv = cv.sort("cutoff", "ds")
+    assert cv.group_by("cutoff").len()["len"].unique().to_list() == [H]
+    return cv[col].to_numpy().reshape(-1, H)
+
+
+def halfwidth(scores, level):
+    """Per-step half-width, the statsforecast/mlforecast 'conformal_distribution' rule.
+
+    scores: (K, H) absolute errors. The 1 - alpha/2 quantile of {-s, +s} with linear interpolation.
+    `level` may be a scalar or one value per step (used by ACI).
+    """
+    sym = np.vstack([-scores, scores])
+    lv = np.broadcast_to(np.asarray(level, dtype=float), (scores.shape[1],))
+    q = np.clip(1 - (1 - lv / 100) / 2, 0.5, 1.0)  # 0.5 gives width 0, 1.0 the largest error
+    return np.array([np.quantile(sym[:, j], q[j]) for j in range(scores.shape[1])])
+
+
+def conformal_frame(cv, col, K, n_test=N_TEST, aci=None):
+    """Conformal intervals for the last n_test windows of a rolling cross-validation.
+
+    Window j is calibrated on the K windows just before it. With aci=(gamma, burn_in), the level is adapted
+    per step with adaptive conformal inference, starting burn_in windows before the first test window.
+    Returns unique_id, ds, cutoff, y, col and col-lo/hi-{level} for the test windows.
+    """
+    cv = cv.sort("cutoff", "ds")
+    yhat, y = matrix(cv, col), matrix(cv, "y")
+    err = np.abs(y - yhat)
+    W = len(err)
+    first = W - n_test - (aci[1] if aci else 0)
+    assert first >= K, f"need {K + n_test} windows, have {W}"
+    lo = {lv: np.empty((n_test, H)) for lv in LEVELS}
+    hi = {lv: np.empty((n_test, H)) for lv in LEVELS}
+    alpha_t = {lv: np.full(H, 1 - lv / 100) for lv in LEVELS}  # ACI state, per step
+    for j in range(first, W):
+        for lv in LEVELS:
+            level_j = 100 * (1 - alpha_t[lv]) if aci else lv
+            q = halfwidth(err[j - K:j], level_j)
+            if j >= W - n_test:
+                lo[lv][j - (W - n_test)], hi[lv][j - (W - n_test)] = yhat[j] - q, yhat[j] + q
+            if aci:
+                miss = (y[j] < yhat[j] - q) | (y[j] > yhat[j] + q)
+                alpha_t[lv] = alpha_t[lv] + aci[0] * ((1 - lv / 100) - miss)
+    test = cv.filter(pl.col("cutoff").is_in(cv["cutoff"].unique().sort().tail(n_test).implode()))
+    out = test.select("unique_id", "ds", "cutoff", "y", col)
+    for lv in LEVELS:
+        out = out.with_columns(pl.Series(f"{col}-lo-{lv}", lo[lv].ravel()), pl.Series(f"{col}-hi-{lv}", hi[lv].ravel()))
+    return out
+```
+
+## Fit on London data
+
+### Models and calibration windows
+
+- **Seasonal naive, weekly** (`SeasonalNaive(season_length=336)`), the reference baseline of chapter 03.
+- **ETS(A,N,A) with a daily season**, the best ETS of chapter 04 (`v4-ana-s48`), on the full history, so its point forecasts on the test windows are the ones chapter 04 logged.
+- **LightGBM** via `mlforecast` with the `v3-lags-rolling-calendar` features and hyperparameters of chapter 11, refitted at every origin on the last 10 weeks (a sliding window; chapter 11 used an expanding one, so its point forecasts differ slightly).
+- Calibration windows: $K \in \{10, 20, 50\}$ for all three models, and also $K = 100$ and $200$ for the seasonal naive, which costs nothing to refit. **$K = 50$ is the main setting**, chosen before looking at test scores: it gives at least 2 errors above the 95% quantile per step and stays within one season (the calibration days of the first test window start in late December).
+- Extras: ACI on top of $K = 20$ (step size $\gamma = 0.01$, larger than the 0.005 of Gibbs and Candès because our run is short: 30 days of updates before the first test day), and `mlforecast`'s own `PredictionIntervals` with $K = 50$ for LightGBM.
+
+```{python}
+#| label: settings
+K_MAIN = 50
+K_COSTLY = [10, 20, 50]  # ETS and LightGBM
+K_SN = [10, 20, 50, 100, 200]  # seasonal naive
+ACI_K, ACI_GAMMA, ACI_BURN = 20, 0.01, 30
+WEEKS = 10  # LightGBM training window, as in chapter 11
+W_TRAIN = WEEKS * config.WEEK_LENGTH
+N_ROLL = max(K_COSTLY) + N_TEST  # rolling origins for ETS and LightGBM
+N_ROLL_SN = max(K_SN) + N_TEST
+assert ACI_K + ACI_BURN + N_TEST <= N_ROLL
+
+
+def half_hour(dates):
+    """Half hour of the day, 0 to 47."""
+    return dates.dt.hour() * 2 + dates.dt.minute() // 30
+
+
+LGBM_HYPER = dict(n_estimators=200, learning_rate=0.05, num_leaves=31, max_depth=6, subsample=0.8)
+LGBM_FEATURES = dict(lags=[1, 2, 48, 336], rolling_means="lag1: 6, 48; lag48: 336",
+                     date_features="half_hour, weekday, month", exogenous="none")
+
+
+def make_mlf():
+    model = LGBMRegressor(**LGBM_HYPER, subsample_freq=1, n_jobs=2, random_state=config.SEED, verbose=-1)
+    return MLForecast(
+        models={"LightGBM": model}, freq=config.FREQ, lags=LGBM_FEATURES["lags"],
+        lag_transforms={1: [RollingMean(window_size=6), RollingMean(window_size=48)], 48: [RollingMean(window_size=336)]},
+        date_features=[half_hour, "weekday", "month"],
+    )
+```
+
+### One rolling cross-validation per model
+
+```{python}
+#| label: rolling-cv
+def sf_rolling(model, n_windows):
+    start = time.perf_counter()
+    cv = StatsForecast(models=[model], freq=config.FREQ).cross_validation(
+        df=series, h=H, n_windows=n_windows, step_size=STEP, level=LEVELS
+    )
+    return cv, time.perf_counter() - start
+
+
+ROLL, SECONDS = {}, {}
+ROLL["SeasonalNaive"], SECONDS["SeasonalNaive"] = sf_rolling(
+    SeasonalNaive(season_length=config.WEEK_LENGTH, alias="SeasonalNaive"), N_ROLL_SN)
+ROLL["ETS"], SECONDS["ETS"] = sf_rolling(AutoETS(model="ANA", season_length=config.SEASON_LENGTH, alias="ETS"), N_ROLL)
+start = time.perf_counter()
+ROLL["LightGBM"] = make_mlf().cross_validation(
+    series.tail(W_TRAIN + N_ROLL * STEP), h=H, n_windows=N_ROLL, step_size=STEP, input_size=W_TRAIN, static_features=[]
+)
+SECONDS["LightGBM"] = time.perf_counter() - start
+N_FITS = {"SeasonalNaive": N_ROLL_SN, "ETS": N_ROLL, "LightGBM": N_ROLL}
+PER_FIT = {m: SECONDS[m] / N_FITS[m] for m in ROLL}
+N["roll_seconds"] = sum(SECONDS.values())
+N["per_fit"] = PER_FIT
+N["n_roll"], N["n_roll_sn"] = N_ROLL, N_ROLL_SN
+```
+
+- `{python} N['n_roll']` daily forecast origins for ETS and LightGBM, `{python} N['n_roll_sn']` for the seasonal naive, took `{python} f"{N['roll_seconds']:.0f}"` seconds in total. One fit and 48-step forecast costs about `{python} f"{N['per_fit']['ETS']:.1f}"` s for ETS on the full history and `{python} f"{N['per_fit']['LightGBM']:.1f}"` s for LightGBM on 10 weeks.
+
+### Checking the shortcut against the libraries
+
+```{python}
+#| label: library-check
+#| echo: true
+last_cut = ROLL["ETS"]["cutoff"].max()
+history = series.filter(pl.col("ds") <= last_cut + pl.duration(minutes=30 * H))  # the single-h48 split
+
+
+def lib_sf(model):
+    return StatsForecast(models=[model], freq=config.FREQ).cross_validation(
+        df=history, h=H, n_windows=1, step_size=STEP, level=LEVELS)
+
+
+# seasonal naive with the main K, ETS with a small K (each calibration window is a 2 s refit)
+K_CHECK_ETS = 3
+lib = {
+    "SeasonalNaive": (lib_sf(SeasonalNaive(season_length=config.WEEK_LENGTH, alias="SeasonalNaive",
+                                           prediction_intervals=ConformalIntervals(h=H, n_windows=K_MAIN))), K_MAIN),
+    "ETS": (lib_sf(AutoETS(model="ANA", season_length=config.SEASON_LENGTH, alias="ETS",
+                           prediction_intervals=ConformalIntervals(h=H, n_windows=K_CHECK_ETS))), K_CHECK_ETS),
+}
+N["lib_diff"] = 0.0
+for m, (lib_cv, K) in lib.items():
+    ours = conformal_frame(ROLL[m], m, K, n_test=1)
+    for lv in LEVELS:
+        for side in ("lo", "hi"):
+            c = f"{m}-{side}-{lv}"
+            N["lib_diff"] = max(N["lib_diff"], float(np.abs(ours[c].to_numpy() - lib_cv[c].to_numpy()).max()))
+assert N["lib_diff"] < 1e-8
+```
+
+- The rolling shortcut reproduces `statsforecast`'s `ConformalIntervals` to `{python} f"{N['lib_diff']:.0e}"` kWh for the seasonal naive (K = `{python} K_MAIN`) and ETS (K = `{python} K_CHECK_ETS`).
+
+### Building the variants
+
+```{python}
+#| label: build-variants
+def it_name(model, K, aci=False):
+    stem = {"SeasonalNaive": "sn336", "ETS": "ana-s48", "LightGBM": "lgbm"}[model]
+    return f"{stem}-aci-k{K}" if aci else f"{stem}-k{K}"
+
+
+PLAN = []  # (model, iteration, frame, params, windows refitted per test window)
+for m, ks in [("SeasonalNaive", K_SN), ("ETS", K_COSTLY), ("LightGBM", K_COSTLY)]:
+    for i, K in enumerate(ks, start=1):
+        PLAN.append((m, f"v{i}-{it_name(m, K)}", conformal_frame(ROLL[m], m, K), dict(n_windows=K, aci="none"), K))
+    PLAN.append((m, f"v{len(ks) + 1}-{it_name(m, ACI_K, aci=True)}",
+                 conformal_frame(ROLL[m], m, ACI_K, aci=(ACI_GAMMA, ACI_BURN)),
+                 dict(n_windows=ACI_K, aci=f"gamma={ACI_GAMMA}, burn_in={ACI_BURN} days, per step"), ACI_K + ACI_BURN))
+BASE_PARAMS = {
+    "SeasonalNaive": dict(base_model="SeasonalNaive", season_length=config.WEEK_LENGTH, train="full history"),
+    "ETS": dict(base_model="AutoETS", ets_model="ANA", damped="None (no trend)", season_length=config.SEASON_LENGTH,
+                train="full history"),
+    "LightGBM": dict(base_model="LGBMRegressor via mlforecast", train_window_weeks=WEEKS, recursive=True,
+                     **LGBM_FEATURES, **LGBM_HYPER),
+}
+```
+
+### `mlforecast`'s own `PredictionIntervals`
+
+```{python}
+#| label: mlforecast-pi
+#| echo: true
+start = time.perf_counter()
+cv_mlf = make_mlf().cross_validation(
+    series.tail(W_TRAIN + K_MAIN * STEP + N_TEST * STEP), h=H, n_windows=N_TEST, step_size=STEP,
+    input_size=W_TRAIN + K_MAIN * STEP, static_features=[],
+    prediction_intervals=PredictionIntervals(n_windows=K_MAIN, h=H), level=LEVELS,
+).rename(lambda c: c.replace("LightGBM", "LightGBM_mlf"))
+SECONDS["LightGBM_mlf"] = time.perf_counter() - start
+N["mlf_seconds"] = SECONDS["LightGBM_mlf"]
+```
+
+- Each of the 10 windows trains on `{python} WEEKS` weeks plus `{python} K_MAIN` days: the calibration model on the first `{python} WEEKS` weeks (it then forecasts the `{python} K_MAIN` calibration days without being refitted), the final model on all of it. Two fits per window, `{python} f"{N['mlf_seconds']:.0f}"` seconds in total.
+
+```{python}
+#| label: mlforecast-check
+# Reproduce the half-width of the last window: one model trained before the K calibration days (refit=False).
+last_train = series.filter(pl.col("ds") <= last_cut).tail(W_TRAIN + K_MAIN * STEP)
+cal = make_mlf().cross_validation(last_train, h=H, n_windows=K_MAIN, step_size=STEP, refit=False, static_features=[])
+q_ref = halfwidth(np.abs(matrix(cal, "y") - matrix(cal, "LightGBM")), 80)
+last_mlf = cv_mlf.filter(pl.col("cutoff") == last_cut).sort("ds")
+q_lib = (last_mlf["LightGBM_mlf-hi-80"] - last_mlf["LightGBM_mlf"]).to_numpy()
+N["mlf_diff"] = float(np.abs(q_ref - q_lib).max())
+assert N["mlf_diff"] < 1e-8
+PLAN.append(("LightGBM", f"v{len(K_COSTLY) + 2}-lgbm-mlf-pi-k{K_MAIN}", cv_mlf,
+             dict(n_windows=K_MAIN, aci="none", calibration="mlforecast PredictionIntervals, refit=False",
+                  train_window_weeks=f"{WEEKS} + {K_MAIN} days"), None))
+```
+
+- A single model trained before the `{python} K_MAIN` calibration days and never refitted reproduces the `mlforecast` half-widths to `{python} f"{N['mlf_diff']:.0e}"` kWh, which confirms the `refit=False` calibration.
+
+### Logging
+
+- Every variant is scored with `tsf.evaluation.score` (`levels=[80, 95]`) and logged under both protocols, family `conformal`. `single-h48` uses the last test window only.
+- `fit_seconds` is the cost of producing that variant alone with the rolling shortcut: (calibration windows + test windows) times the measured cost of one fit. For `mlforecast`'s `PredictionIntervals` it is the measured time.
+
+```{python}
+#| label: log-runs
+SCORES = {}
+for m, iteration, frame, extra, n_cal in PLAN:
+    col = [c for c in frame.columns if c in (m, f"{m}_mlf")][0]
+    for protocol, n_win in [("single-h48-cv10", N_TEST), ("single-h48", 1)]:
+        f = frame.filter(pl.col("cutoff").is_in(frame["cutoff"].unique().sort().tail(n_win).implode()))
+        sc = score(f, [col], series, levels=LEVELS)
+        SCORES[(protocol, m, iteration)] = metrics_dict(sc, col)
+        secs = SECONDS[col] * n_win / N_TEST if n_cal is None else PER_FIT[m] * (n_cal + n_win)
+        tracking.log_forecast_run(
+            protocol=protocol, chapter=CHAPTER, model=m, family=FAMILY, iteration=iteration,
+            metrics=SCORES[(protocol, m, iteration)], params={**BASE_PARAMS[m], **extra}, fit_seconds=secs,
+            forecasts=tracking.forecast_frame(f, col),
+        )
+N["n_variants"] = len(PLAN)
+```
+
+- `{python} N['n_variants']` variants, each logged under two protocols.
+
+## Results
+
+Read back from MLflow. The references are the model-based intervals of the same models (seasonal naive from chapter 03, ETS(A,N,A) from chapter 04), the best ARIMA (chapter 05), the best chapter 11 LightGBM (point forecast only, it has no interval), and the run with the lowest `winkler_80` of chapter 17 when that chapter has been run.
+
+```{python}
+#| label: results
+REF_KEEP = (
+    ((pl.col("chapter") == "03-baselines") & pl.col("iteration").is_in(["v1-daily-s48", "v2-weekly-s336"]))
+    | ((pl.col("chapter") == "04-exponential-smoothing") & (pl.col("iteration") == "v4-ana-s48"))
+    | ((pl.col("chapter") == "05-arima") & (pl.col("iteration") == "v4-sarima-200-011-s48"))
+    | ((pl.col("chapter") == "11-machine-learning") & (pl.col("iteration") == "v3-lags-rolling-calendar")
+       & (pl.col("model") == "LightGBM"))
+)
+COLS = ["chapter", "model", "iteration", "mae", "coverage_80", "coverage_95", "winkler_80", "winkler_95", "fit_seconds"]
+
+
+def results(protocol, main_only=True):
+    runs = tracking.latest_runs(protocol)
+    for c in COLS:
+        if c not in runs.columns:
+            runs = runs.with_columns(pl.lit(None, dtype=pl.Float64).alias(c))
+    mine = runs.filter(pl.col("chapter") == CHAPTER)
+    if main_only:
+        mine = mine.filter(pl.col("iteration").str.contains(f"-k{K_MAIN}$") | pl.col("iteration").str.contains("-aci-"))
+    ch17 = runs.filter(pl.col("chapter").str.starts_with("17-") & pl.col("winkler_80").is_not_null())
+    parts = [mine, runs.filter(REF_KEEP), ch17.sort("winkler_80").head(1)]
+    out = pl.concat([p.select(COLS) for p in parts if p.height]).sort("winkler_80", nulls_last=True).to_pandas()
+    return out.astype(object).where(out.notna(), None)
+
+
+res_single, res_cv10 = results("single-h48"), results("single-h48-cv10")
+N["has17"] = bool(res_cv10["chapter"].astype(str).str.startswith("17-").any())
+```
+
+```{python}
+#| label: tbl-results-cv10
+#| tbl-cap: "Conformal intervals (K = 50 calibration days, and ACI) next to model-based intervals, averaged over 10 daily windows (single-h48-cv10), sorted by 80% Winkler score (lower is better). Coverage targets are 0.80 and 0.95. The chapter 11 LightGBM row has no interval."
+#| output: asis
+print(res_cv10.to_markdown(index=False, floatfmt=".3f", missingval="-"))
+```
+
+```{python}
+#| label: tbl-results-single
+#| tbl-cap: "The same rows on the single test day (single-h48). 48 correlated points: a coverage of 0.875 is 6 misses."
+#| output: asis
+print(res_single.to_markdown(index=False, floatfmt=".3f", missingval="-"))
+```
+
+### Is a difference larger than its noise?
+
+- Coverage and the Winkler score are averages over 48 half hours in each of 10 windows. Misses cluster within a day, so we treat the **window** as the unit: compute each metric per window, take paired differences between two interval methods on the same windows, and compare the mean difference with its standard error ($\text{sd}/\sqrt{10}$). Within about two standard errors we call them **not distinguishable**.
+- Conformal and model-based intervals of the seasonal naive and ETS share the same point forecast, so these comparisons isolate the interval.
+
+```{python}
+#| label: numbers
+def window_scores(frame, col, level):
+    """Per-window coverage and Winkler score of one interval forecast, in cutoff order."""
+    a = 1 - level / 100
+    lo, hi, y = pl.col(f"{col}-lo-{level}"), pl.col(f"{col}-hi-{level}"), pl.col("y")
+    wink = (hi - lo) + pl.when(y < lo).then(2 / a * (lo - y)).when(y > hi).then(2 / a * (y - hi)).otherwise(0.0)
+    return (frame.group_by("cutoff").agg(cov=y.is_between(lo, hi).mean(), wink=wink.mean(), width=(hi - lo).mean())
+            .sort("cutoff"))
+
+
+FR = {(m, it): f for m, it, f, _, _ in PLAN}
+COLOF = {(m, it): (f"{m}_mlf" if "mlf" in it else m) for m, it, _, _, _ in PLAN}
+MAIN = {m: next(it for mm, it, *_ in PLAN if mm == m and it.endswith(f"-{it_name(m, K_MAIN)}")) for m in ROLL}
+ACI = {m: next(it for mm, it, *_ in PLAN if mm == m and "-aci-" in it) for m in ROLL}
+MLF = next(it for mm, it, *_ in PLAN if "mlf" in it)
+test_cuts = ROLL["ETS"]["cutoff"].unique().sort().tail(N_TEST)
+NATIVE = {m: ROLL[m].filter(pl.col("cutoff").is_in(test_cuts.implode())) for m in ("SeasonalNaive", "ETS")}
+
+# the point forecasts are the ones chapters 03 and 04 logged
+logged = tracking.latest_runs("single-h48-cv10")
+for m, ch, it in [("SeasonalNaive", "03-baselines", "v2-weekly-s336"), ("ETS", "04-exponential-smoothing", "v4-ana-s48")]:
+    row = logged.filter((pl.col("chapter") == ch) & (pl.col("iteration") == it))
+    ours = score(NATIVE[m], [m], series, levels=LEVELS)
+    for met in ("mae", "coverage_80", "winkler_80"):
+        assert abs(metrics_dict(ours, m)[met] - row[met][0]) < 1e-6, (m, met)
+
+
+def paired_metric(a, b):
+    """a, b: per-window frames from window_scores. Paired mean difference a - b for coverage and Winkler."""
+    out = {}
+    for k in ("cov", "wink", "width"):
+        d = a[k].to_numpy() - b[k].to_numpy()
+        se = d.std(ddof=1) / np.sqrt(len(d))
+        out[k] = dict(diff=float(d.mean()), se=float(se), t=float(d.mean() / se) if se > 0 else float("nan"),
+                      a_lower=int((d < 0).sum()))
+    return out
+
+
+WS = {}
+for key, f in FR.items():
+    for lv in LEVELS:
+        WS[(key, lv)] = window_scores(f, COLOF[key], lv)
+for m in NATIVE:
+    for lv in LEVELS:
+        WS[((m, "native"), lv)] = window_scores(NATIVE[m], m, lv)
+
+K_ITER = {(m, K): it for m, it, *_ in PLAN for K in K_SN if it.endswith(f"-{it_name(m, K)}")}
+COMPARE = []  # (label, a, b)
+for m in ("SeasonalNaive", "ETS"):
+    COMPARE.append((f"{m}: conformal K={K_MAIN} vs model-based", (m, MAIN[m]), (m, "native")))
+COMPARE += [(f"{m}: ACI vs conformal K={ACI_K}", (m, ACI[m]), (m, K_ITER[(m, ACI_K)])) for m in ROLL]
+COMPARE += [("LightGBM: mlforecast PI vs rolling conformal K=50", ("LightGBM", MLF), ("LightGBM", MAIN["LightGBM"])),
+            ("ETS conformal vs LightGBM conformal (K=50)", ("ETS", MAIN["ETS"]), ("LightGBM", MAIN["LightGBM"])),
+            ("ETS conformal vs SeasonalNaive conformal (K=50)", ("ETS", MAIN["ETS"]), ("SeasonalNaive", MAIN["SeasonalNaive"]))]
+COMPARE += [(f"{m}: K=10 vs K=50", (m, K_ITER[(m, 10)]), (m, MAIN[m])) for m in ROLL]
+COMPARE += [("SeasonalNaive: K=200 vs K=50", ("SeasonalNaive", K_ITER[("SeasonalNaive", 200)]),
+             ("SeasonalNaive", MAIN["SeasonalNaive"]))]
+NOISE = {}
+rows = []
+for label, a, b in COMPARE:
+    for lv in LEVELS:
+        p = paired_metric(WS[(a, lv)], WS[(b, lv)])
+        NOISE[(label, lv)] = p
+        for k, name in (("cov", "coverage"), ("wink", "winkler")):
+            v = p[k]
+            verdict = "not distinguishable" if not abs(v["t"]) >= 2 else ("a lower" if v["diff"] < 0 else "a higher")
+            v["verdict"] = verdict
+            rows.append({"comparison (a vs b)": label, "level": lv, "metric": name, "diff": v["diff"], "se": v["se"],
+                         "t": v["t"], "a lower in": f"{v['a_lower']} of {N_TEST}", "verdict": verdict})
+NOISE_TBL = pd.DataFrame(rows)
+```
+
+```{python}
+#| label: tbl-noise
+#| tbl-cap: "Paired per-window comparisons over the 10 test windows. diff is the mean of metric(a) minus metric(b); coverage in fractions, Winkler score in kWh. 'a lower in' counts windows where a has the lower value. A verdict needs |t| of at least 2. For coverage, lower is not better: closer to the target is."
+#| output: asis
+print(NOISE_TBL.to_markdown(index=False, floatfmt=".3f"))
+```
+
+```{python}
+#| label: numbers-text
+def run_metric(m, it, met, protocol="single-h48-cv10"):
+    return SCORES[(protocol, m, it)][met]
+
+
+def ref_metric(chapter, iteration, met, df=res_cv10, model=None):
+    sel = (df["chapter"] == chapter) & (df["iteration"] == iteration)
+    if model:
+        sel &= df["model"] == model
+    return float(df.loc[sel, met].iloc[0])
+
+
+NAT = {"SeasonalNaive": ("03-baselines", "v2-weekly-s336"), "ETS": ("04-exponential-smoothing", "v4-ana-s48")}
+for m in ROLL:
+    for met in ("coverage_80", "coverage_95", "winkler_80", "winkler_95", "mae"):
+        N[f"{m}_conf_{met}"] = run_metric(m, MAIN[m], met)
+        N[f"{m}_aci_{met}"] = run_metric(m, ACI[m], met)
+        N[f"{m}_conf_s_{met}"] = run_metric(m, MAIN[m], met, "single-h48")
+        if m in NAT:
+            N[f"{m}_nat_{met}"] = ref_metric(*NAT[m], met)
+            N[f"{m}_nat_s_{met}"] = ref_metric(*NAT[m], met, df=res_single)
+for met in ("coverage_80", "coverage_95", "winkler_80", "winkler_95", "mae"):
+    N[f"mlf_{met}"] = run_metric("LightGBM", MLF, met)
+    N[f"arima_{met}"] = ref_metric("05-arima", "v4-sarima-200-011-s48", met)
+N["lgbm11_mae"] = ref_metric("11-machine-learning", "v3-lags-rolling-calendar", "mae", model="LightGBM")
+
+# per-window coverage spread of the main variants
+for m in ROLL:
+    for lv in LEVELS:
+        c = WS[((m, MAIN[m]), lv)]["cov"].to_numpy()
+        N[f"{m}_cov{lv}_se"] = float(c.std(ddof=1) / np.sqrt(len(c)))
+        N[f"{m}_cov{lv}_min"], N[f"{m}_cov{lv}_max"] = float(c.min()), float(c.max())
+        t = (c.mean() - lv / 100) / N[f"{m}_cov{lv}_se"]  # distance from the target in standard errors
+        N[f"{m}_cov{lv}_t"] = float(t)
+        N[f"{m}_cov{lv}_txt"] = ("consistent with the target" if abs(t) < 2
+                                 else "above the target" if t > 0 else "below the target")
+
+
+def nz(label, lv, k):
+    return NOISE[(label, lv)][k]
+
+
+LBL = {m: f"{m}: conformal K={K_MAIN} vs model-based" for m in ("SeasonalNaive", "ETS")}
+fmt_t = lambda v: f"{v['diff']:+.3f} ({v['t']:+.1f} SE, {v['verdict']})"
+# best interval forecast of the chapter by 80% Winkler on 10 windows
+mine10 = res_cv10[res_cv10["chapter"] == CHAPTER].sort_values("winkler_80")
+N["best_model"], N["best_iter"] = mine10.iloc[0]["model"], mine10.iloc[0]["iteration"]
+N["best_w80"] = float(mine10.iloc[0]["winkler_80"])
+with_int = res_cv10[res_cv10["winkler_80"].notna()].sort_values("winkler_80")
+N["best_any_chapter"], N["best_any_model"], N["best_any_iter"] = with_int.iloc[0][["chapter", "model", "iteration"]]
+N["best_any_w80"] = float(with_int.iloc[0]["winkler_80"])
+N["best_note"] = ("K = 50 was fixed before the test scores were seen, but it is one of three K values tried on the "
+                  "same windows, which flatters it slightly." if N["best_any_chapter"] == CHAPTER else "")
+if N["has17"]:
+    r17 = res_cv10[res_cv10["chapter"].astype(str).str.startswith("17-")].iloc[0]
+    N["ch17_model"], N["ch17_iter"] = r17["model"], r17["iteration"]
+    N["ch17_w80"], N["ch17_c80"] = float(r17["winkler_80"]), float(r17["coverage_80"])
+
+# point accuracy: ETS vs LightGBM vs seasonal naive (same forecasts as the conformal frames)
+PC = {
+    "ets_lgbm": paired_compare(FR[("ETS", MAIN["ETS"])], FR[("LightGBM", MAIN["LightGBM"])], "ETS", "LightGBM"),
+    "ets_sn": paired_compare(FR[("ETS", MAIN["ETS"])], FR[("SeasonalNaive", MAIN["SeasonalNaive"])], "ETS", "SeasonalNaive"),
+    "lgbm_sn": paired_compare(FR[("LightGBM", MAIN["LightGBM"])], FR[("SeasonalNaive", MAIN["SeasonalNaive"])],
+                              "LightGBM", "SeasonalNaive"),
+}
+N["pc"] = PC
+
+for m in ("SeasonalNaive", "ETS"):
+    for lv in LEVELS:
+        assert nz(LBL[m], lv, "wink")["verdict"] == "a lower", "text: conformal is sharper than model-based"
+        N[f"{m}_w{lv}_gain"] = 100 * (1 - N[f"{m}_conf_winkler_{lv}"] / N[f"{m}_nat_winkler_{lv}"])
+        N[f"{m}_wd{lv}"] = fmt_t(nz(LBL[m], lv, "wink"))
+        N[f"{m}_cd{lv}"] = fmt_t(nz(LBL[m], lv, "cov"))
+ACI_LBL = [f"{m}: ACI vs conformal K={ACI_K}" for m in ROLL]
+aci_w = [nz(l, lv, "wink")["verdict"] for l in ACI_LBL for lv in LEVELS]
+N["aci_n"], N["aci_w_lower"], N["aci_w_higher"] = len(aci_w), aci_w.count("a lower"), aci_w.count("a higher")
+assert N["aci_w_lower"] == 0, "text: ACI never has a clearly lower Winkler score"
+K_LBL = [f"{m}: K=10 vs K=50" for m in ROLL] + ["SeasonalNaive: K=200 vs K=50"]
+k_v = [nz(l, lv, k)["verdict"] for l in K_LBL for lv in LEVELS for k in ("cov", "wink")]
+N["k_n"], N["k_clear"] = len(k_v), sum(v != "not distinguishable" for v in k_v)
+N["k_n_each"] = len(K_LBL) * len(LEVELS)
+N["k_clear_wink"] = sum(nz(l, lv, "wink")["verdict"] != "not distinguishable" for l in K_LBL for lv in LEVELS)
+N["k_clear_cov"] = sum(nz(l, lv, "cov")["verdict"] != "not distinguishable" for l in K_LBL for lv in LEVELS)
+N["k_max_cov"] = max(abs(nz(l, lv, "cov")["diff"]) for l in K_LBL for lv in LEVELS)
+N["aci_c80"] = {m: fmt_t(nz(f"{m}: ACI vs conformal K={ACI_K}", 80, "cov")) for m in ROLL}
+N["mlf_lbl"] = "LightGBM: mlforecast PI vs rolling conformal K=50"
+N["mlf_w80"], N["mlf_c80"] = fmt_t(nz(N["mlf_lbl"], 80, "wink")), fmt_t(nz(N["mlf_lbl"], 80, "cov"))
+N["mlf_w95"] = fmt_t(nz(N["mlf_lbl"], 95, "wink"))
+N["el_w80"] = fmt_t(nz("ETS conformal vs LightGBM conformal (K=50)", 80, "wink"))
+N["el_w95"] = fmt_t(nz("ETS conformal vs LightGBM conformal (K=50)", 95, "wink"))
+fmt_pc = lambda p: f"{p['mean_diff']:+.3f} kWh, {p['t']:+.1f} SE, {p['verdict']}"
+# single test day: does the conformal ETS also have a lower Winkler score than the model-based one?
+N["s_ets_sharper"] = N["ETS_conf_s_winkler_80"] < N["ETS_nat_s_winkler_80"]
+N["s_sn_sharper"] = N["SeasonalNaive_conf_s_winkler_80"] < N["SeasonalNaive_nat_s_winkler_80"]
+```
+
+- **Conformal intervals are sharper than the model-based intervals of the same model, at similar coverage.** For ETS(A,N,A) the 80% Winkler score is `{python} f"{N['ETS_conf_winkler_80']:.3f}"` against `{python} f"{N['ETS_nat_winkler_80']:.3f}"` (`{python} f"{N['ETS_w80_gain']:.0f}"`% lower; paired difference `{python} N['ETS_wd80']`), and the 95% score `{python} f"{N['ETS_conf_winkler_95']:.3f}"` against `{python} f"{N['ETS_nat_winkler_95']:.3f}"` (`{python} f"{N['ETS_w95_gain']:.0f}"`% lower). The coverage differences are `{python} N['ETS_cd80']` at 80% and `{python} N['ETS_cd95']` at 95%.
+- The weekly seasonal naive shows the same pattern: the 80% Winkler score falls from `{python} f"{N['SeasonalNaive_nat_winkler_80']:.3f}"` to `{python} f"{N['SeasonalNaive_conf_winkler_80']:.3f}"` (`{python} f"{N['SeasonalNaive_w80_gain']:.0f}"`% lower, `{python} N['SeasonalNaive_wd80']`), the 95% score by `{python} f"{N['SeasonalNaive_w95_gain']:.0f}"`%. Coverage differences: `{python} N['SeasonalNaive_cd80']` at 80%, `{python} N['SeasonalNaive_cd95']` at 95%.
+- **Coverage against the target, K = 50** (per-window standard error in brackets, 10 windows):
+    - ETS: `{python} f"{N['ETS_conf_coverage_80']:.3f}"` at 80% (`{python} f"{N['ETS_cov80_se']:.3f}"`, `{python} N['ETS_cov80_txt']`) and `{python} f"{N['ETS_conf_coverage_95']:.3f}"` at 95% (`{python} f"{N['ETS_cov95_se']:.3f}"`, `{python} N['ETS_cov95_txt']`).
+    - Seasonal naive: `{python} f"{N['SeasonalNaive_conf_coverage_80']:.3f}"` (`{python} f"{N['SeasonalNaive_cov80_se']:.3f}"`, `{python} N['SeasonalNaive_cov80_txt']`) and `{python} f"{N['SeasonalNaive_conf_coverage_95']:.3f}"` (`{python} f"{N['SeasonalNaive_cov95_se']:.3f}"`, `{python} N['SeasonalNaive_cov95_txt']`).
+    - LightGBM: `{python} f"{N['LightGBM_conf_coverage_80']:.3f}"` (`{python} f"{N['LightGBM_cov80_se']:.3f}"`, `{python} N['LightGBM_cov80_txt']`) and `{python} f"{N['LightGBM_conf_coverage_95']:.3f}"` (`{python} f"{N['LightGBM_cov95_se']:.3f}"`, `{python} N['LightGBM_cov95_txt']`).
+    - The per-window 80% coverage of ETS ranges from `{python} f"{N['ETS_cov80_min']:.2f}"` to `{python} f"{N['ETS_cov80_max']:.2f}"`, of the seasonal naive from `{python} f"{N['SeasonalNaive_cov80_min']:.2f}"` to `{python} f"{N['SeasonalNaive_cov80_max']:.2f}"`: single days are far from the target even when the 10-day average is close.
+- **The lowest 80% Winkler score among all runs with intervals in this table** is `{python} N['best_any_chapter']`, `{python} N['best_any_model']`, `{python} N['best_any_iter']` (`{python} f"{N['best_any_w80']:.3f}"`), against `{python} f"{N['arima_winkler_80']:.3f}"` for the best ARIMA's model-based intervals (this chapter did not wrap ARIMA: one fit costs about 10 s). `{python} N['best_note']`
+- **LightGBM gets intervals it did not have.** With rolling conformal calibration its 80% Winkler score is `{python} f"{N['LightGBM_conf_winkler_80']:.3f}"`. Against conformal ETS the paired difference is `{python} N['el_w80']` at 80% and `{python} N['el_w95']` at 95%, while their point MAEs are not distinguishable (`{python} fmt_pc(N['pc']['ets_lgbm'])`). Same point accuracy, different interval quality: the point MAE does not decide the interval score.
+- **`mlforecast`'s `PredictionIntervals`** (one calibration model, not refitted) against rolling calibration: `{python} N['mlf_w80']` in 80% Winkler, `{python} N['mlf_w95']` at 95%, coverage `{python} N['mlf_c80']`. Its point MAE is `{python} f"{N['mlf_mae']:.3f}"` against `{python} f"{N['LightGBM_conf_mae']:.3f}"`, because its final models train on `{python} K_MAIN` more days. On this evidence the cheaper calibration costs nothing measurable in interval quality.
+- **ACI** does not help here: of `{python} N['aci_n']` Winkler comparisons with the plain conformal intervals it starts from (K = `{python} ACI_K`; three models, two levels), `{python} N['aci_w_lower']` are clearly lower and `{python} N['aci_w_higher']` clearly higher. Its 80% coverage differences are `{python} N['aci_c80']['SeasonalNaive']` (seasonal naive), `{python} N['aci_c80']['ETS']` (ETS) and `{python} N['aci_c80']['LightGBM']` (LightGBM). With 30 days of updates before the test, a short run for an online method, this is a weak test of ACI, not a verdict on it.
+- `{python} "Chapter 17's best interval run (" + N['ch17_model'] + ", " + N['ch17_iter'] + f") has an 80% Winkler score of {N['ch17_w80']:.3f} and coverage {N['ch17_c80']:.3f}." if N['has17'] else "Chapter 17 (probabilistic intervals) had not logged runs when this chapter was rendered, so its intervals are not in the table."`
+- **Single test day:** the conformal ETS 80% Winkler score is `{python} "lower" if N['s_ets_sharper'] else "higher"` than its model-based one (`{python} f"{N['ETS_conf_s_winkler_80']:.3f}"` against `{python} f"{N['ETS_nat_s_winkler_80']:.3f}"`), and for the seasonal naive it is `{python} "lower" if N['s_sn_sharper'] else "higher"`. Coverage on one day of 48 correlated points moves in steps of 0.02 and says little.
+
+## Calibration windows: stability against recency
+
+```{python}
+#| label: fig-k-sweep
+#| fig-cap: "Coverage (left) and 80% Winkler score (right) against the number of calibration days K, 10 test windows, read from MLflow. Log scale on K. Dotted lines in the left panel are the targets 0.80 and 0.95. Look at whether coverage approaches the target as K grows, and at what happens beyond 50 days for the seasonal naive."
+sweep = tracking.latest_runs("single-h48-cv10", chapter=CHAPTER).filter(
+    ~pl.col("iteration").str.contains("aci|mlf")).with_columns(
+    K=pl.col("iteration").str.extract(r"-k(\d+)$").cast(pl.Int64)).sort("model", "K")
+fig = make_subplots(rows=1, cols=2, subplot_titles=("Coverage", "Winkler score, 80%"))
+colors = {"SeasonalNaive": "#7f7f7f", "ETS": "#1f77b4", "LightGBM": "#2ca02c"}
+for m in ROLL:
+    d = sweep.filter(pl.col("model") == m)
+    for lv, dash in ((80, "solid"), (95, "dash")):
+        fig.add_scatter(x=d["K"], y=d[f"coverage_{lv}"], name=f"{m} {lv}%", mode="lines+markers",
+                        line=dict(color=colors[m], dash=dash), row=1, col=1)
+    fig.add_scatter(x=d["K"], y=d["winkler_80"], name=f"{m} Winkler 80%", mode="lines+markers",
+                    line=dict(color=colors[m]), showlegend=False, row=1, col=2)
+for lv in LEVELS:
+    fig.add_hline(y=lv / 100, line_dash="dot", line_color="black", row=1, col=1)
+fig.update_xaxes(type="log", title_text="calibration days K (log scale)")
+fig.update_yaxes(title_text="coverage (fraction)", row=1, col=1)
+fig.update_yaxes(title_text="Winkler score (kWh)", row=1, col=2)
+fig.update_layout(height=430, margin=dict(l=40, r=10, t=40, b=40))
+fig
+```
+
+```{python}
+#| label: numbers-sweep
+SW = {(r["model"], r["K"]): r for r in sweep.iter_rows(named=True)}
+for m in ROLL:
+    ks = K_SN if m == "SeasonalNaive" else K_COSTLY
+    for K in ks:
+        for met in ("coverage_80", "coverage_95", "winkler_80", "winkler_95"):
+            N[f"sw_{m}_{K}_{met}"] = SW[(m, K)][met]
+N["sn_best_k"] = min(K_SN, key=lambda K: SW[("SeasonalNaive", K)]["winkler_80"])
+# cost of the library route for the 10-window evaluation (10 x (K + 1) fits), from the measured cost per fit
+N["lib_cost"] = {(m, K): N_TEST * (K + 1) * PER_FIT[m] for m in ("ETS", "LightGBM") for K in (50, 100)}
+N["short_cost"] = {(m, K): (K + N_TEST) * PER_FIT[m] for m in ("ETS", "LightGBM") for K in (50, 100)}
+rng = lambda m, met, ks: (min(N[f"sw_{m}_{K}_{met}"] for K in ks), max(N[f"sw_{m}_{K}_{met}"] for K in ks))
+N["ets_c80_rng"], N["lgbm_c80_rng"] = rng("ETS", "coverage_80", K_COSTLY), rng("LightGBM", "coverage_80", K_COSTLY)
+N["sn_c80_rng"] = rng("SeasonalNaive", "coverage_80", K_SN)
+N["k_txt"] = (("**K moves coverage by a few points but not the Winkler score** on these 10 windows: a different K trades "
+               "width against misses at about the same total score." if N["k_clear_cov"] > 0 else
+               "On 10 windows, **the choice of K between 10 and 200 is not measurably important** for these models.")
+              if N["k_clear_wink"] == 0 else "Some choices of K change the Winkler score by more than its noise: see @tbl-noise.")
+N["sn200_vs_100"] ="lower" if N["sw_SeasonalNaive_200_coverage_80"] < N["sw_SeasonalNaive_100_coverage_80"] else "higher"
+```
+
+- **Cost.** One ETS fit on the full history takes about `{python} f"{N['per_fit']['ETS']:.1f}"` s. Calibrating with `ConformalIntervals(n_windows=50)` at forecast time refits 50 times per forecast, so the 10-window evaluation would take about `{python} f"{N['lib_cost'][('ETS', 50)] / 60:.0f}"` minutes (`{python} f"{N['lib_cost'][('ETS', 100)] / 60:.0f}"` minutes with the old notebook's K = 100). The rolling shortcut needs `{python} f"{N['short_cost'][('ETS', 50)]:.0f}"` s for K = 50. For LightGBM on 10 weeks (`{python} f"{N['per_fit']['LightGBM']:.2f}"` s per fit) the library route would cost `{python} f"{N['lib_cost'][('LightGBM', 50)]:.0f}"` s. In production, where one forecast is made per day, the calibration errors of past days can be stored instead of recomputed: the cost of conformal is then one fit per day, as for the model alone.
+- **Stability against recency.** The 80% coverage of ETS ranges from `{python} f"{N['ets_c80_rng'][0]:.3f}"` to `{python} f"{N['ets_c80_rng'][1]:.3f}"` over K = 10, 20 and 50, LightGBM from `{python} f"{N['lgbm_c80_rng'][0]:.3f}"` to `{python} f"{N['lgbm_c80_rng'][1]:.3f}"`, and the seasonal naive from `{python} f"{N['sn_c80_rng'][0]:.3f}"` to `{python} f"{N['sn_c80_rng'][1]:.3f}"` over K = 10 to 200. In the paired checks of K = 10 (all three models) and K = 200 (seasonal naive) against K = 50 (@tbl-noise), `{python} N['k_clear_wink']` of `{python} N['k_n_each']` Winkler differences and `{python} N['k_clear_cov']` of `{python} N['k_n_each']` coverage differences exceed two standard errors; the largest mean coverage difference is `{python} f"{N['k_max_cov']:.3f}"`. `{python} N['k_txt']`
+- **Choice for practice:** K between 20 and 50 daily windows. Below 19 the textbook 95% interval is not even finite, and above about 50 the pool mixes seasons (K = 200 covered less than K = 50 for the seasonal naive).
+
+## Diagnostics
+
+### Interval width by time of day
+
+```{python}
+#| label: fig-width
+#| fig-cap: "Half-width of the 80% and 95% intervals for each half hour of the last test day: ETS(A,N,A) conformal (K = 50) against its model-based interval. Look at how the conformal width follows the time of day while the model-based width grows slowly and smoothly with the step."
+last_conf = FR[("ETS", MAIN["ETS"])].filter(pl.col("cutoff") == last_cut).sort("ds")
+last_nat = NATIVE["ETS"].filter(pl.col("cutoff") == last_cut).sort("ds")
+fig = go.Figure()
+for lv, dash in ((80, "solid"), (95, "dash")):
+    fig.add_scatter(x=last_conf["ds"], y=(last_conf[f"ETS-hi-{lv}"] - last_conf["ETS"]), name=f"conformal {lv}%",
+                    line=dict(color="#1f77b4", dash=dash))
+    fig.add_scatter(x=last_nat["ds"], y=(last_nat[f"ETS-hi-{lv}"] - last_nat["ETS"]), name=f"model-based {lv}%",
+                    line=dict(color="#d62728", dash=dash))
+fig.update_layout(height=380, xaxis_title="Time (last test day)", yaxis_title="half-width (kWh per half hour)",
+                  margin=dict(l=40, r=10, t=10, b=40))
+fig
+```
+
+```{python}
+#| label: numbers-width
+hw = {lv: (last_conf[f"ETS-hi-{lv}"] - last_conf["ETS"]).to_numpy() for lv in LEVELS}
+hw_nat = {lv: (last_nat[f"ETS-hi-{lv}"] - last_nat["ETS"]).to_numpy() for lv in LEVELS}
+N["hw80_min"], N["hw80_max"] = float(hw[80].min()), float(hw[80].max())
+N["hw80_argmax"] = last_conf["ds"][int(hw[80].argmax())].strftime("%H:%M")
+N["hwnat80_min"], N["hwnat80_max"] = float(hw_nat[80].min()), float(hw_nat[80].max())
+# lower bounds below zero, conformal and model-based (10 windows)
+f_main = FR[("ETS", MAIN["ETS"])]
+N["neg_conf"] = float((f_main["ETS-lo-80"] < 0).mean())
+N["neg_nat"] = float((NATIVE["ETS"]["ETS-lo-80"] < 0).mean())
+N["w80_clip"] = float(score(f_main.with_columns(pl.col("ETS-lo-80").clip(lower_bound=0)), ["ETS"], series,
+                            levels=[80]).filter(pl.col("metric") == "winkler_80")["value"][0])
+# whole-day (path) coverage: share of test days with all 48 points inside the 80% interval
+inside = matrix(f_main.with_columns(ok=pl.col("y").is_between(pl.col("ETS-lo-80"), pl.col("ETS-hi-80")).cast(pl.Float64)), "ok")
+N["path_cov"] = float((inside.min(axis=1) == 1).mean())
+N["n_days_all_in"] = int((inside.min(axis=1) == 1).sum())
+N["hw80_ratio"] = N["hw80_max"] / N["hw80_min"]
+N["nat_flat"] = N["hwnat80_max"] / N["hwnat80_min"] - 1 < 0.05  # model-based width changes by less than 5% over the day
+assert N["nat_flat"], "takeaways: the model-based width barely changes over the day"
+```
+
+- **The conformal width follows the time of day.** On the last test day the 80% half-width of conformal ETS ranges from `{python} f"{N['hw80_min']:.2f}"` to `{python} f"{N['hw80_max']:.2f}"` kWh (a factor of `{python} f"{N['hw80_ratio']:.0f}"`), widest at `{python} N['hw80_argmax']`, close to the household's usual late morning peak. The model-based half-width is `{python} f"{N['hwnat80_min']:.2f}"` to `{python} f"{N['hwnat80_max']:.2f}"` kWh: `{python} "practically constant over the day" if N['nat_flat'] else "varying over the day"`. A plausible reading of the Winkler gain (not tested separately): the model-based interval is too wide at night and too narrow at the peak, the per-step conformal quantile is not.
+- **Negative lower bounds.** `{python} f"{100 * N['neg_conf']:.0f}"`% of the conformal 80% lower bounds are below zero, against `{python} f"{100 * N['neg_nat']:.0f}"`% for the model-based ones. Clipping the conformal bounds at zero changes the 80% Winkler score from `{python} f"{N['ETS_conf_winkler_80']:.3f}"` to `{python} f"{N['w80_clip']:.3f}"` and cannot change coverage. The logged scores are unclipped, like the references.
+- **Per-step, not per-day, coverage.** On `{python} N['n_days_all_in']` of the `{python} N_TEST` test days all 48 half hours fall inside their 80% intervals. Per-step intervals say nothing about the whole daily profile; a band for the whole day needs a joint method (see the appendix).
+
+### Are the calibration days exchangeable with the test days?
+
+```{python}
+#| label: fig-drift
+#| fig-cap: "Daily MAE of the weekly seasonal naive over the last 210 forecast origins (the pool its calibration windows are drawn from) and the 10 test days (shaded). Look at the spells of high and low error and at the level in the test days compared with the summer."
+sn_err = np.abs(matrix(ROLL["SeasonalNaive"], "y") - matrix(ROLL["SeasonalNaive"], "SeasonalNaive")).mean(axis=1)
+ets_err = np.abs(matrix(ROLL["ETS"], "y") - matrix(ROLL["ETS"], "ETS")).mean(axis=1)
+sn_cuts = ROLL["SeasonalNaive"]["cutoff"].unique().sort()
+fig = go.Figure()
+fig.add_scatter(x=sn_cuts, y=sn_err, mode="lines+markers", name="weekly seasonal naive", marker=dict(size=4))
+fig.add_scatter(x=ROLL["ETS"]["cutoff"].unique().sort(), y=ets_err, mode="lines+markers", name="ETS(A,N,A)",
+                marker=dict(size=4))
+fig.add_vrect(x0=test_cuts.min(), x1=test_cuts.max(), fillcolor="gray", opacity=0.2, line_width=0)
+fig.update_layout(height=380, xaxis_title="forecast origin", yaxis_title="daily MAE (kWh per half hour)",
+                  margin=dict(l=40, r=10, t=10, b=40))
+fig
+```
+
+```{python}
+#| label: numbers-exch
+def lag1(x):
+    x = np.asarray(x) - np.mean(x)
+    return float((x[1:] * x[:-1]).sum() / (x * x).sum())
+
+
+N["ac1_sn"], N["ac1_ets"] = lag1(sn_err), lag1(ets_err)
+N["ac_band"] = 2 / np.sqrt(len(sn_err))  # rough 95% band for white noise
+N["ac_band_ets"] = 2 / np.sqrt(len(ets_err))
+n_cal = len(sn_err) - N_TEST
+N["sn_err_first"] = float(sn_err[: n_cal // 2].mean())  # first half of the 200 calibration days
+N["sn_err_second"] = float(sn_err[n_cal // 2: n_cal].mean())
+N["sn_err_test"] = float(sn_err[n_cal:].mean())
+N["sn_first_month"] = sn_cuts[0].strftime("%B %Y")
+assert N["sn_err_first"] < N["sn_err_second"] and N["sn_err_first"] < N["sn_err_test"], "text: older days had smaller errors"
+N["max_dev"] = max(abs(N[f"{m}_conf_coverage_{lv}"] - lv / 100) for m in ROLL for lv in LEVELS)
+N["ac_sn_txt"] ="outside" if abs(N["ac1_sn"]) > N["ac_band"] else "inside"
+N["ac_ets_txt"] = "outside" if abs(N["ac1_ets"]) > N["ac_band_ets"] else "inside"
+```
+
+- For the seasonal naive, going from 100 to 200 days makes the 80% coverage `{python} N['sn200_vs_100']` (`{python} f"{N['sw_SeasonalNaive_100_coverage_80']:.3f}"` to `{python} f"{N['sw_SeasonalNaive_200_coverage_80']:.3f}"`). The 200-day pool reaches back to `{python} N['sn_first_month']`, when errors were smaller (diagnostics below). This is the direction the recency argument predicts; the paired coverage check of K = 200 against K = 50 is `{python} fmt_t(nz('SeasonalNaive: K=200 vs K=50', 80, 'cov'))`.
+
+- **Consecutive days are not exchangeable.** The lag 1 autocorrelation of the seasonal naive's daily MAE over `{python} N['n_roll_sn']` days is `{python} f"{N['ac1_sn']:.2f}"`, `{python} N['ac_sn_txt']` the rough white-noise band of ±`{python} f"{N['ac_band']:.2f}"`: bad days come in spells. For ETS over `{python} N['n_roll']` days it is `{python} f"{N['ac1_ets']:.2f}"`, `{python} N['ac_ets_txt']` its band of ±`{python} f"{N['ac_band_ets']:.2f}"` (a shorter series, so a weaker test).
+- **The error level drifts.** The seasonal naive's mean daily MAE is `{python} f"{N['sn_err_first']:.3f}"` kWh in the first 100 of its 200 calibration days (from `{python} N['sn_first_month']`), `{python} f"{N['sn_err_second']:.3f}"` in the last 100 and `{python} f"{N['sn_err_test']:.3f}"` in the 10 test days. A pool of old days underestimates winter errors.
+- **What this means for the guarantee:** neither condition of the finite-sample theorem holds. The coverages measured above are therefore empirical results for this household and these winter days, not consequences of the theorem. With K = 50 they are within `{python} f"{N['max_dev']:.3f}"` of their targets across the three models and two levels. The recent calibration days resembled the test days in error level (above), which is the condition the theory section named; whether that is why coverage held is a hypothesis.
+
+## Takeaways
+
+- Conformal prediction turns any point forecaster into an interval forecaster using only its recent out-of-sample errors: one quantile per step of the horizon, here one per half hour of the day.
+- **On this household it beat the model-based intervals of the same models.** Same point forecasts, 80% Winkler score `{python} f"{N['ETS_w80_gain']:.0f}"`% lower for ETS(A,N,A) and `{python} f"{N['SeasonalNaive_w80_gain']:.0f}"`% lower for the seasonal naive, each gap more than two standard errors over 10 windows. The conformal width follows the daily profile; the model-based width barely changes over the day.
+- **The guarantee does not transfer to time series.** Daily errors come in spells and drift with the season. Measured coverage with 50 calibration days was within `{python} f"{N['max_dev']:.3f}"` of the targets, but individual days ranged from `{python} f"{N['ETS_cov80_min']:.2f}"` to `{python} f"{N['ETS_cov80_max']:.2f}"` (ETS, 80%), and on `{python} N['n_days_all_in']` of the `{python} N_TEST` test days all 48 half hours were inside the 80% band.
+- **The number of calibration windows mattered less than its cost.** K from 10 to 200 never changed the Winkler score by more than its noise and moved coverage by at most `{python} f"{N['k_max_cov']:.3f}"`, while the library route costs K refits per forecast (about `{python} f"{N['lib_cost'][('ETS', 50)] / 60:.0f}"` minutes for a 10-window ETS evaluation with K = 50). Reuse past forecast errors instead of refitting.
+- `mlforecast`'s one-model calibration and ACI gave no measurable gain over plain rolling conformal on these 10 windows.
+- **When to use it:** for any model without trustworthy intervals (gradient boosting, neural networks, ensembles), and as a check on model-based intervals. Calibrate on 20 to 50 recent, same-season forecast windows, use one quantile per horizon step, clip at zero for non-negative targets, and monitor coverage over time instead of trusting the theorem.
+
+## Exercises
+
+1. Replace the absolute error by a **scaled** score, $s = |y - \hat y| / \hat\sigma_h$ with $\hat\sigma_h$ the standard deviation of the calibration errors at step $h$, and compare the Winkler score with the plain version. Does it change anything when $\hat q_h$ is already per step?
+2. Use **signed** errors and separate lower and upper quantiles (an asymmetric interval). Does it fix the negative lower bounds?
+3. Run ACI with $\gamma \in \{0.005, 0.02, 0.05\}$. How does the per-window spread of coverage change?
+4. Use only the calibration days with the same weekday as the test day ($K = 7$ or 14 Mondays). Does coverage move towards the target?
+
+## Further reading
+
+- Angelopoulos & Bates (2023), [*Conformal Prediction: A Gentle Introduction*](https://arxiv.org/abs/2107.07511), Foundations and Trends in Machine Learning.
+- Stankeviciute, Alaa & van der Schaar (2021), *Conformal Time-series Forecasting*, NeurIPS (per-step calibration for multi-step forecasts).
+- Gibbs & Candès (2021), [*Adaptive Conformal Inference Under Distribution Shift*](https://arxiv.org/abs/2106.00170), NeurIPS.
+- Barber, Candès, Ramdas & Tibshirani (2023), [*Conformal prediction beyond exchangeability*](https://arxiv.org/abs/2202.13415), Annals of Statistics.
+- Xu & Xie (2021), *Conformal prediction interval for dynamic time-series* (EnbPI), ICML.
+- [StatsForecast conformal prediction tutorial](https://nixtlaverse.nixtla.io/statsforecast/docs/tutorials/conformalprediction.html) and [MLForecast prediction intervals](https://nixtlaverse.nixtla.io/mlforecast/docs/how-to-guides/prediction_intervals.html).

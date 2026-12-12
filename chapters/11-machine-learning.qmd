@@ -67,7 +67,7 @@ $$f(\mathbf z_t) = \beta_0 + \sum_{j=1}^{p}\beta_j z_{j,t}$$
 - **Learns:** one global slope per feature. Low variance, high bias: it cannot represent an interaction such as "the weekly lag matters on Saturdays only" unless we build that feature by hand.
 - **Hyperparameters:** none (add regularisation, Ridge or Lasso, if features are many and correlated).
 - **Extrapolation:** continues the fitted plane outside the training range.
-- Calendar numbers need care: "hour 23 and hour 0 are neighbours" is not something a linear weight on the number 0 to 47 can express. This is a reason the linear model benefits less from calendar features than trees do.
+- Calendar numbers need care: "hour 23 and hour 0 are neighbours" is not something a linear weight on the number 0 to 47 can express. A tree can cut the half hour into any set of intervals. We therefore expect calendar columns, coded as plain integers, to help a tree ensemble more than a linear model (a hypothesis; the results below test the direction, not the reason).
 
 ### Decision tree
 
@@ -100,11 +100,11 @@ $$F_m(\mathbf z)=F_{m-1}(\mathbf z)+\eta\,h_m(\mathbf z)$$
 - XGBoost grows trees level by level, LightGBM grows the leaf with the largest gain first (leaf-wise) and bins feature values into histograms, which makes it fast.
 - **Extrapolation:** none in the sense that matters: the sum of many step functions is a step function, so it does not continue a trend.
 
-### Why trees cannot extrapolate, and why it matters here
+### Why trees cannot extrapolate, and when it matters
 
 - A tree prediction is a mean of training targets, so $\min_t y_t \le \hat y \le \max_t y_t$ for every tree, forest or boosted ensemble fitted on a window (boosted sums can step slightly outside, but they do not continue a trend).
 - Households change: a new appliance, someone working from home, a holiday. If the level of use **shifts above the training range**, a tree-based model keeps predicting values from the old range, while a linear model on lag features follows the new level.
-- The figure below shows the mechanism on a toy ramp, not on our data.
+- The figure below shows the mechanism on a toy ramp, not on our data. Whether the limit binds for our household is checked on the test windows in the diagnostics section ("Does the extrapolation limit bind here?").
 
 ```{python}
 #| label: fig-extrapolation
@@ -134,6 +134,7 @@ fig
 - **Recursive error compounding.** Predictions are fed back as lags, so an error early in the day affects later steps through lag 1, lag 2 and the rolling means.
 - **Level shifts and trends** are handled poorly by trees (above) and by any model trained on a window that does not contain the new level.
 - **Training window.** Chapter 06 found that how much history to train on changed the result more than any other choice. Here we train on a short recent window (see below) and treat that as part of the setup, not as a tuned result.
+- **Warm-up rows are lost.** A row needs every lag and rolling mean to be defined, so the first rows of the training window are dropped before fitting (counted in the feature sets section).
 - **Future temperature.** Temperature is only usable if its value is known over the forecast horizon. We assume a **weather forecast is available and perfect**: we feed the observed temperature of the forecast window. The temperature results are therefore a best case, as in chapter 06.
 - **Leakage through rolling means.** A rolling mean must be computed on lagged values only. `mlforecast` does this by construction (the transform is applied to a lag).
 
@@ -175,7 +176,7 @@ FEATURE_SETS = {
     "v3-lags-rolling-calendar": dict(rolling=True, calendar=True, temperature=False),
     "v4-lags-rolling-calendar-temp": dict(rolling=True, calendar=True, temperature=True),
 }
-BEST_SET = "v4-lags-rolling-calendar-temp"
+RICHEST_SET = "v4-lags-rolling-calendar-temp"
 
 
 def training_window(df, cfg):
@@ -200,14 +201,23 @@ def frame_for(feature_set):
     return base if FEATURE_SETS[feature_set]["temperature"] else base.drop("temperature")
 
 
-probe = make_mlf({}, BEST_SET).preprocess(frame_for(BEST_SET).tail(1000), static_features=[])
+probe = make_mlf({}, RICHEST_SET).preprocess(frame_for(RICHEST_SET).tail(1000), static_features=[])
 N["feature_cols"] = [c for c in probe.columns if c not in ("unique_id", "ds", "y")]
 N["n_features"] = len(N["feature_cols"])
+N["n_sets"] = len(FEATURE_SETS)
+N["warmup"] = 1000 - probe.height  # rows dropped because a lag or rolling mean is undefined
+N["warmup_v1"] = 1000 - make_mlf({}, "v1-lags").preprocess(frame_for("v1-lags").tail(1000), static_features=[]).height
+N["train_rows"] = WEEKS * config.WEEK_LENGTH
+cv10 = config.PROTOCOLS["single-h48-cv10"]
+N["n_windows"] = cv10["n_windows"]
+N["extra_days_last"] = (cv10["n_windows"] - 1) * cv10["step_size"] // config.SEASON_LENGTH
 ```
 
 - The richest set has `{python} N['n_features']` columns: `{python} ", ".join(N['feature_cols'])`.
 - `{python} N['temp_nulls']` missing temperature values are filled from neighbouring hours.
-- Every model is trained on the **last `{python} WEEKS` weeks** before each forecast origin (plus the 48-step test span). A short window keeps the chapter cheap, and chapter 06 showed that recent history can beat the full history. The window length was chosen for cost, not tuned on test scores.
+- The data frame is cut once, so that the **first** forecast origin has the last `{python} WEEKS` weeks (`{python} N['train_rows']` half hours) of history before it. `cross_validation` refits on everything before each cutoff, so later windows see a few more days (`{python} N['extra_days_last']` extra days for the last of the `{python} N['n_windows']` windows).
+- The first `{python} N['warmup']` rows of that window (`{python} N['warmup_v1']` for the lags-only set) have an undefined lag or rolling mean and are dropped before fitting.
+- A short window keeps the chapter cheap, and chapter 06 showed that recent history can beat the full history. The window length was chosen for cost, not tuned on test scores.
 
 ### Temperature at forecast time, explicitly
 
@@ -215,13 +225,13 @@ N["n_features"] = len(N["feature_cols"])
 #| label: xdf-demo
 #| echo: true
 # Fit on everything before the last day, then forecast that day with a future temperature table X_df.
-train = training_window(frame_for(BEST_SET), config.PROTOCOLS["single-h48"]).head(-config.H)
+train = training_window(frame_for(RICHEST_SET), config.PROTOCOLS["single-h48"]).head(-config.H)
 future = series.select("unique_id", "ds", "temperature").tail(config.H)  # the forecast-window weather
-mf = make_mlf({"LR": LinearRegression()}, BEST_SET)
+mf = make_mlf({"LR": LinearRegression()}, RICHEST_SET)
 mf.fit(train, static_features=[])
 manual = mf.predict(h=config.H, X_df=future)
-cv_check = make_mlf({"LR": LinearRegression()}, BEST_SET).cross_validation(
-    training_window(frame_for(BEST_SET), config.PROTOCOLS["single-h48"]),
+cv_check = make_mlf({"LR": LinearRegression()}, RICHEST_SET).cross_validation(
+    training_window(frame_for(RICHEST_SET), config.PROTOCOLS["single-h48"]),
     h=config.H, n_windows=1, step_size=config.STEP_SIZE, static_features=[],
 )
 N["xdf_diff"] = float(np.abs(manual["LR"].to_numpy() - cv_check["LR"].to_numpy()).max())
@@ -232,9 +242,9 @@ N["xdf_diff"] = float(np.abs(manual["LR"].to_numpy() - cv_check["LR"].to_numpy()
 
 ## Fit on London data
 
-Eleven variants. Each runs under both protocols (`single-h48` and `single-h48-cv10`), so 22 logged runs.
+Each variant runs under both protocols (`single-h48` and `single-h48-cv10`); the counts are below the code.
 
-- **Feature-set progression** for the two models that show it best: `LinearRegression` and `LightGBM`, each on all four sets (`v1` to `v4`).
+- **Feature-set progression** for one cheap and one flexible learner: `LinearRegression` and `LightGBM`, each on every set (`v1` to `v4`).
 - **Other learners** (decision tree, random forest, XGBoost) only on the richest set (`v4`). This is a cost decision made before seeing results: it means the learner comparison at `v4` is fair, but we cannot say whether `v4` is the best set for the decision tree, the forest or XGBoost.
 - Fixed seeds (`config.SEED`) everywhere.
 
@@ -260,10 +270,17 @@ MODELS = {  # short column prefix -> (MLflow model name, family, factory, hyperp
 }
 PLAN = (
     [("LR", s) for s in FEATURE_SETS]
-    + [("DT", BEST_SET), ("RF", BEST_SET)]
+    + [("DT", RICHEST_SET), ("RF", RICHEST_SET)]
     + [("LGBM", s) for s in FEATURE_SETS]
-    + [("XGB", BEST_SET)]
+    + [("XGB", RICHEST_SET)]
 )
+# the theory section quotes these settings: fail loudly if they change
+assert MODELS["DT"][3] == dict(max_depth=8, min_samples_leaf=10)
+assert MODELS["RF"][3] == dict(n_estimators=100, max_depth=10, min_samples_leaf=5, max_features=0.5)
+assert all(MODELS[p][3]["n_estimators"] == 200 and MODELS[p][3]["learning_rate"] == 0.05
+           and MODELS[p][3]["max_depth"] == 6 for p in ("XGB", "LGBM"))
+N["n_variants"] = len(PLAN)
+N["n_logged"] = 2 * len(PLAN)  # two protocols
 
 
 def column(prefix, feature_set):
@@ -312,7 +329,8 @@ N["slowest"] = max(secs_cv10, key=secs_cv10.get)
 N["slowest_seconds"] = secs_cv10[N["slowest"]]
 ```
 
-- Each fit is `n_windows` refits plus recursive forecasts. All 11 variants took `{python} f"{N['total_seconds']:.0f}"` seconds over 10 windows; the slowest was `{python} N['slowest']` (`{python} f"{N['slowest_seconds']:.0f}"` s).
+- `{python} N['n_variants']` variants, each under two protocols: `{python} N['n_logged']` logged runs.
+- Each fit is `n_windows` refits plus recursive forecasts. All `{python} N['n_variants']` variants took `{python} f"{N['total_seconds']:.0f}"` seconds over `{python} N['n_windows']` windows; the slowest was `{python} N['slowest']` (`{python} f"{N['slowest_seconds']:.0f}"` s).
 
 ## Results
 
@@ -344,12 +362,14 @@ res_single, res_cv10 = results("single-h48"), results("single-h48-cv10")
 ```{python}
 #| label: tbl-results-single
 #| tbl-cap: "Machine learning variants and reference models on the single test day (single-h48), sorted by MAE. Noisy: one day only."
+#| output: asis
 print(res_single.to_markdown(index=False, floatfmt=".3f", missingval="-"))
 ```
 
 ```{python}
 #| label: tbl-results-cv10
 #| tbl-cap: "The same models averaged over 10 daily windows (single-h48-cv10), sorted by MAE. Trust this table over the single-day one."
+#| output: asis
 print(res_cv10.to_markdown(index=False, floatfmt=".3f", missingval="-"))
 ```
 
@@ -393,28 +413,108 @@ for prefix in ("LR", "LGBM"):
     N[f"{prefix}_best_set"] = list(FEATURE_SETS)[int(np.argmin(maes))]
 
 # learners on the richest feature set (cv10)
-top = {p: N[f"c_{column(p, BEST_SET)}"] for p in MODELS}
+top = {p: N[f"c_{column(p, RICHEST_SET)}"] for p in MODELS}
 N["learner_order"] = sorted(top, key=top.get)
 N["top"] = top
-N["secs"] = {p: secs_cv10[column(p, BEST_SET)] for p in MODELS}
+N["secs"] = {p: secs_cv10[column(p, RICHEST_SET)] for p in MODELS}
 N["tree_vs_lr"] = pct(top["DT"], top["LR"])
 N["rf_vs_dt"] = pct(top["RF"], top["DT"])
 N["lgbm_vs_rf"] = pct(top["LGBM"], top["RF"])
 N["xgb_vs_lgbm"] = pct(top["XGB"], top["LGBM"])
-N["s_vs_c_rank_same"] = (
-    ml_single.sort_values("mae")["model"].tolist()[:1] == ml_cv10.sort_values("mae")["model"].tolist()[:1]
-)
+N["s_same_winner"] = (N["best_single_model"], N["best_single_iter"]) == (N["best_model"], N["best_iter"])
+N["s_n_beat_sn"] = int((ml_single["mae"] < N["s_sn"]).sum())
+N["n_ml_rows"] = len(ml_single)
+# best ARIMA (chapter 05) on 10 windows, and the cost of the three closest models
+arima = res_cv10[res_cv10["chapter"] == "05-arima"].iloc[0]
+N["c_arima"], N["arima_iter"] = float(arima["mae"]), arima["iteration"]
+N["fit_best"] = float(best_row["fit_seconds"])
+N["fit_ets"] = get(res_cv10, "04-exponential-smoothing", "v4-ana-s48", col="fit_seconds")
+N["fit_arima"] = float(arima["fit_seconds"])
 ```
 
-- On 10 windows, `{python} N['n_beat_sn']` of the `{python} N['n_runs']` machine learning runs have a lower MAE than the weekly seasonal naive (`{python} f"{N['c_sn']:.3f}"`).
-- The lowest 10-window MAE in this chapter is **`{python} N['best_model']`, `{python} N['best_iter']`**: `{python} f"{N['best_mae']:.3f}"`, which is `{python} f"{N['best_vs_sn']:+.1f}"`% relative to the weekly seasonal naive (negative is better) and `{python} f"{pct(N['best_mae'], N['c_ets']):+.1f}"`% relative to the best ETS (`{python} f"{N['c_ets']:.3f}"`).
-- On the single test day the lowest MAE is `{python} f"{N['best_single_mae']:.3f}"` (`{python} N['best_single_model']`, `{python} N['best_single_iter']`); the weekly seasonal naive scores `{python} f"{N['s_sn']:.3f}"`. The single-day and 10-window winners are the same model: `{python} N['s_vs_c_rank_same']`.
+### Is a difference larger than its noise?
+
+- Ten windows is a small sample, and some days are much harder than others for every model. A cheap yardstick: compute each model's MAE **per window**, take the paired difference between two models over the `{python} N['n_windows']` windows, and compare the mean difference with its standard error ($\text{sd}/\sqrt{n}$).
+- If the mean difference is within about two standard errors of zero, we call the two models **not distinguishable** on this evidence and do not rank them.
+- The reference forecasts are read back from the `forecasts.parquet` artifact of their MLflow runs; this chapter's per-window errors come from the cross-validation frame above.
+
+```{python}
+#| label: noise
+#| warning: false
+import os
+os.environ["MLFLOW_ENABLE_ARTIFACTS_PROGRESS_BAR"] = "false"
+
+
+def per_window(cv, col, ycol="y"):
+    """MAE of one forecast column in each cross-validation window, sorted by cutoff."""
+    return cv.group_by("cutoff").agg((pl.col(col) - pl.col(ycol)).abs().mean().alias("mae")).sort("cutoff")
+
+
+runs10 = tracking.latest_runs("single-h48-cv10")
+
+
+def ref_window(run_row):
+    return per_window(tracking.load_forecasts(run_row["run_id"][0]), "y_hat")
+
+
+ref_rows = {
+    "weekly seasonal naive": runs10.filter((pl.col("chapter") == "03-baselines") & (pl.col("iteration") == "v2-weekly-s336")),
+    "best ETS": runs10.filter((pl.col("chapter") == "04-exponential-smoothing") & (pl.col("iteration") == "v4-ana-s48")),
+    "best ARIMA": best_of(runs10, "05-arima"),
+}
+PW = {name: ref_window(r) for name, r in ref_rows.items()}
+for p, fs in PLAN:
+    PW[column(p, fs)] = per_window(cv_cv10, column(p, fs))
+cutoffs = PW[BEST_COL]["cutoff"].to_list()
+assert all(v["cutoff"].to_list() == cutoffs for v in PW.values()), "windows differ between runs"
+
+
+def paired(a, b):
+    """Mean and standard error of the per-window MAE difference a - b, and the verdict."""
+    d = PW[a]["mae"].to_numpy() - PW[b]["mae"].to_numpy()
+    mean, se = float(d.mean()), float(d.std(ddof=1) / np.sqrt(len(d)))
+    verdict = "lower" if mean < -2 * se else "higher" if mean > 2 * se else "not distinguishable"
+    return dict(a=a, b=b, diff=mean, se=se, ratio=mean / se, a_better=int((d < 0).sum()), verdict=verdict)
+
+
+COMPARISONS = (
+    [(BEST_COL, r) for r in ("weekly seasonal naive", "best ETS", "best ARIMA")]
+    + [(column(p, b), column(p, a)) for p in ("LR", "LGBM") for a, b in zip(list(FEATURE_SETS)[:-1], list(FEATURE_SETS)[1:])]
+    + [(column("DT", RICHEST_SET), column("LR", RICHEST_SET)), (column("RF", RICHEST_SET), column("DT", RICHEST_SET)),
+       (column("LGBM", RICHEST_SET), column("RF", RICHEST_SET)), (column("XGB", RICHEST_SET), column("LGBM", RICHEST_SET)),
+       (column("LGBM", RICHEST_SET), column("LR", RICHEST_SET))]
+)
+NOISE = {(a, b): paired(a, b) for a, b in COMPARISONS}
+N["noise"] = {f"{a}|{b}": v for (a, b), v in NOISE.items()}
+nz = lambda a, b: NOISE[(a, b)]
+sn_w = PW["weekly seasonal naive"]["mae"].to_numpy()
+N["sn_last_rank"] = int((sn_w < sn_w[-1]).sum() + 1)
+N["n_ml_beat_sn_2se"] = sum(paired(column(p, fs), "weekly seasonal naive")["verdict"] == "lower" for p, fs in PLAN)
+N["n_ml_beat_sn_2se_txt"] = "None" if N["n_ml_beat_sn_2se"] == 0 else f"Only {N['n_ml_beat_sn_2se']}"
+# the takeaways say the best run is level with ETS and ARIMA: fail loudly if that changes
+assert all(nz(BEST_COL, r)["verdict"] == "not distinguishable" for r in ("best ETS", "best ARIMA"))
+```
+
+```{python}
+#| label: tbl-noise
+#| tbl-cap: "Paired per-window comparisons on the 10 windows. diff is the mean of MAE(a) minus MAE(b) in kWh (negative: a is better), se its standard error, ratio = diff / se, 'a better' the number of windows where a has the lower MAE. A verdict of 'lower' or 'higher' needs |ratio| above 2."
+#| output: asis
+tbl = pd.DataFrame(NOISE.values()).rename(columns={"a_better": "a better"})
+print(tbl.to_markdown(index=False, floatfmt=".4f"))
+```
+
+- On `{python} N['n_windows']` windows, `{python} N['n_beat_sn']` of the `{python} N['n_runs']` machine learning runs have a lower MAE than the weekly seasonal naive (`{python} f"{N['c_sn']:.3f}"`). `{python} N['n_ml_beat_sn_2se_txt']` of them `{python} 'is' if N['n_ml_beat_sn_2se'] == 1 else 'are'` lower by more than two standard errors.
+- The lowest 10-window MAE in this chapter is **`{python} N['best_model']`, `{python} N['best_iter']`**: `{python} f"{N['best_mae']:.3f}"`, `{python} f"{N['best_vs_sn']:+.1f}"`% relative to the weekly seasonal naive. It was picked as the lowest of `{python} N['n_runs']` variants on the same windows it is scored on, which flatters it.
+- Against the weekly seasonal naive the paired difference is `{python} f"{nz(BEST_COL, 'weekly seasonal naive')['diff']:+.3f}"` kWh (`{python} f"{nz(BEST_COL, 'weekly seasonal naive')['ratio']:+.1f}"` standard errors, better in `{python} nz(BEST_COL, 'weekly seasonal naive')['a_better']` of `{python} N['n_windows']` windows): **`{python} nz(BEST_COL, 'weekly seasonal naive')['verdict']`**.
+- Against the best ETS (`{python} f"{N['c_ets']:.3f}"`) it is `{python} f"{nz(BEST_COL, 'best ETS')['diff']:+.3f}"` kWh (`{python} f"{nz(BEST_COL, 'best ETS')['ratio']:+.1f}"` SE): **`{python} nz(BEST_COL, 'best ETS')['verdict']`**. Against the best ARIMA (`{python} N['arima_iter']`, `{python} f"{N['c_arima']:.3f}"`) it is `{python} f"{nz(BEST_COL, 'best ARIMA')['diff']:+.3f}"` kWh (`{python} f"{nz(BEST_COL, 'best ARIMA')['ratio']:+.1f}"` SE): **`{python} nz(BEST_COL, 'best ARIMA')['verdict']`**. The ARIMA reference is also the best of several specifications on these windows.
+- On the single test day the lowest machine learning MAE is `{python} f"{N['best_single_mae']:.3f}"` (`{python} N['best_single_model']`, `{python} N['best_single_iter']`), while the weekly seasonal naive scores `{python} f"{N['s_sn']:.3f}"`: `{python} N['s_n_beat_sn']` of `{python} N['n_ml_rows']` machine learning runs beat it on that day. The single day `{python} "has the same winner as" if N['s_same_winner'] else "has a different winner from"` the 10-window table but `{python} "agrees" if (N['s_n_beat_sn'] > 0) == (N['n_beat_sn'] > 0) else "disagrees"` with it on whether any model beats the naive. Among the naive's `{python} N['n_windows']` daily errors, the last day ranks `{python} N['sn_last_rank']` (1 = lowest error): one day says little, trust the 10-window table.
 
 ### Feature sets
 
 ```{python}
 #| label: tbl-feature-progression
 #| tbl-cap: "10-window MAE as features are added, for the two models that ran all four sets. 'change' is the percent change from the previous set (negative is better)."
+#| output: asis
 rows = []
 for prefix in ("LR", "LGBM"):
     prev = None
@@ -426,20 +526,71 @@ for prefix in ("LR", "LGBM"):
 print(pd.DataFrame(rows).to_markdown(index=False, floatfmt=".3f", missingval="-"))
 ```
 
-- **Linear regression:** the four sets change MAE by `{python} ", ".join(f"{v:+.1f}%" for v in N['LR_steps'])` (v1 to v2, v2 to v3, v3 to v4). Over all steps: `{python} f"{N['LR_total']:+.1f}"`%. Lowest of the four: `{python} N['LR_best_set']`.
+```{python}
+#| label: feature-noise
+steps = list(zip(list(FEATURE_SETS)[:-1], list(FEATURE_SETS)[1:]))
+step_name = {"v2-lags-rolling": "rolling", "v3-lags-rolling-calendar": "calendar", "v4-lags-rolling-calendar-temp": "temp"}
+for p in ("LR", "LGBM"):
+    for a, b in steps:
+        r = nz(column(p, b), column(p, a))
+        N[f"{p}_{step_name[b]}"] = r  # adding the features of set b to set a
+# structural claims in the text below
+assert max(N["LGBM_steps"], key=abs) == N["LGBM_steps"][1], "calendar is no longer the largest LightGBM step"
+assert N["LGBM_calendar"]["verdict"] == "lower", "calendar no longer clearly helps LightGBM"
+assert all(N[f"{p}_temp"]["verdict"] != "lower" for p in ("LR", "LGBM")), "temperature now helps: rewrite"
+r = N["LGBM_temp"]
+N["temp_note"] = (
+    "within noise, so the reading is \"no gain\"" if r["verdict"] == "not distinguishable"
+    else "a ratio this close to 2 is a borderline call, so the safe reading is \"no gain\", not \"temperature hurts\""
+    if r["ratio"] < 3 else "with this margin, adding temperature made LightGBM worse on these windows"
+)
+fmt_step = lambda r: f"{r['ratio']:+.1f} SE, better in {r['a_better']} of {N['n_windows']} windows: {r['verdict']}"
+```
+
+- **Linear regression:** the steps change MAE by `{python} ", ".join(f"{v:+.1f}%" for v in N['LR_steps'])` (v1 to v2, v2 to v3, v3 to v4), `{python} f"{N['LR_total']:+.1f}"`% overall. Lowest of the four: `{python} N['LR_best_set']`.
+    - Rolling means: `{python} fmt_step(N['LR_rolling'])`.
+    - Calendar: `{python} fmt_step(N['LR_calendar'])`. Temperature: `{python} fmt_step(N['LR_temp'])`.
 - **LightGBM:** the same steps change MAE by `{python} ", ".join(f"{v:+.1f}%" for v in N['LGBM_steps'])`, `{python} f"{N['LGBM_total']:+.1f}"`% overall. Lowest of the four: `{python} N['LGBM_best_set']`.
+    - Rolling means: `{python} fmt_step(N['LGBM_rolling'])`.
+    - Calendar: `{python} fmt_step(N['LGBM_calendar'])`.
+    - Temperature: `{python} fmt_step(N['LGBM_temp'])`.
+- Reading: the calendar step is the one that separates the two learners. It is the largest change for LightGBM and `{python} N['LR_calendar']['verdict']` for linear regression, in line with the hypothesis in the linear regression section (integer calendar codes suit trees). The test supports the direction, not the reason.
+- Temperature, even as a perfect forecast, does not measurably lower the error of either learner. For LightGBM the MAE is `{python} N['LGBM_temp']['verdict']` with it (`{python} f"{N['LGBM_steps'][2]:+.1f}"`%, `{python} f"{N['LGBM_temp']['ratio']:+.1f}"` SE); `{python} N['temp_note']`. Why it does not help is not tested here.
 
 ### Learners on the richest feature set
 
 ```{python}
 #| label: tbl-learners
 #| tbl-cap: "All five learners on the same features (v4), 10 windows. fit_seconds is the total for 10 windows."
+#| output: asis
 rows = [{"model": MODELS[p][0], "mae": top[p], "fit_seconds": N["secs"][p]} for p in sorted(top, key=top.get)]
 print(pd.DataFrame(rows).to_markdown(index=False, floatfmt=".3f"))
 ```
 
-- Order by MAE on `{python} BEST_SET`: `{python} " < ".join(MODELS[p][0] for p in N['learner_order'])`.
-- Decision tree against linear regression: `{python} f"{N['tree_vs_lr']:+.1f}"`%. Forest against tree: `{python} f"{N['rf_vs_dt']:+.1f}"`%. LightGBM against forest: `{python} f"{N['lgbm_vs_rf']:+.1f}"`%. XGBoost against LightGBM: `{python} f"{N['xgb_vs_lgbm']:+.1f}"`%.
+```{python}
+#| label: learner-noise
+R = RICHEST_SET
+N["lv"] = {
+    "DT-LR": nz(column("DT", R), column("LR", R)), "RF-DT": nz(column("RF", R), column("DT", R)),
+    "LGBM-RF": nz(column("LGBM", R), column("RF", R)), "XGB-LGBM": nz(column("XGB", R), column("LGBM", R)),
+    "LGBM-LR": nz(column("LGBM", R), column("LR", R)),
+}
+N["lv_n_noise"] = sum(v["verdict"] == "not distinguishable" for v in N["lv"].values())
+dt_w = PW[column("DT", R)]["mae"].to_numpy()
+N["dt_worst"], N["dt_median"] = float(dt_w.max()), float(np.median(dt_w))
+N["rf_worst"] = float(PW[column("RF", R)]["mae"].max())
+N["lgbm4_worst"] = float(PW[column("LGBM", R)]["mae"].max())
+assert N["dt_worst"] > max(N["rf_worst"], N["lgbm4_worst"])
+below = [p for p in N["learner_order"] if top[p] < N["c_sn"]]
+N["v4_below_sn"] = ", ".join(MODELS[p][0] for p in below) or "none"
+n2 = sum(paired(column(p, R), "weekly seasonal naive")["verdict"] == "lower" for p in below)
+N["v4_below_sn_2se"] = "none" if n2 == 0 else str(n2)
+```
+
+- Order by MAE on `{python} RICHEST_SET`: `{python} " < ".join(MODELS[p][0] for p in N['learner_order'])`.
+- Decision tree against linear regression: `{python} f"{N['tree_vs_lr']:+.1f}"`% (`{python} N['lv']['DT-LR']['verdict']`). Forest against tree: `{python} f"{N['rf_vs_dt']:+.1f}"`% (`{python} N['lv']['RF-DT']['verdict']`). LightGBM against forest: `{python} f"{N['lgbm_vs_rf']:+.1f}"`% (`{python} N['lv']['LGBM-RF']['verdict']`). XGBoost against LightGBM: `{python} f"{N['xgb_vs_lgbm']:+.1f}"`% (`{python} N['lv']['XGB-LGBM']['verdict']`). LightGBM against linear regression: `{python} N['lv']['LGBM-LR']['verdict']` (`{python} f"{N['lv']['LGBM-LR']['ratio']:+.1f}"` SE).
+- The single tree has the highest mean MAE, but its per-window errors swing widely (paired standard error against linear regression `{python} f"{N['lv']['DT-LR']['se']:.3f}"` kWh, against `{python} f"{N['lv']['LGBM-LR']['se']:.3f}"` for LightGBM). Its worst window has MAE `{python} f"{N['dt_worst']:.3f}"`, against a median of `{python} f"{N['dt_median']:.3f}"`. This is consistent with the high variance of a single tree described in the theory section.
+- On `{python} RICHEST_SET`, the learners with a mean MAE below the weekly seasonal naive are `{python} N['v4_below_sn']`; `{python} N['v4_below_sn_2se']` of them by more than two standard errors. `{python} N['lv_n_noise']` of the `{python} len(N['lv'])` learner comparisons above are within noise, so read the order as a tendency, not as a ranking.
 
 ```{python}
 #| label: fig-progression
@@ -458,24 +609,57 @@ fig
 
 ```{python}
 #| label: fig-forecast-day
-#| fig-cap: "The test day (last day of the series) with the three days before it. Actual use, the best machine learning variant, the best linear variant on the richest features, and the weekly seasonal naive. Look at the evening peak and the overnight level."
+#| fig-cap: "The test day (last day of the series) with the three days before it. Actual use, the best machine learning variant (selected on the 10 windows), linear regression on the richest feature set (v4), and the weekly seasonal naive, which has the lowest MAE on this particular day. Look at the evening peak and the overnight level."
 day = cv_single
 history = series.filter(pl.col("ds") >= series["ds"].max() - pl.duration(days=3))
 sn = series.with_columns(sn=pl.col("y").shift(config.WEEK_LENGTH)).filter(pl.col("ds").is_in(day["ds"].implode()))
 fig = go.Figure()
 fig.add_scatter(x=history["ds"], y=history["y"], name="Actual", line=dict(color="black", width=1.5))
 fig.add_scatter(x=day["ds"], y=day[BEST_COL], name=f"Best: {N['best_model']} {N['best_iter']}", line=dict(width=1.5))
-if BEST_COL != column("LR", BEST_SET):
-    fig.add_scatter(x=day["ds"], y=day[column("LR", BEST_SET)], name="LinearRegression v4", line=dict(width=1.5))
+if BEST_COL != column("LR", RICHEST_SET):
+    fig.add_scatter(x=day["ds"], y=day[column("LR", RICHEST_SET)], name="LinearRegression v4", line=dict(width=1.5))
 fig.add_scatter(x=sn["ds"], y=sn["sn"], name="Weekly seasonal naive", line=dict(width=1.5, dash="dot"))
 fig.update_layout(height=420, xaxis_title="Time", yaxis_title="Energy (kWh per half hour)", margin=dict(l=40, r=10, t=10, b=40))
+assert res_single.iloc[0]["model"] == "SeasonalNaive" and res_single.iloc[0]["iteration"] == "v2-weekly-s336", "caption claim"
 fig
 ```
+
+### Does the extrapolation limit bind here?
+
+- The theory section says a tree ensemble cannot predict above the largest target in its training window. That matters only if the test data go above that range.
+- Check on the `{python} N['n_windows']` windows: for each cutoff, take the training window the model saw and the 48 half hours it forecast.
+
+```{python}
+#| label: extrapolation-check
+first_cut = cv_cv10["cutoff"].min()
+start = series.filter(pl.col("ds") <= first_cut)["ds"].tail(N["train_rows"])[0]  # start of the training frame
+rows = []
+for cut in cv_cv10["cutoff"].unique().sort().to_list():
+    tr = series.filter((pl.col("ds") >= start) & (pl.col("ds") <= cut))["y"]
+    te = series.filter((pl.col("ds") > cut) & (pl.col("ds") <= cut + pl.duration(minutes=30 * config.H)))["y"]
+    rows.append(dict(train_max=tr.max(), test_max=te.max(), train_mean=tr.mean(), test_mean=te.mean(),
+                     n_above=int((te > tr.max()).sum()), n=te.len()))
+ext = pd.DataFrame(rows)
+N["ext_n_above"], N["ext_n"] = int(ext["n_above"].sum()), int(ext["n"].sum())
+N["ext_test_max"], N["ext_train_max_min"] = float(ext["test_max"].max()), float(ext["train_max"].min())
+N["ext_test_mean_lo"], N["ext_test_mean_hi"] = float(ext["test_mean"].min()), float(ext["test_mean"].max())
+N["ext_train_mean"] = float(ext["train_mean"].mean())
+N["pred_max"] = float(cv_cv10[BEST_COL].max())
+N["y_max_test"] = float(cv_cv10["y"].max())
+N["pred_max_all"] = max(float(cv_cv10[column(p, fs)].max()) for p, fs in PLAN)
+assert N["pred_max_all"] < N["y_max_test"]
+assert N["ext_n_above"] == 0, "test values above the training range: rewrite the text below"
+```
+
+- **The limit does not bind on this data.** `{python} N['ext_n_above']` of the `{python} N['ext_n']` test half hours lie above the largest value in their training window. The highest test value is `{python} f"{N['ext_test_max']:.2f}"` kWh; the smallest training maximum is `{python} f"{N['ext_train_max_min']:.2f}"` kWh.
+- The daily mean of the test days ranges from `{python} f"{N['ext_test_mean_lo']:.2f}"` to `{python} f"{N['ext_test_mean_hi']:.2f}"` kWh per half hour, against a training-window mean of about `{python} f"{N['ext_train_mean']:.2f}"`: no level shift outside the training range in these `{python} N['n_windows']` days.
+- So the extrapolation argument cannot explain any difference between learners in this chapter. It stays a general warning for series with a trend or a level shift (and for training windows that miss a recent change).
+- What does show is the opposite: every variant stays **below** the peaks. The largest forecast of any variant over the `{python} N['n_windows']` windows is `{python} f"{N['pred_max_all']:.2f}"` kWh (best variant: `{python} f"{N['pred_max']:.2f}"`), while the actual series reaches `{python} f"{N['y_max_test']:.2f}"` kWh. Short spikes are hard to time from these features, and a model fitted to minimise squared error tends to predict their average instead (the usual behaviour, not tested here).
 
 ### What the best tree model uses (SHAP)
 
 - A SHAP value is one feature's contribution to one prediction, measured as the average change in the prediction when the feature is added to every possible subset of the others. The contributions of all features plus a base value add up to the prediction.
-- [`shap.TreeExplainer`](https://shap.readthedocs.io/en/latest/generated/shap.TreeExplainer.html) computes them exactly for tree models, quickly. We take the best tree-based variant of this chapter (a tree, forest or boosting model, whichever has the lowest 10-window MAE), refit it on the training window before the test day and explain 2,000 randomly sampled training rows.
+- [`shap.TreeExplainer`](https://shap.readthedocs.io/en/latest/generated/shap.TreeExplainer.html) computes them exactly for tree models, quickly. We take the best tree-based variant of this chapter (a tree, forest or boosting model, whichever has the lowest 10-window MAE), refit it on the training window before the last test day (the `single-h48` fit) and explain a random sample of its training rows (the sample size is quoted under the figure). Because it is the overall best variant here, the model explained is the one from the results table; the code checks this.
 - The linear model is left out because its contributions are simply the coefficients times the feature values.
 
 ```{python}
@@ -493,11 +677,24 @@ mf_shap.fit(train_df, static_features=[])
 prep = mf_shap.preprocess(train_df, static_features=[])
 feature_names = list(mf_shap.ts.features_order_)
 X_all = prep.select(feature_names).to_pandas()
-X_s = X_all.sample(n=min(2000, len(X_all)), random_state=config.SEED)
+N_SHAP = 2000  # rows explained (the figure caption quotes it)
+X_s = X_all.sample(n=min(N_SHAP, len(X_all)), random_state=config.SEED)
+N["shap_n"] = f"{len(X_s):,}"
+assert len(X_s) == N_SHAP
+assert (shap_row["model"], shap_set) == (N["best_model"], N["best_iter"]), "SHAP model is no longer the overall best: update the text"
 sv = shap.TreeExplainer(mf_shap.models_[shap_col]).shap_values(X_s)
 mean_abs = pd.Series(np.abs(sv).mean(axis=0), index=feature_names).sort_values(ascending=False)
 N["shap_top"] = list(mean_abs.index[:3])
 N["shap_top_share"] = float(mean_abs.iloc[:3].sum() / mean_abs.sum())
+N["shap_top1_share"] = float(mean_abs.iloc[0] / mean_abs.sum())
+N["shap_n_feat"] = len(feature_names)
+N["shap_last"] = list(mean_abs.index[-3:])
+assert N["shap_top"][:2] == ["lag1", "half_hour"] and "month" in N["shap_last"], "SHAP ranking changed: update the text"
+# direction: rank correlation between a feature's value and its SHAP value
+from scipy.stats import spearmanr
+N["shap_rho"] = {f: float(spearmanr(X_s[f], sv[:, feature_names.index(f)]).statistic) for f in N["shap_top"]}
+N["shap_rolling_share"] = float(mean_abs[[c for c in feature_names if c.startswith("rolling")]].sum() / mean_abs.sum())
+N["shap_hh_range"] = float(np.ptp(sv[:, feature_names.index("half_hour")])) if "half_hour" in feature_names else float("nan")
 ```
 
 ```{python}
@@ -522,24 +719,29 @@ fig
 ```
 
 - **How to read it.** Rows are features, most important at the top. A wide spread means the feature moves predictions a lot. Colour shows the feature value: if red dots sit on the right, a high value raises the forecast.
-- The model explained is `{python} N['shap_model']` (`{python} N['shap_set']`). The three features with the largest mean absolute SHAP are `{python} ", ".join(N['shap_top'])`; together they carry `{python} f"{100 * N['shap_top_share']:.0f}"`% of the total.
-- SHAP describes what the model **uses**, not what causes the load. Correlated features (the rolling means and the lags) share credit between them.
+- The model explained is `{python} N['shap_model']` (`{python} N['shap_set']`, `{python} N['shap_n_feat']` features), on `{python} N['shap_n']` sampled training rows. The three features with the largest mean absolute SHAP are `{python} ", ".join(N['shap_top'])`; together they carry `{python} f"{100 * N['shap_top_share']:.0f}"`% of the total, and `{python} N['shap_top'][0]` alone `{python} f"{100 * N['shap_top1_share']:.0f}"`%.
+- **The last half hour dominates.** For `{python} N['shap_top'][0]` the rank correlation between feature value and SHAP value is `{python} f"{N['shap_rho'][N['shap_top'][0]]:.2f}"`: a high recent value pushes the forecast up almost one for one in rank. In a recursive forecast this feature is the model's own previous prediction after the first step, which is one way errors carry over from one half hour to the next (see the residual autocorrelation below).
+- **The time of day comes second.** `half_hour` has the second largest mean absolute SHAP; its contributions span `{python} f"{N['shap_hh_range']:.2f}"` kWh from the lowest to the highest row. This is the feature added in `v3`, the step that lowered LightGBM's MAE the most.
+- The three rolling means together carry `{python} f"{100 * N['shap_rolling_share']:.0f}"`% of the total, and the least used features are `{python} ", ".join(N['shap_last'])`. A 10-week window spans only a few calendar months, so `month` has little to offer here.
+- SHAP describes what the model **uses** on its training rows, not what causes the load, and not how it behaves on the recursive test forecasts. Correlated features (the rolling means and the lags) share credit between them, so a low rank does not mean a feature is useless.
 
 ### Residuals of the best variant
 
-The residuals are the out-of-sample forecast errors of the 10 daily windows, joined in time order (10 consecutive days, 480 half hours). They are recursive 48-step errors, not one-step errors.
+The residuals are the out-of-sample forecast errors of the `{python} N['n_windows']` daily windows, joined in time order (consecutive days, `{python} N['n_windows'] * config.H` half hours). They are recursive 48-step errors, not one-step errors.
 
 ```{python}
 #| label: fig-residuals
 #| fig-cap: "Forecast errors of the best variant over the 10 test days (480 half hours), with their autocorrelation. Look at the autocorrelation panel: bars outside the band at lags 1 to 5 mean the errors persist from one half hour to the next; a bump at lag 48 means a daily pattern is left over."
 res_df = cv_cv10.sort("ds").select("ds", "y", BEST_COL)
 resid = (res_df["y"] - res_df[BEST_COL]).to_numpy()
+assert len(resid) == 480 == N["n_windows"] * config.H  # quoted in the caption
 plot_residuals_diagnostic(residuals=resid, time=res_df["ds"].to_numpy(), nlags=100, width=1000, height=600)
 ```
 
 ```{python}
 #| label: tbl-ljungbox
-#| tbl-cap: "Ljung-Box test on the best variant's out-of-sample errors (p-values; below 0.05 means autocorrelation remains). With only 480 points the test at lag 96 has little power."
+#| tbl-cap: "Ljung-Box test on the best variant's out-of-sample errors (p-values; below 0.05 means autocorrelation remains up to that lag). Lags 10, 48 and 96 test about five hours, one day and two days."
+#| output: asis
 lags_lb = [10, 48, 96]
 lb = acorr_ljungbox(resid, lags=lags_lb)
 print(pd.DataFrame({"lag": lags_lb, "p-value": lb["lb_pvalue"].to_numpy()}).to_markdown(index=False, floatfmt=".3g"))
@@ -547,17 +749,34 @@ a = acf(resid, nlags=48)
 N["resid_mean"], N["resid_std"] = float(resid.mean()), float(resid.std())
 N["resid_acf1"], N["resid_acf48"] = float(a[1]), float(a[48])
 N["lb_fail"] = ", ".join(str(l) for l, p in zip(lags_lb, lb["lb_pvalue"]) if p < 0.05) or "none"
+N["resid_acf2"], N["resid_acf3"] = float(a[2]), float(a[3])
+N["acf_band"] = 1.96 / np.sqrt(len(resid))
+N["acf_out"] = [k for k in range(1, 49) if abs(a[k]) > N["acf_band"]]
+N["resid_bias_pct"] = 100 * N["resid_mean"] / float(res_df["y"].mean())
+N["under_word"] = "below" if N["resid_mean"] > 0 else "above"
+assert 1 in N["acf_out"] and 48 not in N["acf_out"] and N["resid_mean"] > 0, "residual text no longer matches"
 ```
 
-- Mean error `{python} f"{N['resid_mean']:+.3f}"` kWh, standard deviation `{python} f"{N['resid_std']:.3f}"` kWh. Autocorrelation `{python} f"{N['resid_acf1']:.2f}"` at lag 1 and `{python} f"{N['resid_acf48']:.2f}"` at lag 48.
-- Ljung-Box rejects white noise at lags: `{python} N['lb_fail']`.
+- **Errors persist for a short time.** The autocorrelation is `{python} f"{N['resid_acf1']:.2f}"` at lag 1, `{python} f"{N['resid_acf2']:.2f}"` at lag 2 and `{python} f"{N['resid_acf3']:.2f}"` at lag 3 (approximate 95% band ±`{python} f"{N['acf_band']:.2f}"`). Up to lag 48, the lags outside the band are `{python} ", ".join(map(str, N['acf_out'])) or "none"`. When the forecast misses a peak, it tends to stay off for the next half hour or so: the pattern expected from recursive lag-1 forecasting, where each step reuses the previous prediction.
+- **No daily pattern is left.** The autocorrelation at lag 48 is `{python} f"{N['resid_acf48']:.2f}"`, inside the band: the calendar and lag-48 features capture the daily cycle.
+- Ljung-Box rejects white noise at lags `{python} N['lb_fail']`. With the daily lag inside the band, the rejection comes mostly from the short-lag persistence above, which enters every longer test as well. The errors are not white noise, so prediction intervals that assume independent errors would be too narrow.
+- **A small bias.** The mean error is `{python} f"{N['resid_mean']:+.3f}"` kWh (standard deviation `{python} f"{N['resid_std']:.3f}"`), `{python} f"{abs(N['resid_bias_pct']):.0f}"`% of the mean load: on average the forecasts sit `{python} N['under_word']` the actual use, consistent with the missed peaks above.
+
+## Takeaways
+
+- **Calendar features are what make the boosted model work.** Adding half hour, weekday and month lowers LightGBM's 10-window MAE by `{python} f"{-N['LGBM_steps'][1]:.0f}"`%, in `{python} N['LGBM_calendar']['a_better']` of `{python} N['n_windows']` windows (`{python} f"{N['LGBM_calendar']['ratio']:+.1f}"` SE). For linear regression the same step is `{python} N['LR_calendar']['verdict']`; its useful step is the rolling means (`{python} f"{N['LR_steps'][0]:+.1f}"`%, `{python} f"{N['LR_rolling']['ratio']:+.1f}"` SE).
+- **The best run is level with the statistical models, not ahead.** LightGBM `{python} N['best_iter']` scores `{python} f"{N['best_mae']:.3f}"`, against `{python} f"{N['c_ets']:.3f}"` for the best ETS and `{python} f"{N['c_arima']:.3f}"` for the best ARIMA; both gaps are within two standard errors. Even its `{python} f"{N['best_vs_sn']:+.1f}"`% against the weekly seasonal naive is `{python} nz(BEST_COL, 'weekly seasonal naive')['verdict']` on `{python} N['n_windows']` windows, and it was chosen as the best of `{python} N['n_runs']` variants on those same windows.
+- **A perfect temperature forecast adds nothing here.** Adding temperature changes MAE by `{python} f"{N['LGBM_steps'][2]:+.1f}"`% for LightGBM and `{python} f"{N['LR_steps'][2]:+.1f}"`% for linear regression; neither is a measurable improvement.
+- **Do not use a single tree.** Its MAE ranges up to `{python} f"{N['dt_worst']:.2f}"` in one window against a median of `{python} f"{N['dt_median']:.2f}"`. On the same features the worst window is `{python} f"{N['rf_worst']:.2f}"` for the forest and `{python} f"{N['lgbm4_worst']:.2f}"` for LightGBM, for `{python} f"{N['secs']['RF']:.0f}"` and `{python} f"{N['secs']['LGBM']:.0f}"` s of fitting instead of `{python} f"{N['secs']['DT']:.1f}"` s.
+- **Errors carry over from one half hour to the next.** Residual autocorrelation is `{python} f"{N['resid_acf1']:.2f}"` at lag 1, no daily pattern is left (lag 48: `{python} f"{N['resid_acf48']:.2f}"`), and the forecasts never reach the peaks (largest forecast `{python} f"{N['pred_max_all']:.2f}"` kWh, largest actual `{python} f"{N['y_max_test']:.2f}"`). Chapter 12 tests strategies other than recursive forecasting.
+- **When to use it.** LightGBM with lags and calendar features is cheap (`{python} f"{N['fit_best']:.0f}"` s for 10 refits, against `{python} f"{N['fit_ets']:.0f}"` s for the best ETS and `{python} f"{N['fit_arima']:.0f}"` s for the best ARIMA) and takes extra features with no change to the model. Choose it when you have features a statistical model cannot easily use, and keep ETS or ARIMA on the same windows as the bar to beat: on this household it did not clear it.
 
 ## Exercises
 
 1. Add `Ridge` or `Lasso` to the linear model on `v4`. Do the weights on the correlated lags and rolling means change? Does MAE?
 2. Train the LightGBM `v4` model on 4, 10 and 26 weeks. How does the answer relate to the level-shift argument for trees?
-3. Replace the recursive strategy by a **direct** one: `MLForecast.fit(..., max_horizon=48)` trains one model per step. Compare MAE by forecast step.
-4. Drop the observed temperature and feed a naive "yesterday's temperature" instead. How much of the temperature gain (if any) survives?
+3. Replace the recursive strategy by a **direct** one: `MLForecast.fit(..., max_horizon=48)` trains one model per step. Compare MAE by forecast step. Caution: in `mlforecast` 1.1.0, `max_horizon` combined with `date_features` gives each step model the wrong calendar (see chapter 12). Pass the calendar as exogenous columns with pandas input instead, as chapter 12 shows.
+4. Feed a naive "yesterday's temperature" instead of the observed one. The observed value gave no gain here: does the realistic version cost accuracy, or is it equally neutral?
 5. Add `lag 96` and `lag 672` (two days and two weeks). Do they enter the SHAP ranking, and which existing features lose importance?
 
 ## Further reading

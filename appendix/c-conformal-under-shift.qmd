@@ -1,0 +1,456 @@
+---
+title: "Conformal prediction under distribution shift"
+---
+
+## Why this appendix
+
+- Appendix B showed that conformal prediction guarantees coverage under one assumption: **exchangeability** of the calibration points and the test point. Forecasting breaks it almost by definition. The test day comes *after* the calibration days, household behaviour changes with the season, and errors of consecutive half hours are correlated.
+- This appendix covers the main ways to keep conformal intervals honest when exchangeability fails:
+  - **Weighted conformal prediction** for **covariate shift**, where the inputs change but their relation to the target does not, with weights estimated by a classifier.
+  - **Fixed weights** that favour recent data, with a bound on the coverage lost (nonexchangeable conformal prediction).
+  - **Adaptive conformal inference (ACI)**, an online rule that adjusts the interval level after every miss and guarantees long-run coverage for *any* sequence.
+- As in Appendix B, everything runs on synthetic data, so coverage can be measured by simulation. Nothing is logged to MLflow.
+
+::: {.callout-note}
+## Where this is used
+
+- **Chapter 18** (conformal prediction) calibrates intervals for the London household on residuals from past forecast windows. Those residuals are not exchangeable with tomorrow's error; the weighting and ACI ideas here are the tools for that gap.
+- **Chapter 17** (probabilistic intervals) reports coverage over ten test days; the local coverage plots here show why coverage measured over a short stretch can drift from the nominal level.
+- **Chapter 24** (probabilistic deep learning) can apply the same online correction to a network's quantile forecasts.
+:::
+
+```{python}
+#| label: setup
+import itertools
+import math
+
+import numpy as np
+import pandas as pd
+import plotly.graph_objects as go
+from scipy.stats import norm
+from sklearn.linear_model import LogisticRegression
+
+from tsf import config
+from tsf.plotting import setup_plotly
+
+setup_plotly()
+rng = np.random.default_rng(config.SEED)
+ALPHA = 0.1  # 90% intervals throughout
+N = {}
+
+
+def conformal_quantile(scores, alpha):
+    """The ceil((1 - alpha)(n + 1))-th smallest score, or +inf when that rank exceeds n (Appendix B)."""
+    scores = np.sort(np.asarray(scores))
+    k = math.ceil((1 - alpha) * (len(scores) + 1))
+    return np.inf if k > len(scores) else scores[k - 1]
+
+
+def weighted_quantile(scores, w_cal, w_test, alpha):
+    """Weighted conformal quantile: the (1 - alpha) quantile of sum_i p_i delta_{R_i} + p_test delta_{+inf},
+    with p_i = w_i / (sum_j w_j + w_test). Vectorised over an array of test weights; returns one threshold each."""
+    order = np.argsort(scores)
+    s, cw = np.asarray(scores)[order], np.cumsum(np.asarray(w_cal)[order])
+    w_test = np.atleast_1d(w_test)
+    target = (1 - alpha) * (cw[-1] + w_test)
+    idx = np.searchsorted(cw, target, side="left")  # first score whose cumulative weight reaches the target
+    out = np.full(len(w_test), np.inf)
+    ok = idx < len(s)
+    out[ok] = s[idx[ok]]
+    return out
+```
+
+## Covariate shift
+
+### The setting
+
+- Training and calibration pairs are drawn from $P = P_X \times P_{Y|X}$: inputs $X$ from a distribution $P_X$, then the target from the conditional distribution $P_{Y|X}$.
+- The test pair is drawn from $\tilde P = \tilde P_X \times P_{Y|X}$: the **inputs change** ($\tilde P_X \ne P_X$) but the **relation between input and target stays the same**.
+- Forecasting example: a model calibrated on mild months is used in a cold month. The temperature input has shifted; the response of use to a given temperature may not have.
+
+### When the shift hurts
+
+- Covariate shift only matters if the **distribution of the conformity score depends on $x$**. If the residuals look the same at every $x$ (a correct model with constant noise), moving the inputs does not change the residual distribution, and plain split conformal keeps its coverage.
+- If the noise grows with $x$, or the model is worse in some region, and the test inputs move towards that region, the calibration residuals are too small for the test points and the interval **undercovers**.
+- The old notebook demonstrated covariate shift with a correctly specified straight line and constant noise. Its unweighted interval covered 0.918, above the target, and so did not show the failure it described. The simulation below includes that case as a control.
+
+### Weighted exchangeability
+
+- Exchangeable scores $R_1, \dots, R_{n+1}$ have, given the set of their values, each ordering equally likely: the test score is any one of the values with probability $1/(n+1)$.
+- They are **weighted exchangeable** if their joint density factorises as $f(r_1, \dots, r_{n+1}) = \prod_{i=1}^{n+1} w_i(r_i)\cdot g(r_1, \dots, r_{n+1})$, with $g$ unchanged by any reordering of its arguments and $w_i$ a weight function for point $i$. Then, given the set of values, the test score equals the value of point $i$ with probability proportional to its weight, $w_i(r_i) / \sum_{j=1}^{n+1} w_j(r_j)$, instead of $1/(n+1)$.
+- Replacing equal probabilities by these weighted ones in the rank argument gives the weighted conformal quantile.
+
+### Weighted conformal prediction
+
+Under covariate shift the weights come from the **likelihood ratio** (density ratio) of the test and training input distributions,
+
+$$
+w(x) = \frac{d\tilde P_X}{dP_X}(x),
+$$
+
+the factor by which test inputs are more (or less) common than training inputs at $x$. For a test input $x$, give calibration point $i$ the normalised weight $p_i(x)$ and the test point the weight $p_{n+1}(x)$:
+
+$$
+p_i(x) = \frac{w(X_i)}{\sum_{j=1}^{n} w(X_j) + w(x)}, \qquad p_{n+1}(x) = \frac{w(x)}{\sum_{j=1}^{n} w(X_j) + w(x)} .
+$$
+
+The interval keeps every $y$ whose score is at most the $(1-\alpha)$ quantile of the discrete distribution that puts mass $p_i(x)$ on each calibration score $R_i$ and mass $p_{n+1}(x)$ on $+\infty$ (written $\delta_{+\infty}$):
+
+$$
+\hat C^{w}(x) = \Big\{ y : V(x, y) \le \mathrm{Quantile}\Big(1-\alpha;\ \textstyle\sum_{i=1}^{n} p_i(x)\,\delta_{R_i} + p_{n+1}(x)\,\delta_{+\infty}\Big) \Big\}.
+$$
+
+- **Guarantee** (Tibshirani, Foygel Barber, Candès and Ramdas, 2019): $\mathbb{P}(Y_{n+1} \in \hat C^w(X_{n+1})) \ge 1 - \alpha$, given the proper training set in the split version.
+- Calibration points in regions where test inputs are common count more. The test point's own weight sits at $+\infty$: if $w(x)$ is large compared with all calibration weights, the quantile is $+\infty$ and the interval is the whole line, an honest "not enough similar calibration data".
+- With $w \equiv 1$ this is exactly the unweighted quantile of Appendix B.
+- **Effective sample size.** Unequal weights mean fewer effective calibration points. A common summary is Kish's $n_{\text{eff}} = \big(\sum_i w(X_i)\big)^2 / \sum_i w(X_i)^2$, which equals $n$ for equal weights. Fewer effective points mean a more variable, often wider interval.
+
+### Estimating the weights with a classifier
+
+$w(x)$ is rarely known, but unlabelled test inputs $X_{n+1}, \dots, X_{n+m}$ often are (for a forecast, tomorrow's calendar and weather forecast). Pool the $n$ calibration inputs (label $C = 0$) with the $m$ test inputs (label $C = 1$) and fit a probabilistic classifier for $\hat p(x) \approx \mathbb{P}(C = 1 \mid X = x)$. By Bayes' rule,
+
+$$
+\frac{\mathbb{P}(C=1 \mid X=x)}{\mathbb{P}(C=0 \mid X=x)} = \frac{m}{n}\cdot\frac{d\tilde P_X}{dP_X}(x), \qquad\text{so}\qquad \hat w(x) = \frac{\hat p(x)}{1 - \hat p(x)}
+$$
+
+is proportional to the likelihood ratio. The constant $m/n$ cancels in the normalised weights $p_i(x)$. The better calibrated the classifier, the closer $\hat w$ is to $w$.
+
+### Simulation
+
+- Calibration inputs $X \sim \mathcal{N}(0, 1)$; test inputs $X \sim \mathcal{N}(1.5, 0.75^2)$. The target is $Y = 2X + 3 + \varepsilon$.
+- **Control:** constant noise, $\varepsilon \sim \mathcal{N}(0, 1)$. **Heteroscedastic:** noise standard deviation $0.5 + |X|$, larger where the test inputs sit.
+- Each replication fits a straight line on 200 training points, calibrates on 200 more, and scores 500 test points. The estimated weights come from a logistic regression on $(x, x^2)$ fitted to the 200 calibration inputs and 500 *other*, unlabelled test inputs. The log ratio of two normal densities is quadratic in $x$, so this classifier can represent the true ratio.
+
+```{python}
+#| label: shift-sim
+TEST_MU, TEST_SD = 1.5, 0.75
+
+
+def oracle_w(x):
+    return norm.pdf(x, TEST_MU, TEST_SD) / norm.pdf(x, 0, 1)
+
+
+def draw(n, rng, test=False, hetero=True):
+    x = rng.normal(TEST_MU, TEST_SD, n) if test else rng.normal(0, 1, n)
+    sd = 0.5 + np.abs(x) if hetero else np.ones(n)
+    return x, 2 * x + 3 + sd * rng.normal(size=n)
+
+
+def shift_rep(rng, hetero, n1=200, n2=200, n_test=500, m_unlab=500):
+    x1, y1 = draw(n1, rng, hetero=hetero)
+    x2, y2 = draw(n2, rng, hetero=hetero)
+    xt, yt = draw(n_test, rng, test=True, hetero=hetero)
+    xu, _ = draw(m_unlab, rng, test=True, hetero=hetero)  # unlabelled test inputs for the classifier
+    b = np.polyfit(x1, y1, 1)
+    r_cal, r_test = np.abs(y2 - np.polyval(b, x2)), np.abs(yt - np.polyval(b, xt))
+
+    feats = lambda v: np.column_stack([v, v**2])
+    clf = LogisticRegression(C=1e3, max_iter=1000).fit(feats(np.r_[x2, xu]), np.r_[np.zeros(n2), np.ones(m_unlab)])
+    est_w = lambda v: (lambda p: p / (1 - p))(clf.predict_proba(feats(v))[:, 1])
+
+    out = {}
+    q = conformal_quantile(r_cal, ALPHA)
+    out["unweighted"] = (np.mean(r_test <= q), 2 * q, 0.0, float(n2))
+    for name, wf in (("oracle weights", oracle_w), ("estimated weights", est_w)):
+        wc = wf(x2)
+        qt = weighted_quantile(r_cal, wc, wf(xt), ALPHA)
+        out[name] = (np.mean(r_test <= qt), 2 * np.median(qt), np.mean(np.isinf(qt)), wc.sum() ** 2 / (wc**2).sum())
+    return out
+
+
+rows, sims_by_noise = [], {}
+for hetero in (False, True):
+    sims = [shift_rep(rng, hetero) for _ in range(200)]
+    sims_by_noise[hetero] = sims
+    for name in sims[0]:
+        arr = np.array([s[name] for s in sims])
+        rows.append(
+            {
+                "noise": "heteroscedastic" if hetero else "constant (control)",
+                "method": name,
+                "mean coverage": arr[:, 0].mean(),
+                "5% quantile of coverage": np.quantile(arr[:, 0], 0.05),
+                "median width": np.median(arr[:, 1]),
+                "share of infinite intervals": arr[:, 2].mean(),
+                "effective calibration size": arr[:, 3].mean(),
+            }
+        )
+shift = pd.DataFrame(rows)
+```
+
+```{python}
+#| label: tbl-c-shift
+#| tbl-cap: "Split conformal 90% intervals under covariate shift, 200 replications of 500 test points each. Mean coverage is the target quantity (0.90). The 5% quantile shows how low coverage gets in a bad replication. Width is in the units of y; infinite intervals are counted separately. Effective calibration size is Kish's n_eff (200 for equal weights)."
+#| output: asis
+print(shift.to_markdown(index=False, floatfmt=".3f"))
+sh = shift.set_index(["noise", "method"])
+H, C = "heteroscedastic", "constant (control)"
+N["ctrl_unw"] = sh.loc[(C, "unweighted"), "mean coverage"]
+N["het_unw"] = sh.loc[(H, "unweighted"), "mean coverage"]
+N["het_or"] = sh.loc[(H, "oracle weights"), "mean coverage"]
+N["het_est"] = sh.loc[(H, "estimated weights"), "mean coverage"]
+N["neff_or"] = sh.loc[(H, "oracle weights"), "effective calibration size"]
+N["w_unw"] = sh.loc[(H, "unweighted"), "median width"]
+N["w_or"] = sh.loc[(H, "oracle weights"), "median width"]
+N["q05_or"] = sh.loc[(H, "oracle weights"), "5% quantile of coverage"]
+N["q05_unw"] = sh.loc[(H, "unweighted"), "5% quantile of coverage"]
+N["inf_est"] = sh.loc[(H, "estimated weights"), "share of infinite intervals"]
+# the reading below relies on these facts
+assert N["ctrl_unw"] > 1 - ALPHA - 0.01
+assert N["het_unw"] < 1 - ALPHA - 0.03
+assert N["het_or"] > 1 - ALPHA - 0.01 and N["het_est"] > N["het_unw"] + 0.02
+assert N["w_or"] > N["w_unw"]
+```
+
+- **Control:** with constant noise, the unweighted interval covers `{python} f"{N['ctrl_unw']:.3f}"` on the shifted test inputs. The shift is harmless when residuals do not depend on $x$.
+- **Heteroscedastic:** the unweighted interval covers only `{python} f"{N['het_unw']:.3f}"` on average. The calibration residuals come mostly from $x$ near 0, where the noise is small.
+- **Oracle weights** restore mean coverage to `{python} f"{N['het_or']:.3f}"`, and **estimated weights** to `{python} f"{N['het_est']:.3f}"`.
+- The price is width and stability. The weighted interval's median width is `{python} f"{N['w_or']:.2f}"` against `{python} f"{N['w_unw']:.2f}"`, and the 200 calibration points count as about `{python} f"{N['neff_or']:.0f}"` effective points with oracle weights. With estimated weights, `{python} f"{100 * N['inf_est']:.1f}"`% of test points got an infinite interval because their weight outweighed the calibration set.
+- In a bad replication (5% quantile) the weighted coverage falls to `{python} f"{N['q05_or']:.3f}"`, the unweighted one to `{python} f"{N['q05_unw']:.3f}"`.
+
+```{python}
+#| label: fig-c-shift
+#| fig-cap: "Coverage of 90% intervals in each of the 200 heteroscedastic replications. The unweighted interval sits below the 0.90 target (dashed line) in most replications; both weighted versions centre near it, with a wider spread because fewer calibration points carry the weight."
+het_rows = sims_by_noise[True]  # the same replications as the table
+assert np.mean([r["unweighted"][0] < 1 - ALPHA for r in het_rows]) > 0.9  # caption: below target in most replications
+fig = go.Figure()
+for name in ("unweighted", "oracle weights", "estimated weights"):
+    fig.add_trace(go.Box(y=[r[name][0] for r in het_rows], name=name, boxpoints="all", jitter=0.4, marker_size=3))
+fig.add_hline(y=1 - ALPHA, line_dash="dash", line_color="grey")
+fig.update_layout(yaxis_title="coverage on 500 test points", height=380, showlegend=False)
+fig.show()
+```
+
+- The old notebook also put a weight of 1 on the test point in place of $w(x)$. That is the formula for *fixed* weights (next sections), not for covariate shift, and it removes the safeguard that returns an infinite interval when a test input is unlike all calibration inputs.
+
+## A general form: structured inputs
+
+- Tibshirani and coauthors also prove a version where the inputs $(X_1, \dots, X_{n+1})$ have **any joint distribution** $\Lambda$ with density $\lambda$ (they need not be independent), while each $Y_i$ given $X_i$ still follows $P_{Y|X}$.
+- The weight of point $i$ becomes the share of the density, over all orderings $\sigma$ of the $n+1$ inputs, that puts point $i$ last (in the test position):
+
+$$
+p_i^{\lambda}(x_1, \dots, x_{n+1}) = \frac{\sum_{\sigma:\, \sigma(n+1) = i} \lambda\big(x_{\sigma(1)}, \dots, x_{\sigma(n+1)}\big)}{\sum_{\sigma} \lambda\big(x_{\sigma(1)}, \dots, x_{\sigma(n+1)}\big)} .
+$$
+
+- The sums run over all $(n+1)!$ orderings, so this is a theoretical result, computable only for tiny $n$ or for densities with special structure. The chunk computes it for four points under a Markov chain density, where each input is drawn near the previous one, and checks that i.i.d. inputs give equal weights.
+
+```{python}
+#| label: structured-weights
+def p_lambda(xs, dens):
+    """p_i^lambda for every point i, by brute force over all orderings."""
+    num, den = np.zeros(len(xs)), 0.0
+    for perm in itertools.permutations(range(len(xs))):
+        v = dens([xs[j] for j in perm])
+        den += v
+        num[perm[-1]] += v
+    return num / den
+
+
+def markov_density(seq, step_sd=0.5):
+    d = norm.pdf(seq[0])
+    for a, b in zip(seq[:-1], seq[1:]):
+        d *= norm.pdf(b, a, step_sd)
+    return d
+
+
+def iid_density(seq):
+    return np.prod(norm.pdf(seq))
+
+
+xs = [0.0, 0.4, 0.9, 1.3]  # the last one is the test input
+w_markov, w_iid = p_lambda(xs, markov_density), p_lambda(xs, iid_density)
+assert np.allclose(w_iid, 1 / len(xs)) and np.isclose(w_markov.sum(), 1)
+N["w_markov"] = ", ".join(f"{v:.3f}" for v in w_markov)
+```
+
+- For inputs `{python} str(xs)` under the Markov density, the weights are `{python} N['w_markov']`; the i.i.d. density gives 0.25 each. The orderings with the highest density walk through the points in order, and the first point is drawn from $\mathcal{N}(0, 1)$, which favours starting near 0, so the far end of the path (1.3) is most often last and gets the most weight.
+
+## Fixed weights: conformal prediction beyond exchangeability
+
+- Weighted conformal under covariate shift needs the shift to be of a known form. Foygel Barber, Candès, Ramdas and Tibshirani (2023) take a different route: choose **fixed weights** $w_i \in [0, 1]$ in advance, for example larger for recent points, and bound how much coverage can be lost **whatever the data distribution**.
+- Normalise with a unit weight for the test point: $\tilde w_i = w_i / (w_1 + \dots + w_n + 1)$ for $i \le n$ and $\tilde w_{n+1} = 1/(w_1 + \dots + w_n + 1)$. The interval uses the quantile of $\sum_i \tilde w_i \delta_{R_i} + \tilde w_{n+1}\delta_{+\infty}$, as before.
+- **Guarantee:**
+
+$$
+\mathbb{P}\big(Y_{n+1} \in \hat C(X_{n+1})\big) \ge 1 - \alpha - \sum_{i=1}^{n} \tilde w_i \cdot d_{\mathrm{TV}}\big(R(Z), R(Z^{i})\big),
+$$
+
+  where $Z = (Z_1, \dots, Z_{n+1})$ are the data points $Z_i = (X_i, Y_i)$, $R(Z)$ is the vector of their scores, $Z^i$ is $Z$ with points $i$ and $n+1$ swapped, and $d_{\mathrm{TV}}$ is the total variation distance between two distributions (the largest difference in probability they give to any event).
+- The sum is the **coverage gap**. It is zero for exchangeable data, so fixed weights never cost coverage then. Under drift, recent points differ less from the test point than old ones, so putting the weight on recent points keeps the gap small.
+- A related result in the same paper allows **nonsymmetric** fitting algorithms (such as an autoregressive model that depends on the order of the data) by swapping the test point with a randomly chosen point $K$, drawn with probabilities $\tilde w_i$, before fitting.
+
+### Simulation: a change in noise level
+
+- A stream of forecast residuals $e_t \sim \mathcal{N}(0, \sigma_t^2)$ with $\sigma_t = 1$ up to $t = 500$ and $\sigma_t = 2$ afterwards, for $T = 1{,}000$ steps. The interval for step $t$ is $[-\hat q_t, \hat q_t]$ around a forecast of zero, calibrated on the absolute residuals **before** $t$.
+- Three calibration schemes: all past residuals with equal weight; only the last 100 (equal weight inside the window); and all past residuals with weights $w_i = 0.99^{\,t - i}$ that halve about every 69 steps.
+
+```{python}
+#| label: drift-sim
+T, CHANGE, REPS = 1_000, 500, 100
+sigma_t = np.where(np.arange(T) < CHANGE, 1.0, 2.0)
+E = np.abs(rng.normal(size=(REPS, T)) * sigma_t)  # absolute residuals, one row per replication
+START = 50  # first step with an interval
+
+
+def run_scheme(E, kind, window=100, rho=0.99):
+    cover = np.full(E.shape, np.nan)
+    for t in range(START, T):
+        past = E[:, :t]
+        if kind == "all past, equal weights":
+            q = np.array([conformal_quantile(p, ALPHA) for p in past])
+        elif kind == "last 100, equal weights":
+            q = np.array([conformal_quantile(p[-window:], ALPHA) for p in past])
+        else:
+            w = rho ** np.arange(t, 0, -1)  # w_i = rho^(t - i)
+            q = np.array([weighted_quantile(p, w, 1.0, ALPHA)[0] for p in past])
+        cover[:, t] = E[:, t] <= q
+    return cover
+
+
+schemes = ["all past, equal weights", "last 100, equal weights", "decaying weights 0.99"]
+covers = {k: run_scheme(E, k) for k in schemes}
+after = slice(CHANGE, CHANGE + 200)
+drift = pd.DataFrame(
+    {
+        "calibration": schemes,
+        "coverage before the change": [np.nanmean(c[:, START:CHANGE]) for c in covers.values()],
+        "coverage, 200 steps after": [np.nanmean(c[:, after]) for c in covers.values()],
+        "coverage, last 300 steps": [np.nanmean(c[:, -300:]) for c in covers.values()],
+    }
+)
+```
+
+```{python}
+#| label: tbl-c-drift
+#| tbl-cap: "Coverage of nominal 90% intervals on a residual stream whose noise doubles at step 500, averaged over 100 replications. Calibration uses only residuals before each step."
+#| output: asis
+print(drift.to_markdown(index=False, floatfmt=".3f"))
+d = drift.set_index("calibration")
+col = "coverage, 200 steps after"
+N["drift_all"], N["drift_win"], N["drift_dec"] = d.loc[schemes[0], col], d.loc[schemes[1], col], d.loc[schemes[2], col]
+N["late_all"] = d.loc[schemes[0], "coverage, last 300 steps"]
+assert N["drift_all"] < N["drift_dec"] and N["drift_all"] < N["drift_win"]
+assert N["late_all"] < 1 - ALPHA - 0.02
+```
+
+- Before the change all three schemes cover about 90%, as they should: the stream is exchangeable there.
+- In the 200 steps after the change, equal weights on all past residuals cover `{python} f"{N['drift_all']:.3f}"`, and 200 to 500 steps after it (the last 300 steps) only `{python} f"{N['late_all']:.3f}"`: the old, quiet residuals keep the threshold low.
+- The 100-step window (`{python} f"{N['drift_win']:.3f}"`) and the decaying weights (`{python} f"{N['drift_dec']:.3f}"`) recover faster. Neither is exact: the coverage gap of the theorem is not zero under drift, only smaller.
+
+## Adaptive conformal inference
+
+- Gibbs and Candès (2021) drop distributional assumptions entirely and **correct the level online**. At each time $t$ a method produces a prediction set $\hat C_t(\beta)$ at any requested coverage level $\beta$, with $\hat C_t(\beta) = \emptyset$ for $\beta \le 0$ and the whole line for $\beta \ge 1$.
+- Start from $\alpha_1 = \alpha$. After observing $Y_t$, record the miss indicator $\mathrm{err}_t = \mathbf{1}\{Y_t \notin \hat C_t(1 - \alpha_t)\}$ and update
+
+$$
+\alpha_{t+1} = \alpha_t + \eta\,(\alpha - \mathrm{err}_t),
+$$
+
+  with step size $\eta > 0$.
+- After a miss, $\alpha_t$ drops by $\eta(1-\alpha)$ and the next interval is wider. After a hit, it rises by $\eta\alpha$ and the next interval is narrower. In equilibrium the misses happen at rate $\alpha$.
+- **Bounded iterates:** $\alpha_t$ stays in $[-\eta, 1 + \eta]$. Below 0 the set is the whole line, so no more misses push it down; above 1 the set is empty, so every step is a miss that pulls it back.
+- **Long-run coverage, for any sequence:** for every $T$,
+
+$$
+\left| \frac{1}{T}\sum_{t=1}^{T} \mathrm{err}_t - \alpha \right| \le \frac{\max(\alpha_1, 1 - \alpha_1) + \eta}{\eta\, T},
+$$
+
+  so the miss rate converges to $\alpha$ even if the data are chosen adversarially. The guarantee is about the long-run average, not about each step, and a larger $\eta$ adapts faster at the cost of more jumpy intervals.
+- ACI is online gradient descent on the pinball loss of Appendix A, applied to the level $\alpha_t$.
+
+The simulation runs ACI on the same residual stream, with all past residuals as the base calibration set (the scheme that failed above). For $\alpha_t \le 0$ the interval is infinite and for $\alpha_t \ge 1$ it is empty, as the theory requires; nothing is clipped. The old notebook clipped $\alpha_t$ to $[0.001, 0.999]$ and, more seriously, added $Y_t$ to its calibration window *before* forecasting it.
+
+```{python}
+#| label: aci-sim
+ETA = 0.01
+
+
+def run_aci(e, eta=ETA, alpha=ALPHA):
+    a_t, err, alphas = alpha, np.zeros(T - START), np.zeros(T - START)
+    for j, t in enumerate(range(START, T)):
+        alphas[j] = a_t
+        if a_t <= 0:
+            q = np.inf
+        elif a_t >= 1:
+            q = -np.inf  # empty set
+        else:
+            q = conformal_quantile(e[:t], a_t)
+        err[j] = float(e[t] > q)
+        a_t = a_t + eta * (alpha - err[j])
+    return err, alphas
+
+
+aci = [run_aci(E[r]) for r in range(REPS)]
+err_aci = np.array([a[0] for a in aci])
+alpha_path = np.array([a[1] for a in aci])
+n_steps = T - START
+bound = (max(ALPHA, 1 - ALPHA) + ETA) / (ETA * n_steps)
+gaps = np.abs(err_aci.mean(1) - ALPHA)
+assert (gaps <= bound + 1e-12).all()
+assert alpha_path.min() >= -ETA - 1e-12 and alpha_path.max() <= 1 + ETA + 1e-12
+
+cov_aci = 1 - err_aci
+fixed = covers["all past, equal weights"][:, START:]
+N["aci_all"] = cov_aci.mean()
+N["fixed_all"] = np.nanmean(fixed)
+N["aci_after"] = cov_aci[:, CHANGE - START : CHANGE - START + 200].mean()
+N["aci_late"] = cov_aci[:, -300:].mean()
+N["bound"], N["max_gap"] = bound, gaps.max()
+assert N["aci_late"] > N["late_all"] and N["aci_late"] > 1 - ALPHA - 0.02  # the figure caption says ACI returns to the target
+```
+
+- Over the `{python} n_steps` steps, ACI covered `{python} f"{N['aci_all']:.3f}"` on average against `{python} f"{N['fixed_all']:.3f}"` for the same base method at a fixed level.
+- In the 200 steps after the change ACI covered `{python} f"{N['aci_after']:.3f}"`, and over the last 300 steps `{python} f"{N['aci_late']:.3f}"`.
+- The theoretical bound on the gap between the miss rate and $\alpha$ is `{python} f"{N['bound']:.3f}"` for this run length; the largest gap in the 100 replications was `{python} f"{N['max_gap']:.3f}"`. The bound held in every replication, and $\alpha_t$ stayed within $[-\eta, 1+\eta]$.
+
+```{python}
+#| label: fig-c-aci
+#| fig-cap: "Coverage over a rolling window of 100 steps, averaged over 100 replications, for the same base method at a fixed level and with ACI. The noise doubles at step 500 (dotted line). The fixed level stays below the 0.90 target (dashed line) after the change; ACI dips and then returns to it."
+steps = np.arange(START, T)
+roll = lambda m: pd.Series(np.nanmean(m, axis=0)).rolling(100).mean().to_numpy()
+fig = go.Figure()
+fig.add_trace(go.Scatter(x=steps, y=roll(fixed), name="fixed level, all past residuals"))
+fig.add_trace(go.Scatter(x=steps, y=roll(cov_aci), name=f"ACI, eta = {ETA}"))
+fig.add_hline(y=1 - ALPHA, line_dash="dash", line_color="grey")
+fig.add_vline(x=CHANGE, line_dash="dot", line_color="grey")
+fig.update_layout(xaxis_title="time step", yaxis_title="coverage, rolling 100 steps", height=380)
+fig.show()
+```
+
+## Conformal prediction for time series in practice
+
+- **Calibrate on forecast errors, not fitted residuals.** Residuals of a model fitted to the same data are too small (Appendix B). Use errors of genuine out-of-sample forecasts, for example from rolling-origin cross-validation windows.
+- **Calibrate each horizon step separately.** The error of a forecast 30 minutes ahead and 24 hours ahead have different distributions; pooling them gives intervals that are too wide early and too narrow late.
+- **Prefer recent errors when behaviour drifts.** A sliding window or decaying weights trade a smaller effective calibration set for relevance. Choose the window from the time scale of change (seasons, for household electricity use).
+- **Correct online when you can observe outcomes.** ACI needs only the hit or miss of each past interval, and its long-run coverage holds without assumptions.
+- **Expect approximate coverage over short stretches.** A guarantee on the long-run average says little about one week. Report coverage over many windows, as the book does with ten test days, and look at it by hour of day.
+
+## Assumptions and failure modes
+
+- **Weighted conformal assumes pure covariate shift.** If $P_{Y|X}$ changes too (people respond differently to the same temperature), the likelihood ratio of the inputs does not correct for it.
+- **Weights need overlap.** Where test inputs have no nearby calibration inputs, the weights explode, the effective sample size collapses, and intervals become infinite. That is the method being honest, not a bug.
+- **Estimated weights inherit the classifier's errors.** A poorly calibrated or overfitted classifier gives wrong weights; the guarantee then holds only approximately.
+- **Fixed weights give a bound, not a fix.** The coverage gap depends on unknown total variation distances; the method reduces it by weighting relevant data but cannot measure it.
+- **ACI guarantees a long-run average.** Coverage can still be poor for long stretches if $\eta$ is small, and intervals become erratic (including infinite ones) if $\eta$ is large.
+
+## Takeaways
+
+- **Covariate shift only hurts when residuals depend on the inputs.** With constant noise, the unweighted interval still covered `{python} f"{N['ctrl_unw']:.3f}"`; with noise growing towards the test inputs, it covered `{python} f"{N['het_unw']:.3f}"`.
+- **Likelihood-ratio weights restore coverage at a price.** Oracle weights gave `{python} f"{N['het_or']:.3f}"` and classifier-estimated weights `{python} f"{N['het_est']:.3f}"`, with wider intervals and about `{python} f"{N['neff_or']:.0f}"` effective calibration points out of 200.
+- **Recent data matter after a change.** After the noise doubled, calibrating on all past errors covered `{python} f"{N['drift_all']:.3f}"`; a 100-step window or decaying weights recovered to `{python} f"{N['drift_win']:.3f}"` and `{python} f"{N['drift_dec']:.3f}"`.
+- **ACI is the safety net for forecasting.** On the same stream it brought long-run coverage to `{python} f"{N['aci_all']:.3f}"`, and its bound on the miss rate held in every replication. Use it when outcomes arrive one by one and the error distribution may drift.
+
+## Exercises
+
+1. In the covariate shift simulation, move the test mean from 1.5 to 3. What happens to the effective sample size and to the share of infinite intervals?
+2. Fit the weight classifier on $x$ only (no $x^2$). How much coverage is lost, and why?
+3. Run ACI with $\eta = 0.001$ and $\eta = 0.05$. Compare the recovery after the change and the share of infinite intervals.
+4. Replace the abrupt change with a slow drift, $\sigma_t$ rising linearly from 1 to 2. Which calibration scheme does best?
+
+## Further reading
+
+- Tibshirani, R. J., Foygel Barber, R., Candès, E. and Ramdas, A. (2019). [Conformal prediction under covariate shift](https://arxiv.org/abs/1904.06019). *NeurIPS*.
+- Foygel Barber, R., Candès, E., Ramdas, A. and Tibshirani, R. J. (2023). [Conformal prediction beyond exchangeability](https://arxiv.org/abs/2202.13415). *Annals of Statistics*, 51(2).
+- Gibbs, I. and Candès, E. (2021). [Adaptive conformal inference under distribution shift](https://arxiv.org/abs/2106.00170). *NeurIPS*.
+- Zaffran, M., Féron, O., Goude, Y., Josse, J. and Dieuleveut, A. (2022). [Adaptive conformal predictions for time series](https://arxiv.org/abs/2202.07282). *ICML*. Applies ACI to electricity price forecasting.
+- Angelopoulos, A. N., Candès, E. and Tibshirani, R. J. (2023). [Conformal PID control for time series prediction](https://arxiv.org/abs/2307.16895). *NeurIPS*.

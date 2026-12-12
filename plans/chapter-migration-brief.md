@@ -65,7 +65,7 @@ Use the template in `AGENTS.md`: Why this chapter, Intuition, The model in depth
 - **The single-day protocol is noisy.** Rankings on `single-h48` often flip on `single-h48-cv10`. Always compute and show both, and tell the reader which to trust.
 - **Do not hard-code values that a chunk can compute**, including facts about the data (counts of households, number of zeros). Fixed facts from `tsf.config` are fine.
 - **The default household is unusual** (daily peak at 10:30, while 72% of block 7 peaks in the evening). Do not generalise from it to "households".
-- Inline expressions: `` `{python} f"{N['x']:.2f}"` `` for formatted values. Anything with quotes or braces goes inside an f-string in the expression. A table printed with `print(df.to_markdown(...))` in a chunk with `#| tbl-cap:` renders as a table; use `missingval="-"` for NaN cells.
+- Inline expressions: `` `{python} f"{N['x']:.2f}"` `` for formatted values. Anything with quotes or braces goes inside an f-string in the expression. A table printed with `print(df.to_markdown(...))` renders as a real table **only if the chunk also has `#| output: asis`**; without it the table appears as raw pipe text in a code block and the `tbl-cap` caption is lost. `missingval="-"` only applies to `None`, not NaN: convert NaN to `None` first.
 - Use polars `.to_numpy()` on a column; a boolean polars *expression* does not have it. When in doubt, test the line in a scratch script.
 - Plot at most two weeks of half-hourly data (or downsample and say so in the caption). Call `setup_plotly()` once. Every figure has a `fig-cap` that says what to look at; every table a `tbl-cap`.
 

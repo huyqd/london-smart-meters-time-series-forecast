@@ -1,0 +1,517 @@
+---
+title: "Forecast scoring and calibration"
+---
+
+## Why this appendix
+
+- Most chapters of this book score **point forecasts** with MAE, RMSE, MASE and sMAPE. Models that also return **prediction intervals** are scored with two more columns, `coverage_80` and `winkler_80` (and their 95% versions), introduced in chapter 03.
+- This appendix explains where those interval metrics come from and how they fit into a wider family: **scoring rules** for probabilistic forecasts (log score, CRPS, pinball loss, interval score) and **calibration** (does a stated 80% really happen 80% of the time?).
+- Everything here runs on synthetic data, where the true distribution is known, so each claim can be checked by simulation. Nothing is logged to MLflow.
+
+::: {.callout-note}
+## Where this is used
+
+- **Chapter 03** (baselines and metrics) reports `coverage_80` and `winkler_80`. The Winkler score is the interval score of @sec-a-interval.
+- **Chapter 17** (probabilistic intervals) compares interval and quantile forecasts with coverage, Winkler score and CRPS.
+- **Chapter 18** (conformal prediction) builds intervals whose coverage is guaranteed; the scores here measure whether they are also sharp.
+- **Chapter 24** (probabilistic deep learning) trains networks with the pinball loss of @sec-a-pinball and scores them with the same metrics.
+:::
+
+```{python}
+#| label: setup
+import numpy as np
+import pandas as pd
+import plotly.graph_objects as go
+import polars as pl
+from plotly.subplots import make_subplots
+from scipy import integrate
+from scipy.stats import kstest, norm
+from utilsforecast.losses import coverage as uf_coverage
+from utilsforecast.losses import winkler_score as uf_winkler
+
+from tsf import config
+from tsf.plotting import setup_plotly
+
+setup_plotly()
+rng = np.random.default_rng(config.SEED)
+N = {}
+```
+
+## From a point to a distribution
+
+- A **point forecast** is one number $\hat y$ for a future value $Y$. A **probabilistic forecast** is a whole distribution $F$ for $Y$: it says which values are likely and how likely.
+- Two equivalent ways to write $F$ are used throughout the book.
+- The **cumulative distribution function (CDF)** $F(x) = \mathbb{P}(Y \le x)$ is the probability that the outcome is at most $x$.
+- The **quantile function** $F^{-1}(\tau) = \inf\{x : F(x) \ge \tau\}$ is the smallest value $x$ whose CDF reaches the probability level $\tau \in (0, 1)$. The median is $F^{-1}(0.5)$.
+- A **quantile forecast** reports $F^{-1}(\tau)$ at a few levels only, for example $\tau \in \{0.1, 0.5, 0.9\}$. A **central prediction interval** at level $1-\alpha$ is the pair of quantiles $[F^{-1}(\alpha/2),\, F^{-1}(1-\alpha/2)]$; an 80% interval uses $\alpha = 0.2$, so the 10% and 90% quantiles.
+- Quantile forecasts are easy to produce (quantile regression, the pinball loss) and need no binning. For discrete outcomes, such as counts, exact quantiles exist only at some levels, which makes the quantile view less natural.
+
+As a running example, take a forecast of one half-hour of household electricity use that says $Y \sim \mathcal{N}(\mu, \sigma^2)$ with mean $\mu = 0.5$ kWh and standard deviation $\sigma = 0.1$ kWh.
+
+```{python}
+#| label: fig-a-cdf-pdf
+#| fig-cap: "The running example forecast, a normal distribution with mean 0.5 kWh and standard deviation 0.1 kWh. Left: the CDF, read as 'probability that use is at most x'. Right: the density. The dashed lines mark the 10% and 90% quantiles, the ends of the central 80% interval."
+MU, SIGMA = 0.5, 0.1
+F = norm(MU, SIGMA)
+x = np.linspace(0.1, 0.9, 400)
+lo80, hi80 = F.ppf(0.1), F.ppf(0.9)
+
+fig = make_subplots(rows=1, cols=2, subplot_titles=("CDF  F(x) = P(Y ≤ x)", "Density"))
+fig.add_trace(go.Scatter(x=x, y=F.cdf(x), name="CDF"), row=1, col=1)
+fig.add_trace(go.Scatter(x=x, y=F.pdf(x), name="density"), row=1, col=2)
+for q in (lo80, hi80):
+    for c in (1, 2):
+        fig.add_vline(x=q, line_dash="dash", line_color="grey", row=1, col=c)
+fig.update_xaxes(title_text="half-hourly use (kWh)")
+fig.update_yaxes(title_text="probability", row=1, col=1)
+fig.update_yaxes(title_text="density (1/kWh)", row=1, col=2)
+fig.update_layout(height=350, showlegend=False)
+fig.show()
+```
+
+```{python}
+#| label: tbl-a-quantiles
+#| tbl-cap: "Quantiles of the running example forecast. The 10% and 90% quantiles form the central 80% prediction interval."
+#| output: asis
+taus = [0.05, 0.10, 0.25, 0.50, 0.75, 0.90, 0.95]
+qtab = pd.DataFrame({"level tau": taus, "quantile (kWh)": [F.ppf(t) for t in taus]})
+print(qtab.to_markdown(index=False, floatfmt=".3f"))
+N["lo80"], N["hi80"] = lo80, hi80
+N["p_below_04"] = F.cdf(0.4)
+```
+
+- The central 80% interval of this forecast is `{python} f"[{N['lo80']:.3f}, {N['hi80']:.3f}]"` kWh.
+- The forecast gives probability `{python} f"{N['p_below_04']:.3f}"` to use of 0.4 kWh or less, which is $F(0.4)$.
+
+## Scoring rules
+
+### What a scoring rule is
+
+- A **scoring rule** $S(F, y)$ gives a number to a forecast distribution $F$ once the outcome $y$ is known. In this book, as in most forecasting software, **lower is better**: a score is a loss.
+- Over $T$ forecasts $F_1, \dots, F_T$ with outcomes $y_1, \dots, y_T$, compare forecasters by the average score $\frac{1}{T}\sum_{t=1}^{T} S(F_t, y_t)$. MAE is the average of the score $S(\hat y, y) = |y - \hat y|$ for a point forecast $\hat y$.
+
+### Proper scores: rewarding honesty
+
+- Let $G$ be the true distribution of $Y$ and write $S(F, G) = \mathbb{E}_{Y \sim G}[S(F, Y)]$ for the **expected score** of forecast $F$ when the outcome is drawn from $G$.
+- A score is **proper** if reporting the truth is optimal in expectation: $S(G, G) \le S(F, G)$ for all $F$ and $G$. It is **strictly proper** if equality holds only for $F = G$.
+- Why it matters: with an improper score, a forecaster can improve their score by reporting something they do not believe. Model selection with such a score rewards the wrong model.
+
+The scores below are the ones met in forecasting practice. For each, $y$ is the outcome, $p$ is the forecast density and $F$ its CDF.
+
+- **Log score:** $\mathrm{LogS}(p, y) = -\log p(y)$. Strictly proper, because $\mathrm{LogS}(p, g) - \mathrm{LogS}(g, g) = \int g(y)\log\frac{g(y)}{p(y)}\,dy = \mathrm{KL}(g \,\|\, p) \ge 0$, the Kullback-Leibler divergence from the true density $g$ to $p$, which is zero only when $p = g$. It punishes very hard a forecast that gave almost zero density to what happened.
+- **Quadratic score:** $\mathrm{QuadS}(p, y) = -2p(y) + \|p\|_2^2$ with $\|p\|_2^2 = \int p(x)^2\,dx$. Strictly proper, because the expected difference is $\int (p - g)^2\,dx \ge 0$. It is less extreme than the log score for outcomes in the tails.
+- **Linear score:** $\mathrm{LinS}(p, y) = -p(y)$. It looks natural ("reward density on the outcome") but is **not proper**: @sec-a-propriety shows that it rewards forecasts narrower than the truth.
+- **Continuous ranked probability score (CRPS):** $\mathrm{CRPS}(F, y) = \int_{-\infty}^{\infty} \big(F(x) - \mathbf{1}\{y \le x\}\big)^2\,dx$, where $\mathbf{1}\{\cdot\}$ is 1 when the condition holds and 0 otherwise. It needs only a CDF (no density), so it also scores forecasts with point masses or forecasts given as samples. Strictly proper, because the expected difference is $\int (F(x) - G(x))^2\,dx \ge 0$. It has the units of $y$ (kWh here), and for a point forecast (a step CDF) it reduces to the absolute error, so it **generalises MAE**.
+
+For a normal forecast $\mathcal{N}(\mu, \sigma^2)$ the CRPS has a closed form, with $z = (y - \mu)/\sigma$, $\Phi$ the standard normal CDF and $\varphi$ its density:
+
+$$
+\mathrm{CRPS}\big(\mathcal{N}(\mu, \sigma^2), y\big) = \sigma\left[z\big(2\Phi(z) - 1\big) + 2\varphi(z) - \frac{1}{\sqrt{\pi}}\right].
+$$
+
+### Interval score (Winkler score) {#sec-a-interval}
+
+For a central $(1-\alpha)$ interval with lower end $l$ and upper end $u$:
+
+$$
+\mathrm{IS}_\alpha(l, u; y) = (u - l) + \frac{2}{\alpha}(l - y)\,\mathbf{1}\{y < l\} + \frac{2}{\alpha}(y - u)\,\mathbf{1}\{y > u\}.
+$$
+
+- The first term is the **width**: narrow intervals score better. This rewards **sharpness**.
+- The other terms are a **penalty for a miss**, proportional to how far outside the interval $y$ fell, scaled by $2/\alpha$ (10 for an 80% interval, 40 for a 95% interval).
+- This is the **Winkler score** of `utilsforecast.losses.winkler_score`, reported by `tsf.evaluation.score` as `winkler_80` and `winkler_95`. The check below confirms that the formula above and the library give the same numbers.
+- The interval score is proper for the pair of quantiles $(F^{-1}(\alpha/2), F^{-1}(1-\alpha/2))$: in expectation it is minimised by reporting the true $\alpha/2$ and $1-\alpha/2$ quantiles.
+- **Coverage**, the share of outcomes inside the interval, is *not* a scoring rule. An interval can have exactly 80% coverage and still be useless (see @sec-a-sharpness). Read coverage next to the Winkler score, never alone.
+
+### Pinball loss and quantile score {#sec-a-pinball}
+
+The **pinball loss** (tilted absolute loss) for a quantile forecast $q$ at level $\tau$ is
+
+$$
+\rho_\tau(y - q) = \begin{cases} \tau\,(y - q) & \text{if } y \ge q,\\ (1 - \tau)\,(q - y) & \text{if } y < q. \end{cases}
+$$
+
+- It is the loss minimised by quantile regression, and its expected value is minimised by the true $\tau$ quantile. At $\tau = 0.5$ it is half the absolute error, so the median minimises MAE.
+- The **quantile score** of a set of quantile forecasts $\{q_\tau\}_{\tau \in \mathcal{T}}$ is $\mathrm{QS} = \sum_{\tau \in \mathcal{T}} \rho_\tau(y - q_\tau)$.
+- The **weighted interval score** over a set $\mathcal{A}$ of interval levels is $\mathrm{WIS} = \sum_{\alpha \in \mathcal{A}} \alpha\,\mathrm{IS}_\alpha$. (The COVID-19 forecast hubs use a normalised version that also adds the median and divides by the number of terms; the identities below hold up to those constants.)
+
+### How the scores connect
+
+Two identities tie the interval and quantile views to the CRPS:
+
+$$
+\frac{\alpha}{2}\,\mathrm{IS}_\alpha(l, u; y) = \rho_{\alpha/2}(y - l) + \rho_{1-\alpha/2}(y - u)
+\quad\Longrightarrow\quad
+\mathrm{WIS} = 2\,\mathrm{QS}\ \text{ on } \mathcal{T} = \textstyle\bigcup_{\alpha\in\mathcal{A}}\{\alpha/2,\, 1-\alpha/2\},
+$$
+
+$$
+\mathrm{CRPS}(F, y) = 2\int_0^1 \rho_\tau\big(y - F^{-1}(\tau)\big)\,d\tau .
+$$
+
+- The first says that an interval score is two pinball losses in disguise: the Winkler score of chapter 03 is a quantile loss at the 10% and 90% levels.
+- The second says that the CRPS is the pinball loss **averaged over all levels**. Averaging the pinball loss over a fine grid of levels approximates the CRPS, which is how CRPS is usually computed for quantile forecasts.
+
+## The scores on the running example
+
+The chunk below implements each score from its definition and evaluates the running forecast on four outcomes: close to the mean, one standard deviation above, and two far misses.
+
+```{python}
+#| label: score-functions
+def log_score(dist, y):
+    return -dist.logpdf(y)
+
+
+def quad_score(dist, y):
+    # ||p||^2 for a normal density is 1 / (2 sigma sqrt(pi))
+    return -2 * dist.pdf(y) + 1 / (2 * dist.std() * np.sqrt(np.pi))
+
+
+def crps_normal(mu, sigma, y):
+    z = (np.asarray(y) - mu) / sigma
+    return sigma * (z * (2 * norm.cdf(z) - 1) + 2 * norm.pdf(z) - 1 / np.sqrt(np.pi))
+
+
+def crps_numeric(cdf, y, lo=-np.inf, hi=np.inf):
+    left, _ = integrate.quad(lambda t: cdf(t) ** 2, lo, y)
+    right, _ = integrate.quad(lambda t: (cdf(t) - 1) ** 2, y, hi)
+    return left + right
+
+
+def pinball(y, q, tau):
+    d = np.asarray(y) - q
+    return np.where(d >= 0, tau * d, (tau - 1) * d)
+
+
+def interval_score(l, u, y, alpha):
+    y = np.asarray(y)
+    return (u - l) + 2 / alpha * (l - y) * (y < l) + 2 / alpha * (y - u) * (y > u)
+
+
+def wis(dist, y, alphas):
+    return sum(a * interval_score(dist.ppf(a / 2), dist.ppf(1 - a / 2), y, a) for a in alphas)
+
+
+def quantile_score(dist, y, taus):
+    return sum(pinball(y, dist.ppf(t), t) for t in taus)
+```
+
+```{python}
+#| label: tbl-a-scores
+#| tbl-cap: "Scores of the running forecast N(0.5, 0.1²) for four outcomes (lower is better). CRPS, the 80% interval score and the pinball loss are in kWh. The log and quadratic scores can be negative, because a density can exceed 1."
+#| output: asis
+outcomes = [0.48, 0.60, 0.20, 0.85]
+rows = []
+for yv in outcomes:
+    rows.append(
+        {
+            "outcome y (kWh)": yv,
+            "log score": float(log_score(F, yv)),
+            "quadratic": float(quad_score(F, yv)),
+            "CRPS": float(crps_normal(MU, SIGMA, yv)),
+            "interval score 80%": float(interval_score(lo80, hi80, yv, 0.2)),
+            "pinball tau=0.9": float(pinball(yv, hi80, 0.9)),
+        }
+    )
+score_tab = pd.DataFrame(rows)
+print(score_tab.to_markdown(index=False, floatfmt=".3f"))
+```
+
+- The log score, quadratic score and CRPS grow as the outcome moves away from the mean of 0.5 kWh.
+- The 80% interval score equals the interval width while the outcome is inside the interval (0.48 and 0.60 kWh score the same), then grows by $2/\alpha = 10$ per kWh outside it.
+- The pinball loss at $\tau = 0.9$ is asymmetric. Below the 90% quantile it charges 0.1 per kWh, above it 0.9 per kWh, so the outcome 0.60 kWh (just below the quantile) scores better than 0.48 kWh.
+
+```{python}
+#| label: identity-checks
+# 1. closed-form CRPS equals the integral definition
+crps_gap = max(abs(crps_normal(MU, SIGMA, yv) - crps_numeric(F.cdf, yv)) for yv in outcomes)
+
+# 2. WIS equals twice the quantile score on the matching levels
+alphas = [0.1, 0.2, 0.5]
+taus_wis = sorted({a / 2 for a in alphas} | {1 - a / 2 for a in alphas})
+wis_gap = max(abs(wis(F, yv, alphas) - 2 * quantile_score(F, yv, taus_wis)) for yv in outcomes)
+
+# 3. CRPS equals twice the pinball loss integrated over tau
+crps_q_gap = max(
+    abs(crps_normal(MU, SIGMA, yv) - 2 * integrate.quad(lambda t: pinball(yv, F.ppf(t), t), 0, 1, limit=200)[0])
+    for yv in outcomes
+)
+
+# 4. the mean pinball loss on 99 levels approximates the CRPS
+grid_taus = np.arange(1, 100) / 100
+crps_grid = [2 * np.mean([pinball(yv, F.ppf(t), t) for t in grid_taus]) for yv in outcomes]
+crps_grid_rel = max(abs(g - crps_normal(MU, SIGMA, yv)) / crps_normal(MU, SIGMA, yv) for g, yv in zip(crps_grid, outcomes))
+
+# 5. the interval score above equals utilsforecast's Winkler score (and coverage matches)
+toy = pl.DataFrame(
+    {
+        "unique_id": ["a"] * len(outcomes),
+        "ds": list(range(len(outcomes))),
+        "y": outcomes,
+        "m": [MU] * len(outcomes),
+        "m-lo-80": [lo80] * len(outcomes),
+        "m-hi-80": [hi80] * len(outcomes),
+    }
+)
+uf_w = uf_winkler(toy, models=["m"], level=80)["m"][0]
+mine_w = float(np.mean(interval_score(lo80, hi80, np.array(outcomes), 0.2)))
+uf_c = uf_coverage(toy, models=["m"], level=80)["m"][0]
+mine_c = float(np.mean((np.array(outcomes) >= lo80) & (np.array(outcomes) <= hi80)))
+
+for gap in (crps_gap, wis_gap, crps_q_gap, abs(uf_w - mine_w), abs(uf_c - mine_c)):
+    assert gap < 1e-6, gap
+N["crps_grid_rel"] = crps_grid_rel
+N["uf_w"] = uf_w
+```
+
+- Checked by code: the closed-form CRPS equals its integral definition, the WIS equals twice the quantile score, and the CRPS equals twice the integrated pinball loss, all to within $10^{-6}$.
+- Averaging the pinball loss over the 99 levels 0.01 to 0.99 reproduces the CRPS to within `{python} f"{100 * N['crps_grid_rel']:.1f}"`% for these outcomes.
+- The interval score function above returns the same mean (`{python} f"{N['uf_w']:.4f}"` kWh) as `utilsforecast.losses.winkler_score`, so the `winkler_80` column of the book is exactly $\mathrm{IS}_{0.2}$.
+
+## Propriety by simulation {#sec-a-propriety}
+
+- Suppose the truth is $G = \mathcal{N}(0, 1)$ and a forecaster reports $F = \mathcal{N}(0, s^2)$ for some spread $s$. A proper score should have its lowest expected value at the honest spread $s = 1$.
+- The chunk draws outcomes from $G$ and averages each score over them, for a grid of reported spreads.
+
+```{python}
+#| label: propriety-sim
+y_sim = rng.normal(0, 1, 100_000)
+spreads = np.round(np.arange(0.2, 2.51, 0.05), 2)
+prop = []
+for s in spreads:
+    Fs = norm(0, s)
+    prop.append(
+        {
+            "s": s,
+            "log score": float(np.mean(-Fs.logpdf(y_sim))),
+            "CRPS": float(np.mean(crps_normal(0, s, y_sim))),
+            "interval score 80%": float(np.mean(interval_score(Fs.ppf(0.1), Fs.ppf(0.9), y_sim, 0.2))),
+            "linear score": float(np.mean(-Fs.pdf(y_sim))),
+        }
+    )
+prop = pd.DataFrame(prop)
+best_s = {c: float(prop.loc[prop[c].idxmin(), "s"]) for c in prop.columns if c != "s"}
+N.update({f"best_s_{k}": v for k, v in best_s.items()})
+for c in ("log score", "CRPS", "interval score 80%"):
+    assert abs(best_s[c] - 1) <= 0.1, (c, best_s[c])
+assert best_s["linear score"] == spreads.min()
+```
+
+```{python}
+#| label: fig-a-propriety
+#| fig-cap: "Average score against the spread s reported by the forecaster, when outcomes come from N(0, 1). Each curve is shifted so its minimum is zero. The three proper scores bottom out near the honest spread s = 1 (dotted line). The linear score keeps improving as the forecast gets narrower, so it rewards overconfidence."
+fig = go.Figure()
+for c in ("log score", "CRPS", "interval score 80%", "linear score"):
+    fig.add_trace(go.Scatter(x=prop["s"], y=prop[c] - prop[c].min(), name=c, mode="lines"))
+fig.add_vline(x=1, line_dash="dot", line_color="grey")
+fig.update_layout(
+    xaxis_title="reported standard deviation s (true value 1)",
+    yaxis_title="average score minus its minimum",
+    yaxis_type="log",
+    height=380,
+)
+fig.show()
+```
+
+- The log score, CRPS and 80% interval score are lowest at $s$ = `{python} f"{N['best_s_log score']:.2f}"`, `{python} f"{N['best_s_CRPS']:.2f}"` and `{python} f"{N['best_s_interval score 80%']:.2f}"` (grid step 0.05, simulation noise included): the honest forecast wins.
+- The linear score is lowest at the narrowest spread tried, $s$ = `{python} f"{N['best_s_linear score']:.2f}"`. Its expected value is $-\mathbb{E}[p(Y)] = -1/\sqrt{2\pi(s^2 + 1)}$, which keeps falling as $s \to 0$. This is why the linear score is not used.
+- The y axis is logarithmic because the curves differ by orders of magnitude away from their minima.
+
+## Calibration
+
+A forecaster can be scored by a proper score, but it also helps to ask a narrower question: **are the stated probabilities honest?** That is calibration.
+
+### The probability integral transform
+
+- The **probability integral transform (PIT)** of a forecast CDF $F$ and outcome $Y$ is $F(Y)$, the forecast probability of an outcome at most as large as the one that happened.
+- If $F$ is the true CDF of $Y$ and is continuous, $F(Y)$ is uniform on $[0, 1]$, so a histogram of many PIT values is flat, with variance $1/12 \approx 0.083$.
+- For a CDF with jumps (discrete outcomes, or a forecast with point masses such as exact zeros of electricity use), use the **randomised PIT** $V\,F(Y) + (1 - V)\,F(Y^-)$, where $F(y^-)$ is the limit of $F$ from the left at $y$ and $V$ is uniform on $[0,1]$ and independent of everything else. It is uniform under the same condition.
+
+### Probabilistic calibration
+
+- A forecaster is **probabilistically calibrated** if its PIT is uniform. Equivalently, for every level $\tau$, the outcome falls below the forecast $\tau$ quantile a share $\tau$ of the time.
+- The **shape of the PIT histogram** diagnoses the problem:
+  - **Forecast too narrow** (underdispersed, overconfident): outcomes often land in the forecast's tails, so PIT values pile up near 0 and 1. The histogram is **U-shaped** and the PIT variance is **above** 1/12.
+  - **Forecast too wide** (overdispersed, underconfident): outcomes land near the middle of the forecast, so PIT values pile up near 0.5. The histogram is **hump-shaped** and the PIT variance is **below** 1/12.
+  - **Biased forecast**: the histogram slopes to one side.
+- The old notebook this appendix replaces swapped these labels in its code. The simulation below checks them.
+
+```{python}
+#| label: pit-sim
+n_pit = 5_000
+y_true = rng.normal(0, 1, n_pit)  # truth N(0, 1)
+pit_cases = {
+    "calibrated, s = 1": norm.cdf(y_true, 0, 1.0),
+    "too narrow, s = 0.5": norm.cdf(y_true, 0, 0.5),
+    "too wide, s = 2": norm.cdf(y_true, 0, 2.0),
+    "biased, mean 0.5": norm.cdf(y_true, 0.5, 1.0),
+}
+pit_var = {k: float(v.var()) for k, v in pit_cases.items()}
+assert pit_var["too narrow, s = 0.5"] > 1 / 12 > pit_var["too wide, s = 2"]
+N.update({f"pitvar_{i}": v for i, v in enumerate(pit_var.values())})
+```
+
+```{python}
+#| label: fig-a-pit
+#| fig-cap: "PIT histograms of four forecasters, each on 5,000 outcomes drawn from N(0, 1). A calibrated forecast gives a flat histogram (dashed line at density 1). A forecast that is too narrow gives a U shape, one that is too wide gives a hump, and a biased one slopes."
+fig = make_subplots(rows=1, cols=4, subplot_titles=list(pit_cases), shared_yaxes=True)
+for i, (k, v) in enumerate(pit_cases.items(), start=1):
+    fig.add_trace(go.Histogram(x=v, xbins=dict(start=0, end=1, size=0.05), histnorm="probability density", name=k), row=1, col=i)
+    fig.add_hline(y=1, line_dash="dash", line_color="grey", row=1, col=i)
+    fig.update_xaxes(title_text="PIT value", row=1, col=i)
+fig.update_yaxes(title_text="density", row=1, col=1)
+fig.update_layout(height=320, showlegend=False)
+fig.show()
+```
+
+- PIT variance: `{python} f"{N['pitvar_0']:.3f}"` for the calibrated forecast, `{python} f"{N['pitvar_1']:.3f}"` for the too-narrow one (above 1/12) and `{python} f"{N['pitvar_2']:.3f}"` for the too-wide one (below 1/12).
+
+### Marginal calibration
+
+- A forecaster is **marginally calibrated** if its forecasts are right **on average over time**: $\mathbb{E}[F_t(y)] = \mathbb{P}(Y \le y)$ for every $y$, where the expectation averages over the forecasts. In words, the average forecast CDF matches the CDF of all the outcomes pooled together.
+- Probabilistic and marginal calibration are **different properties, and neither implies the other.** Probabilistic calibration is about each forecast and its own outcome (the joint behaviour of $F_t$ and $Y_t$). Marginal calibration only compares two marginal distributions.
+
+### Four forecasters
+
+The classic example (Gneiting, Balabdaoui and Raftery, 2007) makes the difference concrete. Each period, a hidden mean $\mu_t \sim \mathcal{N}(0, 1)$ is drawn and the outcome is $Y_t \sim \mathcal{N}(\mu_t, 1)$. Four forecasters report:
+
+- **Ideal:** $F_t = \mathcal{N}(\mu_t, 1)$, the true conditional distribution.
+- **Climatological:** $F_t = \mathcal{N}(0, 2)$ every period (variance 2), the unconditional distribution of $Y_t$. It ignores $\mu_t$.
+- **Flipped:** $F_t = \mathcal{N}(-\mu_t, 1)$, the right spread centred on the wrong side.
+- **Unfocused:** $F_t = \tfrac{1}{2}\big[\mathcal{N}(\mu_t, 1) + \mathcal{N}(\mu_t + \xi_t, 1)\big]$ with $\xi_t = \pm 1$ at random, a forecast blurred by irrelevant noise.
+
+```{python}
+#| label: four-forecasters
+n4 = 20_000
+mu_t = rng.normal(0, 1, n4)
+y4 = rng.normal(mu_t, 1)
+xi = rng.choice([-1.0, 1.0], n4)
+SQ2 = np.sqrt(2)
+
+pit4 = {
+    "ideal": norm.cdf(y4, mu_t, 1),
+    "climatological": norm.cdf(y4, 0, SQ2),
+    "flipped": norm.cdf(y4, -mu_t, 1),
+    "unfocused": 0.5 * (norm.cdf(y4, mu_t, 1) + norm.cdf(y4, mu_t + xi, 1)),
+}
+# average forecast CDF over periods, in closed form (mu ~ N(0,1) mixed with a N(., 1) gives N(., 2))
+grid = np.linspace(-5, 5, 201)
+avg_cdf = {
+    "ideal": norm.cdf(grid, 0, SQ2),
+    "climatological": norm.cdf(grid, 0, SQ2),
+    "flipped": norm.cdf(grid, 0, SQ2),
+    "unfocused": 0.5 * norm.cdf(grid, 0, SQ2) + 0.25 * norm.cdf(grid, 1, SQ2) + 0.25 * norm.cdf(grid, -1, SQ2),
+}
+emp_cdf = (y4[:, None] <= grid).mean(axis=0)
+# Dvoretzky-Kiefer-Wolfowitz: with probability 95% the empirical CDF is within this distance of the true CDF
+DKW95 = np.sqrt(np.log(2 / 0.05) / (2 * n4))
+
+crps4 = {
+    "ideal": float(np.mean(crps_normal(mu_t, 1, y4))),
+    "climatological": float(np.mean(crps_normal(0, SQ2, y4))),
+    "flipped": float(np.mean(crps_normal(-mu_t, 1, y4))),
+}
+# unfocused: CRPS of a two-component mixture from samples, CRPS = E|X - y| - 0.5 E|X - X'|
+m = 200
+comp = rng.integers(0, 2, size=(n4, m))
+draws = mu_t[:, None] + comp * xi[:, None] + rng.normal(0, 1, (n4, m))
+draws2 = mu_t[:, None] + rng.integers(0, 2, size=(n4, m)) * xi[:, None] + rng.normal(0, 1, (n4, m))
+crps4["unfocused"] = float(np.mean(np.abs(draws - y4[:, None]).mean(1) - 0.5 * np.abs(draws - draws2).mean(1)))
+
+tab4 = pd.DataFrame(
+    {
+        "forecaster": list(pit4),
+        "PIT variance (1/12 = 0.083)": [float(v.var()) for v in pit4.values()],
+        "KS test p-value, PIT uniform": [float(kstest(v, "uniform").pvalue) for v in pit4.values()],
+        "max gap, average CDF vs outcomes": [float(np.abs(avg_cdf[k] - emp_cdf).max()) for k in pit4],
+        "mean CRPS": [crps4[k] for k in pit4],
+    }
+)
+```
+
+```{python}
+#| label: tbl-a-four
+#| tbl-cap: "The four forecasters on 20,000 simulated periods. Probabilistic calibration: PIT variance near 1/12 and a large Kolmogorov-Smirnov p-value. Marginal calibration: a maximum gap between the average forecast CDF and the empirical CDF of the outcomes within sampling noise (the 95% DKW bound, quoted in the text). Mean CRPS (lower is better) ranks the forecasters by overall quality, which also rewards sharpness."
+#| output: asis
+print(tab4.to_markdown(index=False, floatfmt=".3f"))
+t4 = tab4.set_index("forecaster")
+# the reading below relies on these facts
+assert t4.loc["flipped", "KS test p-value, PIT uniform"] < 0.001
+assert t4.loc["unfocused", "KS test p-value, PIT uniform"] > 0.01
+gaps = t4["max gap, average CDF vs outcomes"]
+assert gaps["unfocused"] > DKW95 and all(gaps[k] < DKW95 for k in ("ideal", "climatological", "flipped"))
+N["dkw"] = DKW95
+assert t4["mean CRPS"].idxmin() == "ideal"
+assert t4.loc["climatological", "mean CRPS"] > t4.loc["ideal", "mean CRPS"]
+N["crps_ideal"] = t4.loc["ideal", "mean CRPS"]
+N["crps_clim"] = t4.loc["climatological", "mean CRPS"]
+N["gap_unf"] = t4.loc["unfocused", "max gap, average CDF vs outcomes"]
+N["gap_flip"] = t4.loc["flipped", "max gap, average CDF vs outcomes"]
+```
+
+- **Ideal and climatological** are both calibrated in both senses. Calibration alone cannot tell them apart.
+- With 20,000 outcomes, sampling noise alone keeps the empirical CDF within `{python} f"{N['dkw']:.3f}"` of the true CDF with probability 95% (the Dvoretzky-Kiefer-Wolfowitz bound). Gaps below that are consistent with marginal calibration.
+- **Flipped** is marginally calibrated (maximum gap `{python} f"{N['gap_flip']:.3f}"`, below the noise bound) but its PIT is far from uniform: each forecast is centred on the wrong side.
+- **Unfocused** has a uniform PIT but is not marginally calibrated: its average CDF misses the outcomes by up to `{python} f"{N['gap_unf']:.3f}"`, above the noise bound. The old notebook stated this property as "inferred"; the simulation confirms it.
+- The mean CRPS separates ideal (`{python} f"{N['crps_ideal']:.3f}"`) from climatological (`{python} f"{N['crps_clim']:.3f}"`), because the CRPS also rewards **sharpness**.
+
+### Sharpness: calibration is not enough {#sec-a-sharpness}
+
+- The guiding principle (Gneiting and coauthors) is to **maximise sharpness subject to calibration**: among calibrated forecasts, prefer the narrowest.
+- Coverage only checks calibration of one interval. The climatological forecaster above has the right coverage at every level, yet its intervals are wider than the ideal ones. The chunk compares their 80% intervals.
+
+```{python}
+#| label: tbl-a-sharpness
+#| tbl-cap: "Ideal and climatological 80% intervals on the same 20,000 periods. Both cover close to 80%, but the climatological interval is wider, and the Winkler score (interval score) shows it. Units are those of the simulated outcome."
+#| output: asis
+z90 = norm.ppf(0.9)
+iv = {
+    "ideal": (mu_t - z90, mu_t + z90),
+    "climatological": (np.full(n4, -z90 * SQ2), np.full(n4, z90 * SQ2)),
+}
+sharp = pd.DataFrame(
+    {
+        "forecaster": list(iv),
+        "coverage of 80% interval": [float(np.mean((y4 >= l) & (y4 <= u))) for l, u in iv.values()],
+        "mean width": [float(np.mean(u - l)) for l, u in iv.values()],
+        "Winkler score 80%": [float(np.mean(interval_score(l, u, y4, 0.2))) for l, u in iv.values()],
+    }
+)
+print(sharp.to_markdown(index=False, floatfmt=".3f"))
+sh = sharp.set_index("forecaster")
+assert sh.loc["climatological", "Winkler score 80%"] > sh.loc["ideal", "Winkler score 80%"]
+N["w_ratio"] = sh.loc["climatological", "mean width"] / sh.loc["ideal", "mean width"]
+```
+
+- The climatological interval is `{python} f"{N['w_ratio']:.2f}"` times as wide as the ideal one (the ratio of their standard deviations, $\sqrt{2}$) at nearly the same coverage, and its Winkler score is higher. This is why the book reports `winkler_80` next to `coverage_80`.
+
+## Assumptions and failure modes
+
+- **Scores compare forecasts of the same target.** CRPS, pinball and Winkler scores are in the units of $y$. Averaging them across households of different size lets the largest households dominate, the same issue as MAE (chapter 15 discusses scale-free alternatives).
+- **The log score needs a density** and is infinite when a forecast gives zero density to the outcome. Exact zeros of electricity use break it for continuous forecasts; CRPS and pinball losses do not have this problem.
+- **Quantile crossing.** Separately trained quantile models can give $q_{0.9} < q_{0.1}$. The pinball loss still evaluates each level, but the implied interval is invalid. Sort the quantiles or train them jointly.
+- **Calibration checks need many forecasts.** A PIT histogram from one day of 48 half hours, whose errors are correlated, says little. Chapter 03's single-day coverage is a noisy estimate for the same reason.
+- **Calibration in time series is usually marginal over time.** A model can cover 80% overall while undercovering every evening peak and overcovering every night. Check coverage by hour of day when the errors have a daily pattern.
+
+## Takeaways
+
+- **Use a proper score to compare probabilistic forecasts.** The log score, CRPS, pinball loss and interval score are proper; the linear score rewarded the narrowest forecast tried in the simulation, so it is not.
+- **The Winkler score of the book is the interval score**, checked equal to `utilsforecast`'s implementation, and it equals two pinball losses scaled by $2/\alpha$.
+- **CRPS generalises MAE** to distributions and is twice the pinball loss averaged over all quantile levels; 99 levels reproduced it to within `{python} f"{100 * N['crps_grid_rel']:.1f}"`% here.
+- **Coverage is not a score.** Two forecasters with near 80% coverage differed in width by a factor of `{python} f"{N['w_ratio']:.2f}"`. Always read `coverage_80` with `winkler_80`.
+- **Read PIT histograms by shape:** U shape means too narrow, hump means too wide, slope means bias. Probabilistic and marginal calibration are different checks, and the simulation shows a forecaster passing either one alone.
+
+## Exercises
+
+1. Replace the normal running forecast by a log-normal with the same mean and standard deviation. Which scores change most for the outcome 0.85 kWh, and why?
+2. Show by simulation that the pinball loss at $\tau = 0.9$ is minimised in expectation by the true 90% quantile of a skewed distribution (for example a gamma).
+3. Compute the randomised PIT for a forecast that puts probability 0.1 on exactly zero and a normal on the rest, and check its histogram is flat when outcomes are drawn from the same distribution.
+4. Build a forecaster with 80% coverage overall that covers 100% of "night" periods and 60% of "evening" periods. What does its PIT histogram look like when pooled, and when split by period?
+
+## Further reading
+
+- Gneiting, T. and Raftery, A. E. (2007). [Strictly proper scoring rules, prediction, and estimation](https://doi.org/10.1198/016214506000001437). *Journal of the American Statistical Association*, 102(477), 359-378.
+- Gneiting, T., Balabdaoui, F. and Raftery, A. E. (2007). [Probabilistic forecasts, calibration and sharpness](https://doi.org/10.1111/j.1467-9868.2007.00587.x). *Journal of the Royal Statistical Society B*, 69(2), 243-268.
+- Bracher, J., Ray, E. L., Gneiting, T. and Reich, N. G. (2021). [Evaluating epidemic forecasts in an interval format](https://doi.org/10.1371/journal.pcbi.1008618). *PLoS Computational Biology*, 17(2).
+- Hyndman, R. J. and Athanasopoulos, G. [*Forecasting: Principles and Practice* (Pythonic edition), evaluating distributional forecast accuracy](https://otexts.com/fpppy/05-toolbox.html).
+- [`utilsforecast.losses`](https://nixtlaverse.nixtla.io/utilsforecast/losses.html): `coverage`, `winkler_score`, `quantile_loss`, `scaled_crps`.

@@ -4,7 +4,7 @@ title: "Ensembles and forecast combination"
 
 ## Why this chapter
 
-- Earlier chapters each produced one forecast per window. Different models make **different mistakes**: a seasonal naive repeats last week, ETS and ARIMA smooth over many days, a regression follows a fixed calendar shape. Averaging their forecasts often beats picking one.
+- Earlier chapters each produced one forecast per window. Different models make **different mistakes**: a seasonal naive repeats last week, ETS and ARIMA smooth over many days, a regression follows a fixed calendar shape. In many published comparisons, averaging forecasts beats picking one. Whether it does on our household is the question of this chapter.
 - This chapter combines forecasts that **already exist**. Every run logged by chapters 03 to 12 stored its forecasts as an MLflow artifact, so we read them back and combine them. No model is refitted.
 - The hard part is not the averaging, it is **leakage**: any weight that is learned must be learned from windows *before* the window being scored. The chapter builds an expanding-window scheme that enforces this, and compares equal weights with learned weights on the same ten windows as every other chapter.
 
@@ -91,6 +91,7 @@ The next chunk checks the variance formulas by simulation, for the correlations 
 ```{python}
 #| label: variance-demo
 #| tbl-cap: "Variance of the average error relative to one member's variance (sigma^2 = 1), from the formula and from 200,000 simulated draws."
+#| output: asis
 rng = np.random.default_rng(config.SEED)
 rows = []
 for rho in (0.0, 0.5, 0.8, 0.95, 1.0):
@@ -134,12 +135,12 @@ $$\min_{w \ge 0} \sum_{t \in \text{past}} \Big(y_t - \sum_k w_k \hat y_{k,t}\Big
 - **Expanding window rule.** For window $i$ (cutoff $c_i$) the weights use only windows $1, \dots, i-1$. Window 1 has no history and uses equal weights. Windows here are 48 half-hours long and start where the previous one ends, so window $i-1$ is fully observed by cutoff $c_i$. No future information is used.
 - Do not use random $k$-fold cross validation to pick stacking weights: it mixes future into past.
 - The **members themselves** are already clean: each member was fit on data before its cutoff, as logged by its own chapter.
-- One leak remains and we state it. We pick the best run per family by its average MAE over **all ten** windows. That selection has seen the evaluation windows, which flatters every member and the ensemble alike. It does not change the comparison between combination rules, which all use the same members.
+- One leak remains and we state it. We pick the best run per family by its average MAE over **all ten** windows. That selection has seen the evaluation windows, which flatters every member and the ensemble. All rules use the same members, but the leak does not flatter them equally: a rule that is hurt by a bad member (the mean) gains more from a selection that already knows which runs fail. The section "A leak-free check" below measures this by choosing members on windows 1 to 5 and scoring windows 6 to 10.
 
 ## Assumptions and failure modes
 
-- **Members must be reasonable.** A combination of one good model and several bad ones is dragged toward the bad ones, unless weights or trimming remove them. This is why we pick the best run per family and not every run.
-- **Diversity is needed.** Members from the same family (for example several ETS variants) have highly correlated errors, so the gain is small. The members here come from different families.
+- **Members must be reasonable.** A combination of one good model and several bad ones is dragged toward the bad ones, unless weights, trimming or the median remove them. This is why we pick the best run per family and not every run. It is not a guarantee: the best run of a weak family is still weak, as the member table shows.
+- **Diversity is needed.** Members from the same family (for example several ETS variants) tend to have highly correlated errors, so the gain is small. The members here come from different families, which is no guarantee of low correlation either (see the correlation figure).
 - **Weights are stationary only if the ranking of models is.** With a handful of windows the weights are noisy and may chase the last window.
 - **Cost adds up.** An ensemble costs the sum of its members, at fit time and at prediction time. We log this in `fit_seconds`.
 - **Prediction intervals do not combine by averaging the bounds.** The average of interval bounds is not an interval with the same coverage. We combine point forecasts only and log no intervals.
@@ -202,10 +203,26 @@ else:
 ```{python}
 #| label: tbl-members
 #| tbl-cap: "Ensemble members: the lowest-MAE run of each family on single-h48-cv10, among chapters before this one. fit_seconds is the total for 10 windows."
+#| output: asis
 if READY:
     shown = members_cv.select("family", "chapter", "model", "iteration", "mae", "rmse", "fit_seconds").to_pandas()
     print(shown.to_markdown(index=False, floatfmt=".3f"))
 ```
+
+```{python}
+#| label: members-numbers
+if READY:
+    N["members_text"] = ", ".join(f"{r['label']} [ch. {r['chapter'][:2]}]" for r in members_cv.iter_rows(named=True))
+    N["ml_members"] = ", ".join(members_cv.filter(pl.col("family").str.starts_with("ml-"))["label"].to_list()) or "none"
+    sn_row = members_cv.filter(pl.col("family") == "baseline")
+    sn_cv = float(sn_row["mae"][0]) if sn_row.height else float("nan")
+    weak = members_cv.filter((pl.col("family") != "baseline") & (pl.col("mae") >= sn_cv))
+    N["n_weak"], N["weak_text"] = weak.height, ", ".join(weak["label"].to_list()) or "none"
+```
+
+- The `{python} f"{N['n_members']:.0f}"` members, best first: `{python} N['members_text']`.
+- Machine learning members (chapters 10 to 12): `{python} N['ml_members']`.
+- **The pool is not all strong.** Best-per-family keeps one run per family whatever its quality. `{python} f"{N['n_weak']:.0f}"` members do not beat the weekly seasonal naive member on MAE: `{python} N['weak_text']`.
 
 ## Fit on London data
 
@@ -258,6 +275,10 @@ if READY:
     K = len(COLS)
     assert np.isclose(E.mean(axis=1).var(), np.ones(K) @ cov @ np.ones(K) / K**2)
     N["var_ratio"] = E.mean(axis=1).var() / np.diag(cov).mean()
+    N["var_formula"] = 1 / K + (K - 1) / K * N["rho_mean"]  # equal-variance, equal-correlation formula
+    N["sd_cut"] = 100 * (1 - np.sqrt(N["var_ratio"]))
+    N["formula_head"] = ("The formula still predicts the gain well." if abs(N["var_formula"] - N["var_ratio"]) < 0.03
+                         else "The formula is only a rough guide here.")
     stats = pd.DataFrame(
         {"bias": E.mean(axis=0), "error_sd": E.std(axis=0), "mae": np.abs(E).mean(axis=0)}, index=COLS
     )
@@ -276,12 +297,15 @@ if READY:
 ```{python}
 #| label: tbl-error-stats
 #| tbl-cap: "Error bias (mean of y minus forecast, kWh), error standard deviation (kWh) and MAE of each member over the 10 windows."
+#| output: asis
 if READY:
     print(stats.reset_index(names="member").to_markdown(index=False, floatfmt=".3f"))
 ```
 
 - The mean pairwise error correlation is `{python} f"{N['rho_mean']:.2f}"` (lowest `{python} f"{N['rho_min']:.2f}"`, highest `{python} f"{N['rho_max']:.2f}"`).
 - The variance of the equal-weight average error is `{python} f"{N['var_ratio']:.2f}"` times the average member error variance. The identity $\operatorname{Var}(\bar e) = K^{-2}\,\mathbf 1^\top \Sigma\, \mathbf 1$, with $\Sigma$ the error covariance matrix, is checked in the code. The variance formula assumes unbiased members of equal variance, which these are not exactly: look at the bias column.
+- **`{python} N['formula_head']`** With $K =$ `{python} f"{N['n_members']:.0f}"` and $\rho =$ `{python} f"{N['rho_mean']:.2f}"` it gives $1/K + (K-1)\rho/K =$ `{python} f"{N['var_formula']:.2f}"`, against `{python} f"{N['var_ratio']:.2f}"` measured. We are close to the correlation floor $\rho$: adding members would barely lower it.
+- In standard deviation terms, averaging removes only `{python} f"{N['sd_cut']:.0f}"`% of the typical member's error spread. Most of the error is shared. A plausible reading (a hypothesis, not tested here) is that every member misses the same unannounced spikes of use. This small gain has to pay for the weaker members in the average; the results below show whether it does.
 
 ### Combination rules with expanding-window weights
 
@@ -499,6 +523,7 @@ if READY:
 ```{python}
 #| label: tbl-results-cv10
 #| tbl-cap: "Ensembles (chapter 13) next to their members and the weekly seasonal naive on 10 daily windows (single-h48-cv10), sorted by MAE. For ensembles fit_seconds is the sum over the members plus the combination."
+#| output: asis
 if READY:
     print(res_cv10.to_markdown(index=False, floatfmt=".3f", missingval="-"))
 ```
@@ -506,6 +531,7 @@ if READY:
 ```{python}
 #| label: tbl-results-single
 #| tbl-cap: "The same on the single test day (single-h48). Only the rules without learned weights are available here: weights need earlier windows."
+#| output: asis
 if READY:
     print(res_single.to_markdown(index=False, floatfmt=".3f", missingval="-"))
 ```
@@ -515,6 +541,7 @@ For a fair comparison of learned weights, which cannot be learned for window 1, 
 ```{python}
 #| label: tbl-results-late
 #| tbl-cap: "MAE and RMSE on windows 2 to 10 of single-h48-cv10 (the windows for which the weighted rules have history), members and ensembles, sorted by MAE. Computed from the logged forecasts, not logged separately."
+#| output: asis
 if READY:
     late = (
         sc_late.filter(pl.col("metric").is_in(["mae", "rmse"])).pivot(on="metric", index="model", values="value").sort("mae")
@@ -571,17 +598,182 @@ if READY:
     N["weights_nnls_last"] = ", ".join(
         f"{c} {W_by['StackingNNLS'][c][-1]:.2f}" for c in COLS if W_by["StackingNNLS"][c][-1] > 0.005
     )
+    N["n_ens_beat_sn"] = sum(v < N["sn_mae"] for v in ens_mae.values())
+    N["rank_best_ens"] = int(sum(v < N["best_ens_mae"] for v in mem_mae.values())) + 1  # rank among members + itself
+    # RMSE: the mean is the squared-error rule
+    rmse_all = {r["model"]: r["value"] for r in sc_all.filter(pl.col("metric") == "rmse").iter_rows(named=True)}
+    N["mean_rmse"], N["best_member_rmse"] = rmse_all["Mean"], rmse_all[best_member]
+    N["rmse_dir"] = "lower" if rmse_all["Mean"] < rmse_all[best_member] else "higher"
+    # cost: members' fit seconds plus the time spent combining
+    sec = dict(zip(members_cv["label"].to_list(), members_cv["fit_seconds"].fill_null(0).to_list()))
+    N["member_seconds"] = float(sum(sec.values()))
+    N["slowest_member"] = max(sec, key=sec.get)
+    N["slowest_seconds"] = sec[N["slowest_member"]]
+    N["slowest_share"] = 100 * sec[N["slowest_member"]] / N["member_seconds"]
+    N["combine_ms"] = 1000 * max(secs_cv.values())
+    # single day: unweighted rules only
+    N["single_median_mae"] = single_mae["Median"]
+    N["single_n_beat_median"] = sum(single_mae[c] < single_mae["Median"] for c in COLS)
+    N["single_n_rules"] = len(single_specs)
+    # wording that must stay true on a re-render
+    N["n_trim"] = int(np.floor(0.2 * len(COLS)))
+    N["beat_head"] = ("No combination rule beats the best member." if N["n_ens_beat_best"] == 0
+                      else "Some combination rules beat the best member.")
+    robust = ens_mae["Median"] < ens_mae["Mean"] and ens_mae["TrimmedMean"] < ens_mae["Mean"]
+    N["robust_head"] = "Median and trimmed mean have lower MAE than the plain mean" if robust else "Median, trimmed mean and mean"
+    best_learned = min(ens_mae[e] for e in ("InverseErrorWeights", "BestK", "StackingNNLS"))
+    small = abs(best_learned - ens_mae["Mean"]) < 0.002
+    N["learned_head"] = "Learned weights barely differ from equal weights" if small else (
+        "Learned weights help" if best_learned < ens_mae["Mean"] else "Learned weights hurt")
+    N["puzzle_text"] = ("This is the combination puzzle in its narrow sense: estimated weights do not improve on fixed equal "
+                        "weights with nine windows of history." if small or best_learned >= ens_mae["Mean"] else
+                        "Here estimated weights do improve on equal weights; check the noise table before trusting it.")
+    w_last = {c: W_by["StackingNNLS"][c][-1] for c in COLS}
+    N["nnls_top"] = max(w_last, key=w_last.get)
 ```
 
-- Best member over 10 windows: **`{python} N['best_member']`**, MAE `{python} f"{N['best_member_mae']:.3f}"`. Worst member: `{python} N['worst_member']` (`{python} f"{N['worst_member_mae']:.3f}"`). Average member MAE: `{python} f"{N['avg_member_mae']:.3f}"`.
-- **Equal-weight mean:** MAE `{python} f"{N['mean_mae']:.3f}"`. Relative to the best member this is `{python} f"{N['gain_mean']:+.1f}"`% (positive means the ensemble has lower MAE), and relative to the average member `{python} f"{N['gain_mean_vs_avg']:+.1f}"`%. The mean has a lower MAE than the best member in `{python} N['mean_wins']` of `{python} f"{N['n_windows']:.0f}"` windows.
-- **Median:** `{python} f"{N['median_mae']:.3f}"`. **Trimmed mean:** `{python} f"{N['trim_mae']:.3f}"`.
-- **Learned weights**, with window 1 on equal weights: inverse error `{python} f"{N['inv_mae']:.3f}"`, best-3 `{python} f"{N['bestk_mae']:.3f}"`, stacking `{python} f"{N['nnls_mae']:.3f}"`.
-- **Best combination rule:** `{python} N['best_ens']` with MAE `{python} f"{N['best_ens_mae']:.3f}"`, `{python} f"{N['gain_best_ens']:+.1f}"`% against the best member. `{python} N['n_ens_beat_best']` of the `{python} N['n_rules']` rules have a lower MAE than the best member.
-- **Windows 2 to 10 only** (where learned weights have history): best member is `{python} N['best_member_late']` (`{python} f"{N['best_member_late_mae']:.3f}"`), best rule is `{python} N['best_ens_late']` (`{python} f"{N['best_ens_late_mae']:.3f}"`); mean `{python} f"{N['mean_late']:.3f}"`, inverse error `{python} f"{N['inv_late']:.3f}"`, best-3 `{python} f"{N['bestk_late']:.3f}"`, stacking `{python} f"{N['nnls_late']:.3f}"`.
-- **Single test day:** the mean has MAE `{python} f"{N['single_mean_mae']:.3f}"` against `{python} f"{N['single_best_member_mae']:.3f}"` for the best member on that day (`{python} N['single_best_member']`). As in earlier chapters, decide on the 10 windows.
-- Weekly seasonal naive reference on the 10 windows: `{python} f"{N['sn_mae']:.3f}"`.
-- Last-window stacking weights: `{python} N['weights_nnls_last']`.
+- **Members:** the best is **`{python} N['best_member']`**, MAE `{python} f"{N['best_member_mae']:.3f}"`. The worst is `{python} N['worst_member']` (`{python} f"{N['worst_member_mae']:.3f}"`). The average member has MAE `{python} f"{N['avg_member_mae']:.3f}"`.
+- **`{python} N['beat_head']`** `{python} f"{N['n_ens_beat_best']:.0f}"` of the `{python} f"{N['n_rules']:.0f}"` rules have a lower MAE than `{python} N['best_member']`. The best rule, `{python} N['best_ens']`, has MAE `{python} f"{N['best_ens_mae']:.3f}"` (`{python} f"{N['gain_best_ens']:+.1f}"`% against the best member, positive meaning lower). It ranks `{python} f"{N['rank_best_ens']:.0f}"` among the members and itself. Whether that gap is larger than its noise is checked below.
+- **Equal-weight mean:** MAE `{python} f"{N['mean_mae']:.3f}"`, `{python} f"{N['gain_mean']:+.1f}"`% against the best member and `{python} f"{N['gain_mean_vs_avg']:+.1f}"`% against the average member. Convexity guarantees the second number is not negative (asserted in the code). The mean has a lower MAE than the best member in `{python} N['mean_wins']` of `{python} f"{N['n_windows']:.0f}"` windows.
+- **`{python} N['robust_head']`:** median `{python} f"{N['median_mae']:.3f}"`, trimmed mean `{python} f"{N['trim_mae']:.3f}"`, mean `{python} f"{N['mean_mae']:.3f}"`. With `{python} f"{N['n_members']:.0f}"` members the 20% trimmed mean drops the `{python} f"{N['n_trim']:.0f}"` highest and `{python} f"{N['n_trim']:.0f}"` lowest forecasts at each half hour. Both rules discount the extreme forecasts, which matters when several members are weak (see the member table).
+- **`{python} N['learned_head']`:** inverse error `{python} f"{N['inv_mae']:.3f}"`, best-3 `{python} f"{N['bestk_mae']:.3f}"`, stacking `{python} f"{N['nnls_mae']:.3f}"`, against `{python} f"{N['mean_mae']:.3f}"` for equal weights. On windows 2 to 10, where every weighted rule has history, the picture is the same: mean `{python} f"{N['mean_late']:.3f}"`, inverse error `{python} f"{N['inv_late']:.3f}"`, best-3 `{python} f"{N['bestk_late']:.3f}"`, stacking `{python} f"{N['nnls_late']:.3f}"`, median `{python} f"{N['median_late']:.3f}"`, best member `{python} N['best_member_late']` `{python} f"{N['best_member_late_mae']:.3f}"`. `{python} N['puzzle_text']`
+- **Stacking weights move:** in the last window they are `{python} N['weights_nnls_last']`. The largest weight goes to `{python} N['nnls_top']`. The weights figure shows how much they change between windows.
+- **Squared error:** the mean minimises squared error, and its RMSE is `{python} f"{N['mean_rmse']:.3f}"`, `{python} N['rmse_dir']` than `{python} f"{N['best_member_rmse']:.3f}"` for `{python} N['best_member']`. The noise check below covers this too.
+- **Against the baseline:** `{python} f"{N['n_ens_beat_sn']:.0f}"` of the `{python} f"{N['n_rules']:.0f}"` rules beat the weekly seasonal naive (`{python} f"{N['sn_mae']:.3f}"`).
+- **Cost:** the logged `fit_seconds` of every ensemble is the members' total, `{python} f"{N['member_seconds']:.0f}"` seconds, plus at most `{python} f"{N['combine_ms']:.1f}"` milliseconds of combining. `{python} N['slowest_member']` alone accounts for `{python} f"{N['slowest_share']:.0f}"`% (`{python} f"{N['slowest_seconds']:.0f}"` s). The ensemble is expensive because it needs all its members, not because combining is slow.
+- **Single test day (`single-h48`), unweighted rules only** (there is no earlier window to learn weights from, so only `{python} f"{N['single_n_rules']:.0f}"` rules are logged there): median `{python} f"{N['single_median_mae']:.3f}"`, mean `{python} f"{N['single_mean_mae']:.3f}"`, best member on that day `{python} N['single_best_member']` (`{python} f"{N['single_best_member_mae']:.3f}"`). `{python} f"{N['single_n_beat_median']:.0f}"` members beat the median on that day. One day is not evidence: the ranking on `single-h48-cv10` is the one to use.
+
+### Is the gap larger than its noise?
+
+Ten windows are few. For each pair of forecasts below we take the per-window MAE difference, then compare its mean with its standard error (standard deviation over $\sqrt{10}$). Below two standard errors we call the two forecasts not distinguishable.
+
+```{python}
+#| label: tbl-noise
+#| tbl-cap: "Paired per-window MAE differences (first minus second, kWh) over the 10 windows of single-h48-cv10. Negative means the first has lower MAE. t is the mean difference over its standard error; 'first lower' counts windows where the first forecast wins."
+#| output: asis
+def paired(a, b, frame):
+    d = frame[a].to_numpy() - frame[b].to_numpy()
+    se = d.std(ddof=1) / np.sqrt(len(d))
+    return d.mean(), se, d.mean() / se, int((d < 0).sum())
+
+
+def verdict(t):
+    if abs(t) < 2:
+        return "not distinguishable"
+    return "borderline (2 to 3 standard errors)" if abs(t) < 3 else "clear (over 3 standard errors)"
+
+
+if READY:
+    BM = N["best_member"]
+    pairs = [(N["best_ens"], BM), ("Mean", BM), ("Mean", "Median"), ("InverseErrorWeights", "Mean"),
+             ("StackingNNLS", "Mean"), ("BestK", "Mean")]
+    pairs = list(dict.fromkeys(pairs))
+    noise = pd.DataFrame(
+        [dict(first=a, second=b, **dict(zip(["mean_diff", "se", "t", "first_lower"], paired(a, b, per_window))))
+         for a, b in pairs]
+    )
+    noise["verdict"] = noise["t"].map(verdict)
+    print(noise.to_markdown(index=False, floatfmt=".4f"))
+    get = lambda a, b: noise[(noise["first"] == a) & (noise["second"] == b)].iloc[0]
+    for key, (a, b) in {"be_bm": (N["best_ens"], BM), "mean_bm": ("Mean", BM), "mean_med": ("Mean", "Median"),
+                        "inv_mean": ("InverseErrorWeights", "Mean"), "nnls_mean": ("StackingNNLS", "Mean")}.items():
+        row = get(a, b)
+        N[f"{key}_diff"], N[f"{key}_se"], N[f"{key}_t"], N[f"{key}_v"] = row["mean_diff"], row["se"], abs(row["t"]), row["verdict"]
+    # the same check for squared error, where the mean should do best
+    sq = (cv_ens.with_columns([((pl.col(c) - pl.col("y")) ** 2).alias(c) for c in COLS + ENS])
+          .group_by("cutoff").agg([pl.col(c).mean() for c in COLS + ENS]).sort("cutoff"))
+    _, _, t_mse, _ = paired("Mean", BM, sq)
+    N["mse_t"], N["mse_v"] = abs(t_mse), verdict(t_mse)
+    N["mean_med_dir"] = "above" if N["mean_med_diff"] > 0 else "below"
+    learned_flat = N["inv_mean_v"] == "not distinguishable" and N["nnls_mean_v"] == "not distinguishable"
+    N["learned_take"] = ("Learned weights are not worth it with nine windows of history." if learned_flat
+                         else "Learned weights differ measurably from equal weights; check the direction in the noise table.")
+    N["practical_tail"] = ("here the combination adds the members' cost without an accuracy gain the noise check can detect."
+                           if N["be_bm_v"] == "not distinguishable" or N["be_bm_diff"] > 0 else
+                           "here the best combination does gain accuracy, so weigh that against the members' cost.")
+```
+
+- **`{python} N['best_ens']` against `{python} N['best_member']`**: mean difference `{python} f"{N['be_bm_diff']:+.4f}"` kWh, standard error `{python} f"{N['be_bm_se']:.4f}"`, |t| = `{python} f"{N['be_bm_t']:.1f}"`: `{python} N['be_bm_v']`.
+- **Mean against `{python} N['best_member']`**: mean difference `{python} f"{N['mean_bm_diff']:+.4f}"` kWh (positive: the mean has higher MAE), |t| = `{python} f"{N['mean_bm_t']:.1f}"`: `{python} N['mean_bm_v']`.
+- **Mean against median**: `{python} f"{N['mean_med_diff']:+.4f}"` kWh, |t| = `{python} f"{N['mean_med_t']:.1f}"`: `{python} N['mean_med_v']`.
+- **Learned weights against the mean**: inverse error |t| = `{python} f"{N['inv_mean_t']:.1f}"` (`{python} N['inv_mean_v']`), stacking |t| = `{python} f"{N['nnls_mean_t']:.1f}"` (`{python} N['nnls_mean_v']`).
+- On squared error, the mean against `{python} N['best_member']` gives |t| = `{python} f"{N['mse_t']:.1f}"`: `{python} N['mse_v']`.
+
+### A leak-free check: choose members on windows 1 to 5, score windows 6 to 10
+
+The members above were chosen on the ten windows they are scored on. Here we repeat the selection honestly: for each family the run with the lowest MAE on windows 1 to 5, then score on windows 6 to 10 only. The single model a forecaster would have picked (the run with the lowest MAE on windows 1 to 5) is the fair opponent. Five windows are very few, so read this as a check on the direction, not as a new result. Not logged to MLflow.
+
+```{python}
+#| label: tbl-leak-free
+#| tbl-cap: "Windows 6 to 10 of single-h48-cv10. Members chosen per family on windows 1 to 5 (leak-free) against the chapter's members chosen on all 10 windows (leaky). 'Best single' is the one run with the lowest MAE on windows 1 to 5. Not logged."
+#| output: asis
+if READY:
+    cuts = np.sort(wide_cv["cutoff"].unique().to_numpy())
+    early, late5 = cuts[:5], cuts[5:]
+    pool = tracking.latest_runs(CV10).filter(
+        pl.col("family").is_in(POOL) & (pl.col("chapter") < CHAPTER) & pl.col("mae").is_not_nan()
+    )
+    rows = []
+    for r in pool.iter_rows(named=True):
+        f = tracking.load_forecasts(r["run_id"])
+        if f["cutoff"].n_unique() != len(cuts):
+            continue
+        e = f.filter(pl.col("cutoff").is_in(early))
+        rows.append(dict(run_id=r["run_id"], family=r["family"], chapter=r["chapter"], model=r["model"],
+                         iteration=r["iteration"], mae_early=float((e["y"] - e["y_hat"]).abs().mean())))
+    cand = pl.DataFrame(rows).sort("mae_early")
+    lf = cand.group_by("family", maintain_order=True).first()
+    lf = lf.with_columns(pl.Series("label", [f"{f}: {m}/{i}" for f, m, i in zip(lf["family"], lf["model"], lf["iteration"])]))
+    w_lf = load_wide(lf).filter(pl.col("cutoff").is_in(late5))
+    LF = lf["label"].to_list()
+    P_lf, y_lf = w_lf.select(LF).to_numpy(), w_lf["y"].to_numpy()
+    mae = lambda fc, y: float(np.abs(fc - y).mean())
+    late_cv = cv_ens.filter(pl.col("cutoff").is_in(late5))
+    y_cv = late_cv["y"].to_numpy()
+    best1 = lf["label"][0]
+    lf_member_mae = {c: mae(w_lf[c].to_numpy(), y_lf) for c in LF}
+    leak = pd.DataFrame([
+        ("leak-free", f"best single ({best1})", lf_member_mae[best1]),
+        ("leak-free", "Mean", mae(P_lf.mean(axis=1), y_lf)),
+        ("leak-free", "Median", mae(np.median(P_lf, axis=1), y_lf)),
+        ("leaky", f"best member ({N['best_member']})", mae(late_cv[N["best_member"]].to_numpy(), y_cv)),
+        ("leaky", "Mean", mae(late_cv["Mean"].to_numpy(), y_cv)),
+        ("leaky", "Median", mae(late_cv["Median"].to_numpy(), y_cv)),
+    ], columns=["selection", "forecast", "mae_windows_6_10"])
+    print(leak.to_markdown(index=False, floatfmt=".3f"))
+    N["lf_best1"], N["lf_best1_mae"] = best1, lf_member_mae[best1]
+    N["lf_mean_mae"], N["lf_median_mae"] = leak["mae_windows_6_10"].iloc[1], leak["mae_windows_6_10"].iloc[2]
+    N["lk_bm_mae"], N["lk_mean_mae"], N["lk_median_mae"] = leak["mae_windows_6_10"].iloc[3:6]
+    changed = [f for f in lf["family"].to_list()
+               if lf.filter(pl.col("family") == f)["run_id"][0] not in members_cv["run_id"].to_list()]
+    N["lf_n_changed"], N["lf_changed"] = len(changed), ", ".join(changed) or "none"
+    worst = max(lf_member_mae, key=lf_member_mae.get)
+    N["lf_worst"], N["lf_worst_mae"] = worst, lf_member_mae[worst]
+    N["lf_mean_cost"] = N["lf_mean_mae"] - N["lk_mean_mae"]
+    N["lf_median_cost"] = N["lf_median_mae"] - N["lk_median_mae"]
+    move = lambda a, b: "rises" if b > a + 5e-4 else ("falls" if b < a - 5e-4 else "barely moves")
+    N["lf_mean_move"], N["lf_median_move"] = move(N["lk_mean_mae"], N["lf_mean_mae"]), move(N["lk_median_mae"], N["lf_median_mae"])
+    N["lf_median_vs_best1"] = "lower" if N["lf_median_mae"] < N["lf_best1_mae"] else "higher"
+    cut_lf = w_lf["cutoff"].to_numpy()
+    med_lf = np.median(P_lf, axis=1)
+    d5 = np.array([mae(med_lf[cut_lf == c], y_lf[cut_lf == c]) - mae(w_lf[best1].to_numpy()[cut_lf == c], y_lf[cut_lf == c])
+                   for c in late5])
+    N["lf_med_t"] = abs(d5.mean() / (d5.std(ddof=1) / np.sqrt(len(d5))))
+    N["lf_med_v"] = verdict(d5.mean() / (d5.std(ddof=1) / np.sqrt(len(d5))))
+    sn_lab = [c for c in LF if c.startswith("baseline:")]
+    N["lf_sn_mae"] = lf_member_mae[sn_lab[0]] if sn_lab else float("nan")
+    N["lf_mean_vs_sn"] = "worse" if N["lf_mean_mae"] > N["lf_sn_mae"] else "better"
+    if N["lf_med_t"] < 2 and N["lf_mean_mae"] > N["lf_best1_mae"] + 0.005:
+        N["lf_reading"] = "With honest selection the median stays level with the best single model and the mean falls behind it."
+    else:
+        N["lf_reading"] = "With honest selection neither rule clearly separates from the best single model."
+```
+
+- Choosing on windows 1 to 5 changes the winning run in `{python} f"{N['lf_n_changed']:.0f}"` families (`{python} N['lf_changed']`). The best single run on windows 1 to 5 is `{python} N['lf_best1']`, MAE `{python} f"{N['lf_best1_mae']:.3f}"` on windows 6 to 10.
+- Some honestly chosen members fail on the later windows: the worst, `{python} N['lf_worst']`, has MAE `{python} f"{N['lf_worst_mae']:.3f}"`.
+- **Equal-weight mean:** its MAE on windows 6 to 10 `{python} N['lf_mean_move']` from `{python} f"{N['lk_mean_mae']:.3f}"` (leaky members) to `{python} f"{N['lf_mean_mae']:.3f}"` (leak-free members). That is `{python} N['lf_mean_vs_sn']` than the weekly seasonal naive on the same five windows (`{python} f"{N['lf_sn_mae']:.3f}"`). Every member, including a failing one, gets weight $1/K$.
+- **Median:** it `{python} N['lf_median_move']` from `{python} f"{N['lk_median_mae']:.3f}"` to `{python} f"{N['lf_median_mae']:.3f}"`. Against the best single run (`{python} f"{N['lf_best1_mae']:.3f}"`) it is `{python} N['lf_median_vs_best1']`, with |t| = `{python} f"{N['lf_med_t']:.1f}"` over five windows: `{python} N['lf_med_v']`. A member far from the others does not move the median.
+- **Reading:** replacing the leaky members with leak-free ones changes the MAE of the mean by `{python} f"{N['lf_mean_cost']:+.4f}"` kWh and that of the median by `{python} f"{N['lf_median_cost']:+.4f}"` kWh (positive: the leak had flattered the rule). `{python} N['lf_reading']` Five windows are a small sample: treat this as a direction, not a measurement.
 
 ### Combining variants inside one family
 
@@ -590,6 +782,7 @@ A cheap side experiment: the exponential smoothing chapter logged eight iteratio
 ```{python}
 #| label: within-family
 #| tbl-cap: "Equal-weight mean of the ETS iterations from chapter 04 that beat the weekly seasonal naive, against each of them (single-h48-cv10). Not logged to MLflow."
+#| output: asis
 if READY:
     ets = tracking.latest_runs(CV10, "04-exponential-smoothing")
     sn = float(N["sn_mae"])
@@ -603,11 +796,33 @@ if READY:
         print(pd.DataFrame({"model": list(ets_mae), "mae": list(ets_mae.values())}).sort_values("mae").to_markdown(index=False, floatfmt=".3f"))
         N["ets_n"], N["ets_mean_mae"] = pick.height, ets_mae["ETS mean"]
         N["ets_best_mae"] = min(v for k, v in ets_mae.items() if k != "ETS mean")
+        E_ets = error_matrix(w_ets, pick["label"].to_list())
+        c_ets = np.corrcoef(E_ets, rowvar=False)
+        N["ets_rho"] = float(c_ets[~np.eye(pick.height, dtype=bool)].mean())
+        N["ets_dir"] = "lower" if N["ets_mean_mae"] < N["ets_best_mae"] else "not lower"
     else:
         print("Fewer than two ETS iterations beat the weekly seasonal naive; nothing to combine.")
 ```
 
-- The mean of `{python} f"{N['ets_n']:.0f}"` ETS iterations has MAE `{python} f"{N['ets_mean_mae']:.3f}"`, against `{python} f"{N['ets_best_mae']:.3f}"` for the best single iteration. These variants share one model family, so their errors are expected to be highly correlated (see the correlation figure for cross-family values).
+- The mean of `{python} f"{N['ets_n']:.0f}"` ETS iterations has MAE `{python} f"{N['ets_mean_mae']:.3f}"`, against `{python} f"{N['ets_best_mae']:.3f}"` for the best single iteration: `{python} N['ets_dir']`. Their errors correlate at `{python} f"{N['ets_rho']:.2f}"`, against a cross-family average of `{python} f"{N['rho_mean']:.2f}"`. Averaging near-copies of one model buys almost nothing.
+
+```{python}
+#| label: median-takeaway-check
+#| include: false
+# The takeaway below recommends the median over the mean for pools with weak members. Its evidence is the
+# leak-free check (honestly chosen members, windows 6 to 10), not the borderline 10-window gap.
+if READY:
+    assert N["lf_median_mae"] <= N["lf_mean_mae"], "leak-free check no longer favours the median; revise the takeaway"
+```
+
+## Takeaways
+
+- **`{python} N['beat_head']`** The best rule, `{python} N['best_ens']` (MAE `{python} f"{N['best_ens_mae']:.3f}"`), against `{python} N['best_member']` (`{python} f"{N['best_member_mae']:.3f}"`) is `{python} N['be_bm_v']` (|t| = `{python} f"{N['be_bm_t']:.1f}"`). With members chosen on the scored windows, the best combination matches the best single model within the noise of ten windows.
+- **Members' errors are mostly shared.** Mean pairwise correlation `{python} f"{N['rho_mean']:.2f}"`, so averaging `{python} f"{N['n_members']:.0f}"` members removes only `{python} f"{N['sd_cut']:.0f}"`% of the error standard deviation, close to what $1/K + (K-1)\rho/K$ predicts. By that formula more members would barely help: the gain is capped by the correlation, not the count.
+- **Prefer the median to the mean when the pool contains weak or failing members.** The deciding evidence is the leak-free check. On 10 windows the mean's MAE is `{python} f"{abs(N['mean_med_diff']):.4f}"` kWh `{python} N['mean_med_dir']` the median's (|t| = `{python} f"{N['mean_med_t']:.1f}"`, `{python} N['mean_med_v']`). With honestly chosen members the mean `{python} N['lf_mean_move']` to `{python} f"{N['lf_mean_mae']:.3f}"` on windows 6 to 10 while the median `{python} N['lf_median_move']` (`{python} f"{N['lf_median_mae']:.3f}"`).
+- **`{python} N['learned_take']`** Inverse-error weights against the mean are `{python} N['inv_mean_v']` (|t| = `{python} f"{N['inv_mean_t']:.1f}"`), stacking `{python} N['nnls_mean_v']` (|t| = `{python} f"{N['nnls_mean_t']:.1f}"`), and the stacking weights move from window to window.
+- **An ensemble costs the sum of its members.** `{python} f"{N['member_seconds']:.0f}"` seconds per 10 windows, `{python} f"{N['slowest_share']:.0f}"`% of it from `{python} N['slowest_member']`; combining adds at most `{python} f"{N['combine_ms']:.1f}"` ms.
+- **When to use it in practice:** when the member forecasts already exist (as here) and you cannot tell in advance which model will be best, the median of per-family winners is a cheap default that is robust to failing members (see the leak-free check). When one model is reliably best and the others are costly, keep the single model: `{python} N['practical_tail']`
 
 ## Exercises
 

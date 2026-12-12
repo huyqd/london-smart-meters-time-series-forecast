@@ -1,0 +1,519 @@
+---
+title: "Conformal prediction"
+---
+
+## Why this appendix
+
+- A prediction interval is only useful if its stated level is honest: an 80% interval should contain the outcome about 80% of the time. Intervals from ETS or ARIMA rely on model assumptions (normal, uncorrelated errors), and chapter 04 found the ETS residuals of our household autocorrelated.
+- **Conformal prediction** builds intervals around *any* point forecaster, with a coverage guarantee that holds in finite samples and without assumptions on the distribution of the data. The one assumption it needs is **exchangeability**.
+- This appendix explains the method from first principles on synthetic data, where coverage can be measured exactly by simulation. Appendix C covers what happens when exchangeability fails, which is the usual case for time series.
+
+::: {.callout-note}
+## Where this is used
+
+- **Chapter 18** (conformal prediction) applies split conformal intervals to the London household, calibrating on residuals from past cross-validation windows.
+- **Chapter 17** (probabilistic intervals) compares model-based intervals with conformal ones on coverage and Winkler score (both defined in Appendix A).
+- **Chapter 24** (probabilistic deep learning) can wrap a network's quantile forecasts with the conformalized quantile regression of @sec-b-cqr.
+:::
+
+```{python}
+#| label: setup
+import math
+
+import numpy as np
+import pandas as pd
+import plotly.graph_objects as go
+from plotly.subplots import make_subplots
+from scipy.stats import beta
+from sklearn.datasets import make_classification
+from sklearn.ensemble import GradientBoostingRegressor, RandomForestRegressor
+from sklearn.linear_model import LogisticRegression
+
+from tsf import config
+from tsf.plotting import setup_plotly
+
+setup_plotly()
+rng = np.random.default_rng(config.SEED)
+ALPHA = 0.1  # miscoverage level: 90% intervals throughout this appendix
+N = {"alpha": ALPHA, "cov": 1 - ALPHA}
+```
+
+## The goal: distribution-free, finite-sample coverage
+
+- Data: $n$ pairs $(X_i, Y_i)$, $i = 1, \dots, n$, of features $X_i$ (a vector in a feature space $\mathcal{X}$) and a response $Y_i$ (a real number, or a class label). A new pair $(X_{n+1}, Y_{n+1})$ arrives; we see $X_{n+1}$ and must give a set of plausible values for $Y_{n+1}$.
+- Choose a **miscoverage level** $\alpha \in (0, 1)$, for example $\alpha = 0.1$ for 90% intervals. The goal is a **prediction set** $\hat C_n(x)$, built from the $n$ observed pairs, with
+
+$$
+\mathbb{P}\big(Y_{n+1} \in \hat C_n(X_{n+1})\big) \ge 1 - \alpha .
+$$
+
+- The probability is over **everything random**: the $n$ observed pairs and the new pair. This is **marginal coverage**, an average over many possible datasets, not a promise about one particular dataset or one particular $x$.
+- Three properties make this goal demanding:
+  - **Distribution-free:** it must hold whatever the distribution of $(X, Y)$.
+  - **Finite-sample:** it must hold for every $n$, not only as $n \to \infty$.
+  - **Model-agnostic:** any point forecaster may be used inside.
+- The set $\hat C_n(x) = \mathbb{R}$ (everything) meets the goal trivially. The real aim is a set that is also **small**, and smaller where $Y$ is easy to predict from $X$.
+
+## First idea: exchangeability and ranks
+
+Start without features: we observe $Y_1, \dots, Y_n$ and want an upper bound $\hat q_n$ with $\mathbb{P}(Y_{n+1} \le \hat q_n) \ge 1 - \alpha$.
+
+- The values are **exchangeable** if their joint distribution does not change when they are reordered. Independent and identically distributed (i.i.d.) values are exchangeable; exchangeability is slightly weaker.
+- Under exchangeability, $Y_{n+1}$ is equally likely to have any rank among $Y_1, \dots, Y_{n+1}$. With no ties, its rank is uniform on $\{1, \dots, n+1\}$, so
+
+$$
+\mathbb{P}\big(Y_{n+1} \le \text{the } k\text{-th smallest of } Y_1, \dots, Y_{n+1}\big) = \frac{k}{n+1}.
+$$
+
+- Take $k = \lceil (1-\alpha)(n+1) \rceil$, where $\lceil \cdot \rceil$ rounds up. The event "$Y_{n+1}$ is at most the $k$-th smallest of all $n+1$ values" is the same event as "$Y_{n+1}$ is at most the $k$-th smallest of the first $n$", because $Y_{n+1}$ cannot push its own threshold up. So the **conformal quantile**
+
+$$
+\hat q_n = \text{the } \lceil (1-\alpha)(n+1) \rceil\text{-th smallest of } Y_1, \dots, Y_n
+$$
+
+is computable from the data and satisfies $1 - \alpha \le \mathbb{P}(Y_{n+1} \le \hat q_n) < 1 - \alpha + \frac{1}{n+1}$ (the upper bound needs no ties). If $k > n$, set $\hat q_n = +\infty$: too few data points for the requested level.
+- Equivalently, $\hat q_n$ is the empirical quantile of $Y_1, \dots, Y_n$ at the **adjusted level** $\lceil (1-\alpha)(n+1) \rceil / n$, slightly above $1 - \alpha$. The plain $(1-\alpha)$ sample quantile is too low and undercovers.
+
+```{python}
+#| label: conformal-quantile
+def conformal_quantile(scores, alpha):
+    """The ceil((1 - alpha)(n + 1))-th smallest score, or +inf when that rank exceeds n."""
+    scores = np.sort(np.asarray(scores))
+    n = len(scores)
+    k = math.ceil((1 - alpha) * (n + 1))
+    return np.inf if k > n else scores[k - 1]
+```
+
+The simulation below repeats the experiment many times: each replication draws a fresh training set of $n = 19$ values from a skewed distribution (exponential), computes $\hat q_n$ and a naive sample quantile, and checks whether a fresh $Y_{n+1}$ falls below each.
+
+```{python}
+#| label: rank-sim
+n_small, reps = 19, 20_000
+Y = rng.exponential(1.0, size=(reps, n_small + 1))
+train, new = Y[:, :n_small], Y[:, n_small]
+q_conf = np.array([conformal_quantile(r, ALPHA) for r in train])
+q_naive = np.quantile(train, 1 - ALPHA, axis=1)  # numpy default: linear interpolation
+N["n_small"] = n_small
+N["k_small"] = math.ceil((1 - ALPHA) * (n_small + 1))
+N["cov_conf"] = float(np.mean(new <= q_conf))
+N["cov_naive"] = float(np.mean(new <= q_naive))
+N["upper"] = 1 - ALPHA + 1 / (n_small + 1)
+N["rank_se"] = math.sqrt(ALPHA * (1 - ALPHA) / reps)
+# coverage of one fixed training set, P(Y <= q | training set) = 1 - exp(-q) for the exponential
+cond_cov = 1 - np.exp(-q_conf)
+N["cond_lo"], N["cond_hi"] = np.quantile(cond_cov, [0.05, 0.95])
+assert N["cov_naive"] < 1 - ALPHA <= N["cov_conf"] + 3 * math.sqrt(ALPHA * (1 - ALPHA) / reps)
+```
+
+- With $n$ = `{python} N['n_small']`, the conformal quantile is the `{python} N['k_small']`-th smallest value, and theory gives coverage exactly $18/20 = 0.90$. Over `{python} f"{reps:,}"` replications it covered `{python} f"{N['cov_conf']:.3f}"` of the new values, a difference from 0.90 within simulation noise (standard error `{python} f"{N['rank_se']:.4f}"`).
+- The naive 90% sample quantile covered only `{python} f"{N['cov_naive']:.3f}"`.
+- **One dataset is not the average.** For a fixed training set, the probability of covering a new value varies: across replications its 5% and 95% quantiles are `{python} f"{N['cond_lo']:.3f}"` and `{python} f"{N['cond_hi']:.3f}"`. The old notebook checked coverage on a single training set and reported a value above the theoretical upper bound; that is expected, because the bound is about the average over training sets.
+
+```{python}
+#| label: fig-b-conditional
+#| fig-cap: "Coverage of a new value given one training set, across 20,000 training sets of size 19 (histogram), with the exact Beta(18, 2) distribution it follows (line). Its mean is 0.90 (dashed line), the guarantee, but a single training set can give anything from about 0.75 to 0.99."
+grid = np.linspace(0.5, 1, 300)
+k = N["k_small"]
+fig = go.Figure()
+fig.add_trace(go.Histogram(x=cond_cov, xbins=dict(start=0.5, end=1, size=0.01), histnorm="probability density", name="simulated"))
+fig.add_trace(go.Scatter(x=grid, y=beta.pdf(grid, k, n_small + 1 - k), name=f"Beta({k}, {n_small + 1 - k})"))
+fig.add_vline(x=1 - ALPHA, line_dash="dash", line_color="grey")
+fig.update_layout(xaxis_title="coverage given the training set", yaxis_title="density", height=350)
+fig.show()
+```
+
+- Why Beta: the coverage of the $k$-th smallest of $n$ uniform values follows a $\mathrm{Beta}(k, n + 1 - k)$ distribution, with mean $k/(n+1)$. Its spread shrinks like $1/\sqrt{n}$, so a larger calibration set gives coverage closer to $1-\alpha$ for every dataset, not only on average.
+
+## Why in-sample residuals fail
+
+The natural extension to regression: fit a model $\hat f$ on all $n$ pairs, take absolute residuals $R_i = |Y_i - \hat f(X_i)|$, compute $\hat q$ from them, and report $[\hat f(x) - \hat q, \hat f(x) + \hat q]$.
+
+- This breaks exchangeability. $\hat f$ was fitted to the $n$ training points, so their residuals are smaller than the residual of a new point the model has not seen. The threshold is too low and the interval **undercovers**.
+- The more flexible the model, the worse it gets. A random forest nearly interpolates its training data.
+
+```{python}
+#| label: sim-data
+def f_true(x):
+    return 5 * np.sin(1.5 * x) + 0.5 * x
+
+
+def make_data(n, rng, hetero=False):
+    """x uniform on [-5, 5]; y = f(x) + noise. Noise sd is 2 (homoscedastic) or 1 + 0.8|x| (heteroscedastic)."""
+    x = rng.uniform(-5, 5, n)
+    sd = 1 + 0.8 * np.abs(x) if hetero else np.full(n, 2.0)
+    return x, f_true(x) + sd * rng.normal(size=n)
+
+
+x_tr, y_tr = make_data(400, rng)
+x_te, y_te = make_data(20_000, rng)
+
+# naive: fit on all 400 points, calibrate on the same points
+rf_all = RandomForestRegressor(n_estimators=100, random_state=config.SEED).fit(x_tr[:, None], y_tr)
+q_in = conformal_quantile(np.abs(y_tr - rf_all.predict(x_tr[:, None])), ALPHA)
+cov_in = np.mean(np.abs(y_te - rf_all.predict(x_te[:, None])) <= q_in)
+
+# split: fit on 200, calibrate on the other 200
+rf_half = RandomForestRegressor(n_estimators=100, random_state=config.SEED).fit(x_tr[:200, None], y_tr[:200])
+q_split = conformal_quantile(np.abs(y_tr[200:] - rf_half.predict(x_tr[200:, None])), ALPHA)
+cov_split = np.mean(np.abs(y_te - rf_half.predict(x_te[:, None])) <= q_split)
+N.update(cov_in=float(cov_in), cov_split_rf=float(cov_split), w_in=2 * q_in, w_split_rf=2 * q_split)
+assert cov_in < 1 - ALPHA - 0.1 and cov_split > cov_in
+```
+
+- With a random forest and in-sample residuals, the nominal 90% interval (width `{python} f"{N['w_in']:.2f}"`) covers `{python} f"{100 * N['cov_in']:.1f}"`% of 20,000 new points.
+- The same forest fitted on half the data and calibrated on the other half (next section) gives width `{python} f"{N['w_split_rf']:.2f}"` and covers `{python} f"{100 * N['cov_split_rf']:.1f}"`%.
+
+## Second idea: split conformal prediction
+
+Restore exchangeability by computing the scores on points the model has not seen.
+
+1. **Split** the data into a **proper training set** $D_1$ of size $n_1$ and a **calibration set** $D_2$ of size $n_2$.
+2. **Fit** the point forecaster $\hat f$ on $D_1$ only.
+3. **Score** each calibration point: $R_i = |Y_i - \hat f(X_i)|$ for $i \in D_2$.
+4. **Quantile:** $\hat q = $ the $\lceil (1-\alpha)(n_2+1) \rceil$-th smallest of the $R_i$.
+5. **Interval** for a new $x$: $\hat C(x) = [\hat f(x) - \hat q,\ \hat f(x) + \hat q]$.
+
+- **Guarantee.** Given $D_1$, the model is fixed, so the calibration scores and the score of the new point, $R_{n+1} = |Y_{n+1} - \hat f(X_{n+1})|$, are exchangeable. The rank argument gives
+
+$$
+1 - \alpha \le \mathbb{P}\big(Y_{n+1} \in \hat C(X_{n+1}) \,\big|\, D_1\big) < 1 - \alpha + \frac{1}{n_2 + 1},
+$$
+
+  the upper bound again needing no ties.
+- **Cost:** one fit, one pass over $D_2$, one sort. This is why split conformal is the version used in practice, and the one used by forecasting libraries.
+- **Better model, narrower interval:** coverage holds for any $\hat f$, but a more accurate $\hat f$ gives smaller residuals and so a narrower interval.
+- **Price of splitting:** the model sees only $n_1$ points, and the interval depends on which points landed in $D_2$.
+- **Constant width:** with absolute residuals, the interval has the same width everywhere. @sec-b-adaptive fixes this.
+
+The simulation repeats split conformal on 2,000 fresh datasets of 200 points (100 for fitting a straight line, 100 for calibration), each scored on 1,000 new points.
+
+```{python}
+#| label: split-sim
+def split_conformal_line(rng, n1=100, n2=100, n_test=1_000):
+    x, y = make_data(n1 + n2 + n_test, rng)
+    b = np.polyfit(x[:n1], y[:n1], 1)  # a straight line: misspecified on purpose
+    q = conformal_quantile(np.abs(y[n1 : n1 + n2] - np.polyval(b, x[n1 : n1 + n2])), ALPHA)
+    xt, yt = x[n1 + n2 :], y[n1 + n2 :]
+    return np.mean(np.abs(yt - np.polyval(b, xt)) <= q), 2 * q
+
+
+res = np.array([split_conformal_line(rng) for _ in range(2_000)])
+N["split_mean_cov"] = float(res[:, 0].mean())
+N["split_cov_lo"], N["split_cov_hi"] = np.quantile(res[:, 0], [0.05, 0.95])
+N["split_upper"] = 1 - ALPHA + 1 / 101
+N["split_se"] = float(res[:, 0].std(ddof=1) / math.sqrt(len(res)))
+assert abs(N["split_mean_cov"] - (1 - ALPHA)) < 0.01
+```
+
+- Average coverage over the 2,000 datasets: `{python} f"{N['split_mean_cov']:.4f}"` (standard error `{python} f"{N['split_se']:.4f}"`), within the guaranteed range `{python} f"[0.90, {N['split_upper']:.4f})"`.
+- The guarantee held even though a straight line is a poor model of the sine-shaped mean: conformal prediction does not need a correct model.
+- Coverage of a single dataset ranged from `{python} f"{N['split_cov_lo']:.3f}"` to `{python} f"{N['split_cov_hi']:.3f}"` (5% and 95% quantiles), the Beta spread of the previous section with $n_2 = 100$.
+
+## Conformity scores in general
+
+- Any function $V(x, y)$ that measures how unusual $y$ is at $x$ can serve as a **conformity score** (also called a **nonconformity score**), with large values meaning unusual. The absolute residual $V(x, y) = |y - \hat f(x)|$ is one choice.
+- The recipe is the same for every score: compute $R_i = V(X_i, Y_i)$ on $D_2$, take $\hat q$ as before, and report $\hat C(x) = \{y : V(x, y) \le \hat q\}$. The guarantee holds for any $V$ fitted on $D_1$ only.
+- **Equivalent p-value form.** Define the conformal p-value of a candidate $y$ as the share of calibration scores at least as large as its score, counting the candidate itself:
+
+$$
+p(y) = \frac{1 + \#\{i \in D_2 : R_i \ge V(x, y)\}}{n_2 + 1}.
+$$
+
+  Then $\hat C(x) = \{y : p(y) > \alpha\}$ is the same set as above.
+
+### Exact coverage with randomisation
+
+- The guarantee is "at least $1-\alpha$". When scores have **ties** (discrete data, rounded readings), the coverage can be well above $1-\alpha$, because a block of tied scores is all in or all out.
+- A small amount of randomness breaks the ties. With $U$ uniform on $[0,1]$ and independent of the data, the **randomised p-value**
+
+$$
+p^*(y) = \frac{\#\{i : R_i > V(x,y)\} + U\cdot\big(1 + \#\{i : R_i = V(x,y)\}\big)}{n_2 + 1}
+$$
+
+  is exactly uniform under exchangeability, so $\{y : p^*(y) > \alpha\}$ has coverage **exactly** $1 - \alpha$.
+
+The simulation uses integer-valued scores (Poisson with mean 3) and 50 calibration points, so ties are frequent.
+
+```{python}
+#| label: randomised-sim
+n_cal, reps_r = 50, 40_000
+S = rng.poisson(3.0, size=(reps_r, n_cal + 1)).astype(float)
+cal, test = S[:, :n_cal], S[:, n_cal]
+greater = (cal > test[:, None]).sum(1)
+equal = (cal == test[:, None]).sum(1)
+p_det = (1 + greater + equal) / (n_cal + 1)
+p_rand = (greater + rng.uniform(size=reps_r) * (1 + equal)) / (n_cal + 1)
+N["cov_det"] = float(np.mean(p_det > ALPHA))
+N["cov_rand"] = float(np.mean(p_rand > ALPHA))
+N["rand_se"] = math.sqrt(ALPHA * (1 - ALPHA) / reps_r)
+assert N["cov_det"] > 1 - ALPHA + 0.02 and abs(N["cov_rand"] - (1 - ALPHA)) < 4 * N["rand_se"]
+```
+
+- With ties, the deterministic set covered `{python} f"{N['cov_det']:.3f}"`, well above the target 0.90.
+- The randomised set covered `{python} f"{N['cov_rand']:.3f}"` (simulation standard error `{python} f"{N['rand_se']:.4f}"`), the exact target.
+- The old notebook's version of this check reported a coverage of 0.0000, because it reused one random key for every draw. Randomisation is rarely used for regression intervals, but it explains why coverage on rounded data can sit above the nominal level.
+
+## Local adaptivity {#sec-b-adaptive}
+
+- With absolute residuals, the interval is $\hat f(x) \pm \hat q$, equally wide everywhere. When the noise varies with $x$ (**heteroscedasticity**), it is too wide where the data are quiet and too narrow where they are noisy. Marginal coverage still holds, as an average of overcoverage and undercoverage.
+- Two scores make the width follow the noise.
+
+**Studentized residuals.** Fit, on $D_1$, a model $\hat f$ of the mean and a model $\hat\sigma$ of the spread (for example a regression of $|Y_i - \hat f(X_i)|$ on $X_i$). Use the score
+
+$$
+V(x, y) = \frac{|y - \hat f(x)|}{\hat \sigma(x)}, \qquad \hat C(x) = \big[\hat f(x) - \hat q\,\hat\sigma(x),\ \hat f(x) + \hat q\,\hat\sigma(x)\big].
+$$
+
+- "Studentized" is the classical name for a residual divided by an estimate of its standard deviation (after W. S. Gosset, who published as "Student").
+
+**Conformalized quantile regression (CQR)** {#sec-b-cqr}. Fit, on $D_1$, two quantile regressions $\hat f_{\text{lo}}(x)$ and $\hat f_{\text{hi}}(x)$ for the $\alpha/2$ and $1-\alpha/2$ conditional quantiles of $Y$ (trained with the pinball loss of Appendix A). Use the score
+
+$$
+V(x, y) = \max\big\{\hat f_{\text{lo}}(x) - y,\ y - \hat f_{\text{hi}}(x)\big\}, \qquad \hat C(x) = \big[\hat f_{\text{lo}}(x) - \hat q,\ \hat f_{\text{hi}}(x) + \hat q\big].
+$$
+
+- The score is negative when $y$ is inside the raw quantile band and positive outside. A positive $\hat q$ widens the band, a negative one narrows it. The raw quantile band has no guarantee; the conformal step adds one, whatever the quantile models got wrong (Romano, Patterson and Candès, 2019).
+
+The three scores below use the same gradient boosting learner (scikit-learn's `GradientBoostingRegressor`, 200 trees of depth 3, with the squared loss for the mean and spread and the pinball loss for the quantiles) on heteroscedastic data whose noise standard deviation grows from 1 at $x = 0$ to 5 at $|x| = 5$.
+
+```{python}
+#| label: adaptive-fit
+x, y = make_data(2_000, rng, hetero=True)
+x1, y1, x2, y2 = x[:1_000, None], y[:1_000], x[1_000:, None], y[1_000:]
+xt, yt = make_data(20_000, rng, hetero=True)
+xt = xt[:, None]
+gb = dict(n_estimators=200, max_depth=3, learning_rate=0.05, random_state=config.SEED)
+
+mean_m = GradientBoostingRegressor(**gb).fit(x1, y1)
+spread_m = GradientBoostingRegressor(**gb).fit(x1, np.abs(y1 - mean_m.predict(x1)))
+lo_m = GradientBoostingRegressor(loss="quantile", alpha=ALPHA / 2, **gb).fit(x1, y1)
+hi_m = GradientBoostingRegressor(loss="quantile", alpha=1 - ALPHA / 2, **gb).fit(x1, y1)
+
+
+def sigma(xx):
+    return np.maximum(spread_m.predict(xx), 1e-6)
+
+
+bands = {}
+q = conformal_quantile(np.abs(y2 - mean_m.predict(x2)), ALPHA)
+bands["absolute residual"] = lambda xx: (mean_m.predict(xx) - q, mean_m.predict(xx) + q)
+qs = conformal_quantile(np.abs(y2 - mean_m.predict(x2)) / sigma(x2), ALPHA)
+bands["studentized"] = lambda xx: (mean_m.predict(xx) - qs * sigma(xx), mean_m.predict(xx) + qs * sigma(xx))
+qc = conformal_quantile(np.maximum(lo_m.predict(x2) - y2, y2 - hi_m.predict(x2)), ALPHA)
+bands["CQR"] = lambda xx: (lo_m.predict(xx) - qc, hi_m.predict(xx) + qc)
+raw_lo, raw_hi = lo_m.predict(xt), hi_m.predict(xt)
+
+quiet, noisy = np.abs(xt[:, 0]) < 1, np.abs(xt[:, 0]) > 4
+rows = []
+for name, band in bands.items():
+    lo, hi = band(xt)
+    inside = (yt >= lo) & (yt <= hi)
+    rows.append(
+        {
+            "score": name,
+            "coverage": inside.mean(),
+            "coverage, |x| < 1": inside[quiet].mean(),
+            "coverage, |x| > 4": inside[noisy].mean(),
+            "mean width": (hi - lo).mean(),
+            "width, |x| < 1": (hi - lo)[quiet].mean(),
+            "width, |x| > 4": (hi - lo)[noisy].mean(),
+        }
+    )
+inside_raw = (yt >= raw_lo) & (yt <= raw_hi)
+rows.append(
+    {
+        "score": "raw quantile band (no conformal step)",
+        "coverage": inside_raw.mean(),
+        "coverage, |x| < 1": inside_raw[quiet].mean(),
+        "coverage, |x| > 4": inside_raw[noisy].mean(),
+        "mean width": (raw_hi - raw_lo).mean(),
+        "width, |x| < 1": (raw_hi - raw_lo)[quiet].mean(),
+        "width, |x| > 4": (raw_hi - raw_lo)[noisy].mean(),
+    }
+)
+adapt = pd.DataFrame(rows)
+```
+
+```{python}
+#| label: tbl-b-adaptive
+#| tbl-cap: "Nominal 90% intervals from three conformity scores on heteroscedastic data, scored on 20,000 new points, overall and in the quietest (|x| < 1) and noisiest (|x| > 4) regions. The last row is CQR's raw quantile band before the conformal adjustment. Widths are in the units of y."
+#| output: asis
+print(adapt.to_markdown(index=False, floatfmt=".3f"))
+a = adapt.set_index("score")
+N["abs_quiet"], N["abs_noisy"] = a.loc["absolute residual", "coverage, |x| < 1"], a.loc["absolute residual", "coverage, |x| > 4"]
+N["cqr_quiet"], N["cqr_noisy"] = a.loc["CQR", "coverage, |x| < 1"], a.loc["CQR", "coverage, |x| > 4"]
+N["stu_quiet"], N["stu_noisy"] = a.loc["studentized", "coverage, |x| < 1"], a.loc["studentized", "coverage, |x| > 4"]
+N["raw_cov"] = a.loc["raw quantile band (no conformal step)", "coverage"]
+N["qc"] = qc
+N["cov_range"] = (a.iloc[:3]["coverage"].min(), a.iloc[:3]["coverage"].max())
+# the reading below relies on these directions
+assert N["abs_quiet"] > 1 - ALPHA > N["abs_noisy"]
+assert abs(N["cqr_quiet"] - N["cqr_noisy"]) < abs(N["abs_quiet"] - N["abs_noisy"])
+assert abs(N["stu_quiet"] - N["stu_noisy"]) < abs(N["abs_quiet"] - N["abs_noisy"])
+assert a.loc["CQR", "width, |x| > 4"] > a.loc["CQR", "width, |x| < 1"]
+```
+
+- All three conformal intervals cover between `{python} f"{N['cov_range'][0]:.3f}"` and `{python} f"{N['cov_range'][1]:.3f}"` of the new points overall, close to the 0.90 target. This is coverage given one calibration set of 1,000 points, so it varies around 0.90 by about one percentage point.
+- The **absolute residual** interval hides a split: it covers `{python} f"{100 * N['abs_quiet']:.0f}"`% where the data are quiet and `{python} f"{100 * N['abs_noisy']:.0f}"`% where they are noisy.
+- The **studentized** (`{python} f"{100 * N['stu_quiet']:.0f}"`% and `{python} f"{100 * N['stu_noisy']:.0f}"`%) and **CQR** (`{python} f"{100 * N['cqr_quiet']:.0f}"`% and `{python} f"{100 * N['cqr_noisy']:.0f}"`%) intervals cover more evenly, because their width follows the noise.
+- CQR's raw quantile band covered `{python} f"{N['raw_cov']:.3f}"` before the conformal step, which shifted each end by $\hat q$ = `{python} f"{N['qc']:.3f}"`.
+
+```{python}
+#| label: fig-b-adaptive
+#| fig-cap: "Nominal 90% conformal intervals from the three scores on heteroscedastic data (grey points: 1,500 of the new points). The absolute residual interval has the same width everywhere; the studentized and CQR intervals widen as the noise grows towards |x| = 5."
+order = np.argsort(xt[:, 0])
+xs = xt[order]
+fig = make_subplots(rows=1, cols=3, subplot_titles=list(bands), shared_yaxes=True)
+for i, (name, band) in enumerate(bands.items(), start=1):
+    lo, hi = band(xs)
+    fig.add_trace(go.Scatter(x=xt[:1_500, 0], y=yt[:1_500], mode="markers", marker=dict(size=3, color="lightgrey"), name="new points", showlegend=i == 1), row=1, col=i)
+    fig.add_trace(go.Scatter(x=xs[:, 0], y=lo, line=dict(color="crimson"), name="interval", showlegend=i == 1), row=1, col=i)
+    fig.add_trace(go.Scatter(x=xs[:, 0], y=hi, line=dict(color="crimson"), showlegend=False), row=1, col=i)
+    fig.update_xaxes(title_text="x", row=1, col=i)
+fig.update_yaxes(title_text="y", row=1, col=1)
+fig.update_layout(height=380)
+fig.show()
+```
+
+### Conditional coverage is out of reach
+
+- The ideal would be **conditional coverage**, $\mathbb{P}(Y_{n+1} \in \hat C(x) \mid X_{n+1} = x) \ge 1-\alpha$ for every $x$. No method can guarantee it in finite samples without assumptions, except by returning sets of infinite expected width when $X$ is continuous (Vovk 2012; Lei and Wasserman 2014; Foygel Barber and coauthors 2021).
+- Adaptive scores aim at *approximate* conditional coverage. The guarantee they keep is the marginal one; how close they get to conditional coverage depends on the quality of $\hat\sigma$ or of the quantile models, as the table shows.
+
+## Full conformal prediction
+
+Split conformal wastes data: the model never sees $D_2$. **Full conformal** uses all $n$ points for fitting, at a much higher computational price.
+
+- For a test input $x$ and each candidate value $y$ on a grid, fit the model on the $n$ training points **plus** $(x, y)$. Call it $\hat f^{(x,y)}$.
+- Score all $n+1$ points with it: $R_i^{(x,y)} = |Y_i - \hat f^{(x,y)}(X_i)|$ and $R_{n+1}^{(x,y)} = |y - \hat f^{(x,y)}(x)|$.
+- Keep $y$ if $R_{n+1}^{(x,y)}$ is at most the $\lceil (1-\alpha)(n+1) \rceil$-th smallest of the $n+1$ scores.
+- When $y$ is the true $Y_{n+1}$, the $n+1$ scores come from a model fitted symmetrically to all $n+1$ points, so they are exchangeable (provided the fitting algorithm treats its training points symmetrically). The guarantee is $1 - \alpha \le \mathbb{P}(Y_{n+1} \in \hat C(X_{n+1})) < 1 - \alpha + 1/(n+1)$.
+- The cost is one refit per candidate $y$ per test point. It is practical for models with shortcuts (ridge regression, some kernel methods) and rarely otherwise.
+
+The simulation compares full and split conformal with a straight-line fit on small datasets of $n = 20$ points, where splitting hurts most.
+
+```{python}
+#| label: full-conformal
+def full_conformal_line(x, y, x0, alpha, y_grid):
+    """Full conformal set for a straight-line fit, checked on a grid of candidate values."""
+    X = np.column_stack([np.ones(len(x) + 1), np.append(x, x0)])
+    keep = np.zeros(len(y_grid), bool)
+    for j, yc in enumerate(y_grid):
+        ya = np.append(y, yc)
+        coef, *_ = np.linalg.lstsq(X, ya, rcond=None)
+        r = np.abs(ya - X @ coef)
+        keep[j] = r[-1] <= np.sort(r)[math.ceil((1 - alpha) * len(r)) - 1]
+    return y_grid[keep]
+
+
+def compare_full_split(rng, n=20):
+    x = rng.uniform(0, 10, n + 1)
+    y = 0.5 * x + 1 + rng.normal(0, 1, n + 1)
+    xtr, ytr, x0, y0 = x[:n], y[:n], x[n], y[n]
+    grid = np.linspace(0.5 * x0 + 1 - 6, 0.5 * x0 + 1 + 6, 241)
+    cs = full_conformal_line(xtr, ytr, x0, ALPHA, grid)
+    full = (cs.min() <= y0 <= cs.max(), cs.max() - cs.min())
+    h = n // 2
+    b = np.polyfit(xtr[:h], ytr[:h], 1)
+    q = conformal_quantile(np.abs(ytr[h:] - np.polyval(b, xtr[h:])), ALPHA)
+    split = (abs(y0 - np.polyval(b, x0)) <= q, 2 * q)
+    return full + split
+
+
+fs = np.array([compare_full_split(rng) for _ in range(400)])
+N["full_cov"], N["full_w"] = fs[:, 0].mean(), np.median(fs[:, 1])
+N["split_cov"], N["split_w"] = fs[:, 2].mean(), np.median(fs[:, 3])
+N["fs_se"] = math.sqrt(ALPHA * (1 - ALPHA) / len(fs))
+assert N["full_w"] < N["split_w"]
+```
+
+- Over 400 datasets of 20 points (one test point each, so each coverage has a standard error of about `{python} f"{N['fs_se']:.3f}"`), full conformal covered `{python} f"{N['full_cov']:.3f}"` with median width `{python} f"{N['full_w']:.2f}"`.
+- Split conformal (10 points to fit, 10 to calibrate) covered `{python} f"{N['split_cov']:.3f}"` with median width `{python} f"{N['split_w']:.2f}"`. With $n_2 = 10$ and $\alpha = 0.1$, $\hat q$ is the largest calibration residual, so the split interval is wide.
+- The full conformal set was computed on a grid of 241 candidates, so its ends are accurate to the grid step (0.05).
+
+## Conformal classification
+
+The same machinery gives **prediction sets** of class labels. Let a classifier fitted on $D_1$ return estimated probabilities $\hat\pi_k(x)$ for each class $k = 1, \dots, K$.
+
+- **Least ambiguous set-valued classifier (LAC):** score $V(x, y) = 1 - \hat\pi_y(x)$, one minus the probability given to the true class. The set is $\{k : \hat\pi_k(x) \ge 1 - \hat q\}$. It gives the smallest sets on average, but they adapt little to how hard $x$ is.
+- **Adaptive prediction sets (APS):** sort the classes by decreasing $\hat\pi_k(x)$ and let the score of class $y$ be the total probability of all classes ranked at or above it. The set is $\{k : V(x, k) \le \hat q\}$, the top classes whose running total stays at most $\hat q$. Hard inputs (flat probabilities) get larger sets. The original method adds randomisation, which makes the sets smaller on average; it is left out here.
+- Both are valid for any classifier, as long as calibration and test points come from the same distribution. The old notebook drew its test points from a **second, independent** call to `make_classification` without a fixed seed, which generates a different class layout (a logistic regression fitted on one such draw and tested on another can fall below chance accuracy). Its reported coverage of 0.446 measured that shift, not the method.
+
+```{python}
+#| label: tbl-b-classification
+#| tbl-cap: "Conformal prediction sets for a three-class problem (6,000 points from one make_classification draw, split into 2,000 for fitting, 2,000 for calibration and 2,000 for testing), at nominal 90% coverage."
+#| output: asis
+Xc, yc = make_classification(
+    n_samples=6_000, n_features=2, n_redundant=0, n_informative=2, n_clusters_per_class=1, n_classes=3, class_sep=0.8, random_state=config.SEED
+)
+fit_i, cal_i, test_i = np.split(rng.permutation(len(yc)), 3)
+clf = LogisticRegression().fit(Xc[fit_i], yc[fit_i])
+P_cal, P_test = clf.predict_proba(Xc[cal_i]), clf.predict_proba(Xc[test_i])
+
+
+def aps_scores(P, labels):
+    order = np.argsort(-P, axis=1)
+    cum = np.cumsum(np.take_along_axis(P, order, axis=1), axis=1)
+    rank = np.argmax(order == labels[:, None], axis=1)
+    return cum[np.arange(len(labels)), rank]
+
+
+q_lac = conformal_quantile(1 - P_cal[np.arange(len(cal_i)), yc[cal_i]], ALPHA)
+sets_lac = P_test >= 1 - q_lac
+q_aps = conformal_quantile(aps_scores(P_cal, yc[cal_i]), ALPHA)
+order = np.argsort(-P_test, axis=1)
+cum = np.cumsum(np.take_along_axis(P_test, order, axis=1), axis=1)
+n_keep = (cum <= q_aps).sum(1)  # top classes whose running total is at most q, i.e. {k : V(x, k) <= q}
+sets_aps = np.zeros_like(P_test, bool)
+for i_row, (o, m) in enumerate(zip(order, n_keep)):
+    sets_aps[i_row, o[:m]] = True
+
+yt_c = yc[test_i]
+cls = pd.DataFrame(
+    {
+        "score": ["LAC", "APS"],
+        "coverage": [sets_lac[np.arange(len(yt_c)), yt_c].mean(), sets_aps[np.arange(len(yt_c)), yt_c].mean()],
+        "mean set size": [sets_lac.sum(1).mean(), sets_aps.sum(1).mean()],
+        "share of empty sets": [(sets_lac.sum(1) == 0).mean(), (sets_aps.sum(1) == 0).mean()],
+    }
+)
+print(cls.to_markdown(index=False, floatfmt=".3f"))
+N["cls_cov"] = (cls["coverage"].min(), cls["coverage"].max())
+N["acc"] = float((P_test.argmax(1) == yt_c).mean())
+assert cls["coverage"].min() > 1 - ALPHA - 0.03 and cls["coverage"].max() < 1 - ALPHA + 0.03
+```
+
+- The classifier alone is right on `{python} f"{100 * N['acc']:.0f}"`% of test points. Both conformal set methods cover between `{python} f"{N['cls_cov'][0]:.3f}"` and `{python} f"{N['cls_cov'][1]:.3f}"`, close to the 0.90 target, by returning more than one class where the classifier is unsure (and, for APS, occasionally an empty set where the top class alone already exceeds $\hat q$).
+
+## Assumptions and failure modes
+
+- **Exchangeability is the whole assumption.** It fails when calibration and test data come from different distributions (covariate shift, a change in behaviour) or when the order matters (time series). Appendix C treats both.
+- **Time series residuals are not exchangeable.** Residuals of consecutive half hours are correlated, the error distribution changes with the hour of day and the season, and errors grow with the forecast horizon. A conformal interval for a day-ahead forecast is calibrated per horizon step on residuals from past forecast windows, and its guarantee is approximate.
+- **Coverage is marginal.** It holds on average over $x$ and over calibration sets. For one household on one day, coverage can be far from the nominal level, as the Beta spread showed.
+- **Small calibration sets** give unstable thresholds and, when $\lceil (1-\alpha)(n_2+1) \rceil > n_2$, infinite intervals. For a 95% interval, at least 19 calibration points are needed for a finite one.
+- **Fit the score on $D_1$ only.** Anything estimated on the calibration data (the spread model, a tuning parameter chosen by looking at $D_2$) breaks the guarantee.
+
+## Takeaways
+
+- **Conformal prediction needs only exchangeability.** The rank argument turned `{python} N['n_small']` exponential draws into a bound that covered `{python} f"{N['cov_conf']:.3f}"` of new values, against `{python} f"{N['cov_naive']:.3f}"` for the naive sample quantile.
+- **Calibrate on data the model has not seen.** In-sample residuals of a random forest gave `{python} f"{100 * N['cov_in']:.0f}"`% coverage for a nominal 90% interval; split conformal with the same forest gave `{python} f"{100 * N['cov_split_rf']:.0f}"`%.
+- **The guarantee does not need a correct model.** A straight line fitted to a sine-shaped mean still averaged `{python} f"{N['split_mean_cov']:.3f}"` coverage over 2,000 datasets; a better model only makes the interval narrower.
+- **Use an adaptive score when the noise varies.** Absolute residuals covered `{python} f"{100 * N['abs_quiet']:.0f}"`% in quiet regions and `{python} f"{100 * N['abs_noisy']:.0f}"`% in noisy ones; CQR narrowed that gap to `{python} f"{100 * N['cqr_quiet']:.0f}"`% and `{python} f"{100 * N['cqr_noisy']:.0f}"`%.
+- **Judge coverage over many datasets or windows.** One calibration set of 19 points can give anything from about `{python} f"{N['cond_lo']:.2f}"` to `{python} f"{N['cond_hi']:.2f}"` true coverage.
+
+## Exercises
+
+1. Repeat the rank simulation with $n = 9$ and $\alpha = 0.05$. What does the conformal quantile return, and why?
+2. In the split conformal simulation, change the split from 100/100 to 180/20 and 20/180. How do the average coverage, its spread and the interval width change?
+3. Replace the studentized spread model by the true noise standard deviation $1 + 0.8|x|$. How close does coverage in the two regions get to 90%?
+4. Build a classification example where calibration and test points come from two different `make_classification` draws, and measure the coverage. Which assumption has failed?
+
+## Further reading
+
+- Angelopoulos, A. N. and Bates, S. (2023). [Conformal prediction: a gentle introduction](https://arxiv.org/abs/2107.07511). *Foundations and Trends in Machine Learning*, 16(4).
+- Lei, J., G'Sell, M., Rinaldo, A., Tibshirani, R. J. and Wasserman, L. (2018). [Distribution-free predictive inference for regression](https://doi.org/10.1080/01621459.2017.1307116). *Journal of the American Statistical Association*, 113(523).
+- Romano, Y., Patterson, E. and Candès, E. (2019). [Conformalized quantile regression](https://arxiv.org/abs/1905.03222). *NeurIPS*.
+- Romano, Y., Sesia, M. and Candès, E. (2020). [Classification with valid and adaptive coverage](https://arxiv.org/abs/2006.02544). *NeurIPS*.
+- Vovk, V., Gammerman, A. and Shafer, G. (2005). *Algorithmic Learning in a Random World*. Springer.
+- Foygel Barber, R., Candès, E., Ramdas, A. and Tibshirani, R. J. (2021). [The limits of distribution-free conditional predictive inference](https://doi.org/10.1093/imaiai/iaaa017). *Information and Inference*, 10(2).
+- [StatsForecast `ConformalIntervals`](https://nixtlaverse.nixtla.io/statsforecast/docs/tutorials/conformalprediction.html), the implementation used in chapter 18.
