@@ -39,7 +39,7 @@ EXPERIMENT_PREFIX = "london-"
 FAMILIES = (
     "baseline", "ets", "arima", "regression", "theta", "mstl", "prophet", "tbats",
     "ml-linear", "ml-tree", "ml-boosting", "ensemble", "probabilistic", "conformal", "bayesian",
-    "deep-learning",
+    "deep-learning", "foundation",
 )
 
 
