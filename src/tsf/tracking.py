@@ -29,8 +29,11 @@ from tsf import config  # noqa: E402
 for _name in ("mlflow", "alembic"):
     logging.getLogger(_name).setLevel(logging.WARNING)
 
-TRACKING_URI = f"sqlite:///{config.PROJECT_ROOT / 'mlflow.db'}"
-ARTIFACT_ROOT = config.PROJECT_ROOT / "mlruns"
+# TSF_MLFLOW_DIR redirects tracking to another folder holding mlflow.db and mlruns/ (for example a scratch copy
+# used to test a chapter without writing to the project database). Default: the project root.
+_MLFLOW_DIR = Path(os.environ["TSF_MLFLOW_DIR"]).resolve() if os.environ.get("TSF_MLFLOW_DIR") else config.PROJECT_ROOT
+TRACKING_URI = f"sqlite:///{_MLFLOW_DIR / 'mlflow.db'}"
+ARTIFACT_ROOT = _MLFLOW_DIR / "mlruns"
 EXPERIMENT_PREFIX = "london-"
 
 FAMILIES = (
