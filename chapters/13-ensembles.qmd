@@ -270,7 +270,7 @@ if READY:
     fig = go.Figure(go.Heatmap(z=corr, x=COLS, y=COLS, zmin=0, zmax=1, colorscale="Blues", text=np.round(corr, 2),
                                texttemplate="%{text}", colorbar=dict(title="correlation")))
     fig.update_layout(height=480, margin=dict(l=40, r=10, t=30, b=40), yaxis=dict(autorange="reversed"))
-    fig
+    fig.show()
 ```
 
 ```{python}
@@ -442,7 +442,7 @@ if READY:
                         showlegend=(r == 1), marker_color=f"hsl({int(360 * j / len(COLS))},55%,50%)", row=r, col=1)
     fig.update_layout(barmode="stack", height=620, margin=dict(l=40, r=10, t=40, b=40))
     fig.update_yaxes(title_text="weight")
-    fig
+    fig.show()
 ```
 
 ## Results
@@ -463,7 +463,7 @@ if READY:
     for c, dash in zip(["Mean", "Median", "InverseErrorWeights", "StackingNNLS"], ["solid", "dot", "dash", "dashdot"]):
         fig.add_scatter(x=per_window["cutoff"].to_list(), y=per_window[c].to_list(), name=c, mode="lines", line=dict(width=3, dash=dash))
     fig.update_layout(height=430, xaxis_title="window cutoff", yaxis_title="MAE (kWh)", margin=dict(l=40, r=10, t=30, b=40))
-    fig
+    fig.show()
 ```
 
 ```{python}
@@ -477,7 +477,7 @@ if READY:
     fig.add_scatter(x=d["ds"].to_list(), y=d[best_member].to_list(), name=f"best member ({best_member})", line=dict(width=1))
     fig.add_scatter(x=d["ds"].to_list(), y=d["Mean"].to_list(), name="Mean", line=dict(width=1.5))
     fig.update_layout(height=380, xaxis_title="time", yaxis_title="kWh per half hour", margin=dict(l=40, r=10, t=30, b=40))
-    fig
+    fig.show()
 ```
 
 ### Tables read from MLflow
