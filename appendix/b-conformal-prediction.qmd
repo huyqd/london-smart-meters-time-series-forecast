@@ -13,7 +13,7 @@ title: "Conformal prediction"
 
 - **Chapter 18** (conformal prediction) applies split conformal intervals to the London household, calibrating on residuals from past cross-validation windows.
 - **Chapter 17** (probabilistic intervals) compares model-based intervals with conformal ones on coverage and Winkler score (both defined in Appendix A).
-- **Chapter 24** (probabilistic deep learning) can wrap a network's quantile forecasts with the conformalized quantile regression of @sec-b-cqr.
+- **Chapter 24** (probabilistic deep learning) can wrap a network's quantile forecasts with the conformalized quantile regression described in @sec-b-adaptive.
 :::
 
 ```{python}
@@ -266,7 +266,7 @@ $$
 
 - "Studentized" is the classical name for a residual divided by an estimate of its standard deviation (after W. S. Gosset, who published as "Student").
 
-**Conformalized quantile regression (CQR)** {#sec-b-cqr}. Fit, on $D_1$, two quantile regressions $\hat f_{\text{lo}}(x)$ and $\hat f_{\text{hi}}(x)$ for the $\alpha/2$ and $1-\alpha/2$ conditional quantiles of $Y$ (trained with the pinball loss of Appendix A). Use the score
+**Conformalized quantile regression (CQR).** Fit, on $D_1$, two quantile regressions $\hat f_{\text{lo}}(x)$ and $\hat f_{\text{hi}}(x)$ for the $\alpha/2$ and $1-\alpha/2$ conditional quantiles of $Y$ (trained with the pinball loss of Appendix A). Use the score
 
 $$
 V(x, y) = \max\big\{\hat f_{\text{lo}}(x) - y,\ y - \hat f_{\text{hi}}(x)\big\}, \qquad \hat C(x) = \big[\hat f_{\text{lo}}(x) - \hat q,\ \hat f_{\text{hi}}(x) + \hat q\big].

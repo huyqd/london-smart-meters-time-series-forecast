@@ -1,251 +1,103 @@
-# London Smart Meters Time Series Forecasting - Pedagogical Learning Repository
-
-This repository documents a comprehensive learning journey through **time series forecasting**, progressing from classical statistical methods to advanced deep learning techniques. The project uses **London smart meter energy consumption data** as the primary dataset for hands-on exploration and experimentation.
-
-## 📚 Learning Path Overview
-
-The notebooks are structured to build progressively from foundational concepts to state-of-the-art techniques:
-
-| Stage | Topic | Notebooks | Key Concepts |
-|-------|-------|-----------|--------------|
-| **0. Data Foundation** | Data retrieval & exploration | 0 | Data collection and initial understanding |
-| **1. Understanding Data** | EDA & Decomposition | 1-2 | Time series patterns, seasonality, trends |
-| **2. Classical Methods** | Baseline, ARIMA, Exponential Smoothing | 3-7 | Statistical foundations for forecasting |
-| **3. Intermediate Methods** | Regression, Feature Engineering, Forecastability | 6-9 | Machine learning approaches to time series |
-| **4. Ensemble & Global Models** | Ensemble methods, local/global forecasting | 10-13 | Combining models and hierarchical forecasting |
-| **5. Probabilistic Forecasting** | Uncertainty quantification | 14 | Confidence intervals and distributions |
-| **6. Deep Learning** | Neural networks for time series (WIP) | 15+ | LSTMs, Transformers, Attention mechanisms |
-
----
-
-## 📖 Notebook Guide
-
-### **Stage 0: Data Foundation**
-
-#### **0. Data Retrieval** (`0.data-retrieval.ipynb`)
-- Retrieves London smart meter dataset
-- Data loading and preprocessing
-- Understanding data structure and format
-
----
-
-### **Stage 1: Understanding Data**
-
-#### **1. Time Series EDA** (`1.time-series-eda.ipynb`)
-- Exploratory data analysis of energy consumption patterns
-- Visualization of temporal trends
-- Identification of patterns and anomalies
-
-#### **2. Time Series Decomposition** (`2.time-series-decomposition.ipynb` / `-fixed.ipynb`)
-- Breaking down time series into components (trend, seasonality, residuals)
-- Understanding underlying patterns
-- Visual interpretation of decomposed components
-
----
-
-### **Stage 2: Classical Statistical Methods**
-
-#### **3. Baseline Forecasting** (`3.time-series-baseline-forecast.ipynb` / `-fixed.ipynb`)
-- Simple forecast methods (naive, seasonal naive, moving average)
-- Establishing performance baselines
-- Metrics and evaluation frameworks
-
-#### **4. Exponential Smoothing** (`4.time-series-exponential-smoothing.ipynb` / `-fixed.ipynb`)
-- Simple, double, and triple exponential smoothing
-- Holt-Winters method
-- Parameter tuning and cross-validation
-
-#### **5. ARIMA Models** (`5.time-series-arima.ipynb` / `-fixed.ipynb`)
-- AutoRegressive Integrated Moving Average (ARIMA) fundamentals
-- Stationarity testing (ADF test)
-- ACF/PACF analysis and order selection
-- Model fitting and diagnostics
-
-#### **6. Statistical Models** (`6.time-series-statistical-models.ipynb`)
-- Advanced ARIMA variants (SARIMA)
-- Other statistical approaches
-- Comparison of classical methods
-
----
-
-### **Stage 3: Intermediate Machine Learning Methods**
-
-#### **6. Time Series Regression** (`6.time-series-regression.ipynb` / `-fixed.ipynb`)
-- Regression-based forecasting approaches
-- Feature engineering for time series
-- Tree-based models (Random Forest, Gradient Boosting)
-
-#### **8. Feature Engineering** (`8.time-series-feature-engineering.ipynb`)
-- Lag features and rolling statistics
-- Temporal features (hour, day, week, season)
-- Domain-specific feature creation
-
-#### **8. Target Transformation** (`8.time-series-target-transform.ipynb`)
-- Normalization and scaling strategies
-- Log transformations
-- Differencing and its effects
-
-#### **7. Forecastability Analysis** (`7.time-series-forecastability.ipynb`)
-- Assessing predictability of time series
-- Entropy and autocorrelation measures
-- Identifying which periods are easier/harder to forecast
-
-#### **9. ML Strategy** (`9.time-series-ml-strategy.ipynb`)
-- Cross-validation strategies for time series
-- Walk-forward validation
-- Hyperparameter tuning
-
-#### **9. ML Models** (`9.time-series-ml.ipynb`)
-- Machine learning models for forecasting
-- Performance comparison and ensembling strategies
-
----
-
-### **Stage 4: Ensemble & Hierarchical Methods**
-
-#### **10. Time Series Ensembles** (`10.time-series-ensemble.ipynb`)
-- Combining multiple forecast methods
-- Weighted ensemble strategies
-- Performance improvement through ensembling
-
-#### **11. Handling Missing Data** (`11.time-series-handle-mising-data.ipynb`)
-- Missing data imputation techniques
-- Impact on model performance
-- Robustness strategies
-
-#### **12. Local Forecasting** (`12.time-series-local-forecast.ipynb`)
-- Individual meter-level forecasting
-- Meter-specific patterns and models
-- Aggregation strategies
-
-#### **13. Glocal Forecasting** (`13.time-series-glocal-forecast.ipynb`)
-- Global models with local adaptability
-- Transfer learning approaches
-- Hierarchical forecasting (bottom-up, top-down, reconciliation)
-
----
-
-### **Stage 5: Probabilistic Forecasting**
-
-#### **14. Probabilistic Forecasting - Part 1** (`14.time-series-probabilistic-forecast-1.ipynb`)
-- Quantile regression
-- Prediction intervals
-- Uncertainty quantification basics
-
-#### **14. Probabilistic Forecasting - Part 2** (`14.time-series-probabilistic-forecast-2.ipynb`)
-- Advanced uncertainty methods
-- Distribution-based forecasts
-
-#### **14. Probabilistic Forecasting - Part 3** (`14.time-series-probabilistic-forecast-3.ipynb`)
-- Conformal prediction
-- Coverage guarantees
-- Practical applications
-
----
-
-### **Stage 6: Deep Learning (In Progress)**
-
-#### **15. Time Series Deep Learning** (`15.time-series-deep-learning.ipynb`)
-- Deep learning fundamentals for time series
-- Dense neural networks for forecasting
-- RNN/LSTM basics
-
-#### **15. Global Deep Learning** (`15.time-series-global-deep-learning.ipynb`)
-- Training deep models across multiple time series
-- Transfer learning approaches
-- Multi-task learning
-
-#### **15. Probabilistic Deep Learning** (`15.time-series-probabilistic-deep-learning.ipynb`)
-- Uncertainty in neural networks
-- Bayesian deep learning approaches
-- Probabilistic outputs from neural models
-
-#### **15.1. Deep Learning Manual (Draft)** (`15.1.time-series-deep-learning-manual-draft.ipynb`)
-- Hands-on implementation of deep learning components
-- Understanding neural network mechanics
-
-#### **15.1. Deep Learning Manual** (`15.1.time-series-deep-learning-manual.ipynb`)
-- Detailed manual implementation
-- Building components from scratch
-
-#### **15.2. Deep Learning with Attention** (`15.2.time-series-deep-learning-attention.ipynb`)
-- Attention mechanisms in time series
-- Transformer-based models
-- Interpretability through attention weights
-
----
-
-## 🎯 Key Learning Objectives
-
-By working through this repository, you will learn:
-
-1. ✅ **Classical methods**: Understanding statistical foundations
-2. ✅ **ML approaches**: Applying machine learning to time series
-3. ✅ **Ensemble techniques**: Combining predictions effectively
-4. ✅ **Hierarchical forecasting**: Working with multiple aggregation levels
-5. ✅ **Uncertainty quantification**: Moving beyond point forecasts
-6. ✅ **Deep learning**: Modern neural network approaches
-7. ✅ **Practical implementation**: Real-world forecasting challenges
-
----
-
-## 🛠️ Technology Stack
-
-- **Python 3.x**
-- **Core Libraries**: pandas, numpy, scikit-learn
-- **Time Series**: statsmodels, pmdarima, sktime
-- **Deep Learning**: PyTorch, PyMC
-- **Visualization**: matplotlib, plotly
-- **Optimization**: Optuna, hyperopt
-
----
-
-## 📊 Dataset
-
-**London Smart Meters Dataset** - Half-hourly energy consumption data for multiple meters across London. The dataset provides a rich environment for exploring:
-- Daily patterns
-- Weekly seasonality
-- Annual trends
-- Weather effects
-- Multi-level hierarchies (meter → area → region)
-
----
-
-## 💡 How to Use This Repository
-
-1. **Sequential Learning**: Start from notebook 0 and progress through the stages
-2. **Selective Focus**: Jump to sections matching your learning goals
-3. **Experimentation**: Modify cells and try variations
-4. **Reference**: Use as a reference guide for future time series projects
-
----
-
-## 📝 Status
-
-- ✅ Stages 0-5: Complete
-- 🚧 Stage 6 (Deep Learning): In Progress
-  - LSTM and manual implementations underway
-  - Attention mechanisms being explored
-  - Probabilistic deep learning integration in progress
-
----
-
-## 📚 Additional Resources
-
-- Tutorial notebooks in `hef_tutorial/` for hierarchical forecasting
-- PyMC tutorials for Bayesian approaches
-- Optuna integration examples for hyperparameter optimization
-- Utility modules: `utils.py`, `metrics_utils.py`, `plotting_utils.py`, `summary_utils.py`
-
----
-
-## 🚀 Next Steps
-
-- Complete deep learning explorations
-- Implement hybrid models combining classical and deep learning
-- Explore real-time forecasting scenarios
-- Build production-ready pipelines
-
----
-
-**Note**: This is a living learning repository. Content evolves as new concepts are explored and implemented.
+# Applied Time Series Forecasting
+
+A Quarto book and hands-on manual for learning applied time series forecasting, built on half-hourly electricity
+use from the London smart meter dataset. It goes from baselines through statistical models, machine learning,
+probabilistic forecasting and deep learning. Every model is explained (intuition, math, assumptions) and fitted on
+the same data with the same evaluation setup, and every run is logged to MLflow so models and iterations can be
+compared across chapters.
+
+## Setup
+
+Requires [uv](https://docs.astral.sh/uv/) and [Quarto](https://quarto.org/) (1.10 or later).
+
+```bash
+uv sync                                     # Python 3.14 environment, including torch and neuralforecast
+uv run python -m ipykernel install --user --name london-tsf --display-name "london-tsf (uv)"
+uv run python scripts/download_data.py      # raw Kaggle data (needs ~/.kaggle/kaggle.json), 9.6 GB unzipped
+uv run python scripts/prepare_data.py       # processed parquet, about 4 s
+```
+
+## Render
+
+```bash
+uv run quarto render                        # whole book into _book/
+uv run quarto render chapters/05-arima.qmd  # one chapter
+```
+
+- `freeze: auto` re-executes a chapter only when its source changes; `_freeze/` is committed, so the book renders
+  without the data or long runs.
+- Render chapters **in order** after changing results: later chapters read earlier chapters' runs from MLflow
+  (for example the ensembles chapter combines chapters 03 to 12, the global chapters compare with chapter 15).
+- A chapter fails loudly instead of printing a wrong sentence: directional claims are computed in code or guarded
+  by `assert`.
+
+## Results in MLflow
+
+```bash
+uv run mlflow ui --backend-store-uri sqlite:///mlflow.db
+```
+
+- One experiment per **protocol**: `single-h48` (one household, last day), `single-h48-cv10` (the same household,
+  10 daily windows; use this one for decisions), `block7-h48` (34 households of block 7, last day).
+- Every run is tagged with `chapter`, `family`, `model` and `iteration` (`v1-...`, `v2-...` in the order tried) and
+  stores its forecasts as `forecasts.parquet`.
+- To run chapter code without touching the project store, make a private copy:
+  `uv run python scripts/scratch_mlflow.py /tmp/x/ml && export TSF_MLFLOW_DIR=/tmp/x/ml`.
+
+## Layout
+
+```
+_quarto.yml, index.qmd       book configuration and preface
+chapters/NN-*.qmd            chapters 00 to 24 (file NN renders as Chapter NN)
+appendix/                    A forecast scoring, B conformal prediction, C conformal under shift, glossary
+src/tsf/                     shared package: config, data, evaluation, tracking, runner, cvrun, plotting
+scripts/                     download_data.py, prepare_data.py, scratch_mlflow.py
+plans/                       migration plan, agent briefs and per-chapter review notes
+AGENTS.md                    writing and code rules for the book
+```
+
+## Chapters, and the notebooks they replace
+
+| Part | Chapter | Replaces | Render time (s) |
+|---|---|---|---:|
+| Foundations | 00 Data and evaluation setup | 0.data-retrieval | 15 |
+| | 01 Exploratory data analysis | 1.time-series-eda | 14 |
+| | 02 Decomposition | 2.time-series-decomposition and -fixed | 30 |
+| Statistical models | 03 Baselines and metrics | 3.time-series-baseline-forecast | 19 |
+| | 04 Exponential smoothing | 4.time-series-exponential-smoothing | 215 |
+| | 05 ARIMA and SARIMA | 5.time-series-arima | 1175 |
+| | 06 Regression and dynamic regression | 6.time-series-regression | 156 |
+| | 07 Theta, MSTL, TBATS, Prophet | 7.time-series-statistical-models | 157 |
+| | 08 Forecastability | 7.5.time-series-forecastability | 48 |
+| Machine learning | 09 Feature engineering | 8.time-series-feature-engineering | 21 |
+| | 10 Target transforms | 9.time-series-target-transform | 75 |
+| | 11 Machine learning models | 10.time-series-ml | 71 |
+| | 12 Multi-step strategies | 11.time-series-ml-strategy | 88 |
+| | 13 Ensembles | 12.time-series-ensemble | 23 |
+| Many series | 14 Missing data | 13.time-series-handle-mising-data | 39 |
+| | 15 Local forecasting | 14.time-series-local-forecast | 55 |
+| | 16 Global vs local | 15.time-series-glocal-forecast | 26 |
+| Probabilistic | 17 Probabilistic intervals | 16.1.time-series-probabilistic-forecast | 172 |
+| | 18 Conformal prediction | 16.2.time-series-probabilistic-forecast | 167 |
+| | 19 Bayesian forecasting | 16.3.time-series-probabilistic-forecast | 105 |
+| Deep learning | 20 Neural networks (MLP, N-BEATS, N-HiTS) | 17.time-series-deep-learning | 327 |
+| | 21 Recurrent networks | 18.time-series-deep-learning | 127 |
+| | 22 Attention | 19.time-series-deep-learning-attention | 250 |
+| | 23 Global deep learning | 20.time-series-global-deep-learning | 207 |
+| | 24 Probabilistic deep learning | 21.time-series-probabilistic-deep-learning | 134 |
+| Appendices | A Forecast scoring, B Conformal prediction, C Conformal under shift | supplements/ | 17 to 21 each |
+
+Render times are from one sequential render on a 14-core laptop (CPU only). The old notebooks are in git history.
+
+## Library issues found while writing the book
+
+Each is reproduced on a toy example in the chapter that relies on it.
+
+- `mlforecast` 1.1.0: with `max_horizon` and `date_features`, each step model is trained on the calendar of the
+  first step but predicts with the calendar of its own step (chapter 12, with a workaround).
+- `statsforecast` 2.1.1: `Theta` silently switches multiplicative to additive and `TBATS(use_boxcox=True)`
+  disables Box-Cox when the data has zeros (chapter 07); `cross_validation_fitted_values()` fails on polars input
+  (chapter 17); `AutoETS(model="AAA")` may return a damped model unless `damped=False` (chapter 04).
+- `neuralforecast` 3.4: `cross_validation(refit=True)` continues from the previous window's weights (chapter 20);
+  TFT repeats the last value as future inputs when `futr_exog_list` is not given (chapter 22).
+- Kaggle data: 8 of the 25 bank holiday dates have day and month swapped (corrected in `tsf.data`, chapter 00).

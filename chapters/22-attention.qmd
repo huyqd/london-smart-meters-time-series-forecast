@@ -744,7 +744,8 @@ N["dl_refs_text"] = "; ".join(
     f"(|t| = {N[f'best_vs_{r}_t']:.1f})" for r in ("best chapter 20", "best chapter 21") if r in ref_names
 ) or "chapters 20 and 21 have no runs in MLflow yet, so the comparison with them is skipped"
 N["ml_text"] = (f"against the best machine learning run, {N['best ML_label']} (MAE {N['c_best ML']:.3f}), it is "
-                f"{N['best_vs_best ML_word']} it (|t| = {N['best_vs_best ML_t']:.1f})") if "best ML" in ref_names else ""
+                f"{N['best_vs_best ML_word']} it (|t| = {N['best_vs_best ML_t']:.1f})") if "best ML" in ref_names else (
+    "no machine learning run is available in MLflow for comparison")
 ```
 
 - **Best attention model against the references.** `{python} N['best']` has an MAE `{python} N['best_vs_weekly seasonal naive_word']` the weekly seasonal naive (|t| = `{python} f"{N['best_vs_weekly seasonal naive_t']:.1f}"`), `{python} N['best_vs_best ETS_word']` the best ETS (|t| = `{python} f"{N['best_vs_best ETS_t']:.1f}"`) and `{python} N['best_vs_best ARIMA_word']` the best ARIMA (|t| = `{python} f"{N['best_vs_best ARIMA_t']:.1f}"`); `{python} N['ml_text']`.

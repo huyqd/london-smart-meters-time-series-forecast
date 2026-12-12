@@ -7,7 +7,6 @@ requires-python = ">=3.14"
 dependencies = [
     "ipykernel>=7.4.0",
     "itables>=2.9.2",
-    "jax>=0.12.1",
     "jupyter>=1.1.1",
     "jupyter-cache>=1.0.1",
     "kaggle>=2.2.5",

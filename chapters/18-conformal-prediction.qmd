@@ -569,7 +569,8 @@ with_int = res_cv10[res_cv10["winkler_80"].notna()].sort_values("winkler_80")
 N["best_any_chapter"], N["best_any_model"], N["best_any_iter"] = with_int.iloc[0][["chapter", "model", "iteration"]]
 N["best_any_w80"] = float(with_int.iloc[0]["winkler_80"])
 N["best_note"] = ("K = 50 was fixed before the test scores were seen, but it is one of three K values tried on the "
-                  "same windows, which flatters it slightly." if N["best_any_chapter"] == CHAPTER else "")
+                  "same windows, which flatters it slightly." if N["best_any_chapter"] == CHAPTER
+                  else "That run is not one of this chapter's conformal runs.")
 if N["has17"]:
     r17 = res_cv10[res_cv10["chapter"].astype(str).str.startswith("17-")].iloc[0]
     N["ch17_model"], N["ch17_iter"] = r17["model"], r17["iteration"]

@@ -876,7 +876,7 @@ N["cov80_lo"], N["cov80_hi"] = float(mine["coverage_80"].min()), float(mine["cov
 N["cov95_lo"], N["cov95_hi"] = float(mine["coverage_95"].min()), float(mine["coverage_95"].max())
 N["cov95_text"] = "below" if N["cov95_hi"] < 0.95 else "around"
 N["single_v1_v2"] = ("v1 and v2 give the same forecast on that day: v2's extra components were switched off."
-                     if abs(N["s_gp1_mae"] - N["s_gp2_mae"]) < 1e-4 else "")
+                     if abs(N["s_gp1_mae"] - N["s_gp2_mae"]) < 1e-4 else "v1 and v2 give different forecasts on that day.")
 N["s_ours_vs_sn"] = "worse" if N["s_best_mae"] > N["s_sn_mae"] else "better"
 N["sec_ratio"] = N["sec"]["gp3"] / N["sec"]["gp1"]
 N["best_gp_sec"] = N["sec"][best_gp]
