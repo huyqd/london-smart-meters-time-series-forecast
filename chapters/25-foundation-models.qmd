@@ -1,0 +1,987 @@
+---
+title: "Foundation models: zero-shot forecasting"
+---
+
+## Why this chapter
+
+- Every model so far was **fitted on our data**: ETS and ARIMA estimate a few parameters per household, LightGBM and the networks of chapters 20 to 24 learn thousands of weights from it. A **time series foundation model** is trained once, by its vendor, on millions of other series, and then forecasts a new series without any training on it. This is called **zero-shot** forecasting.
+- The question of this chapter: **do the 2026 foundation models forecast this household and this block of 34 households better than the book's best fitted models**, for the point forecast and for the 80% and 95% intervals, at what cost?
+- There is a catch that this chapter keeps in view throughout: several of these models list the **London smart meter data among their training sources**, including the days we test on. A good score may partly be memory. This chapter measures; chapter 26 tests how much of the result could be memory.
+- Path: the zero-shot results here use the same protocols, metrics and noise checks as chapters 03 to 24, so they sit in the same tables. Chapter 26 adds covariates, fine-tuning and the contamination study.
+
+```{python}
+#| label: setup
+import gc
+import time
+import warnings
+from dataclasses import dataclass, field
+from statistics import NormalDist
+
+import numpy as np
+import pandas as pd
+import plotly.graph_objects as go
+import polars as pl
+import torch
+
+from tsf import config, tracking
+from tsf.cvrun import CVVariant, run_variants
+from tsf.data import load_panel, load_series
+from tsf.evaluation import paired_compare
+from tsf.foundation import cutoffs_for, quantile_levels, zero_shot_cv
+from tsf.plotting import setup_plotly
+
+warnings.filterwarnings("ignore")
+torch.set_num_threads(config.TORCH_THREADS)  # fixed thread count: repeatable numbers and comparable times
+torch.manual_seed(config.SEED)
+setup_plotly()
+CHAPTER = "25-foundation-models"
+SINGLE, CV10, PANEL = "single-h48", "single-h48-cv10", "block7-h48"
+DEVICE = "cpu"  # every model below runs on CPU within the budget (see Implementation)
+N = {}  # numbers quoted in the text
+series = load_series()
+panel = load_panel()
+N["n_hh"] = panel["unique_id"].n_unique()
+N["n_obs"] = series.height
+N["n_zeros"] = int((series["y"] == 0).sum())
+
+
+def md(df, **kw):
+    """Markdown table with NaN shown as a dash (tabulate only treats None as missing)."""
+    return df.astype(object).where(df.notna(), None).to_markdown(missingval="-", **kw)
+```
+
+## Intuition
+
+- **A forecaster that has seen a lot of series.** An experienced analyst handed an unfamiliar electricity series recognises the daily cycle, the weekly rhythm and the spikes without fitting anything, because they have seen thousands of similar series. A foundation model tries to be that analyst: a large neural network trained to continue any series it is shown.
+- **The context is the input, not the training set.** ETS reads the history to *estimate* parameters, then forecasts from them. A foundation model reads the history (the **context**, here the last few weeks of half hours) as its *input* and outputs the forecast in one pass. Nothing is estimated on our data; the same frozen weights forecast every household.
+- **Patches are the model's words.** Most current models cut the context into **patches** of consecutive values (16 or 32 half hours), the way a language model cuts text into tokens, and let a transformer or recurrent network relate the patches to each other. @fig-patches shows what that looks like for our household.
+- **Out comes a distribution.** Instead of one number per half hour, the model outputs several **quantiles** (for example the 10%, 50% and 90% levels), so a point forecast and intervals come out of the same pass.
+
+```{python}
+#| label: fig-patches
+#| fig-cap: "The last seven days before the final test day of the default household, cut into patches of 32 half hours (alternating shading), followed by the 48 half hours to forecast (grey band). A patch of 32 half hours spans 16 hours, so a day is 1.5 patches: the model has to relate patches that start at different times of day. Look at how the morning peaks fall in different positions inside their patches."
+P = 32
+last_cut = cutoffs_for(series, SINGLE)[0]
+week = series.filter(pl.col("ds") <= last_cut).tail(7 * config.SEASON_LENGTH)
+test_day = series.filter(pl.col("ds") > last_cut).head(config.H)
+fig = go.Figure()
+starts = week["ds"].to_list()
+for j in range(0, week.height, P):
+    if (j // P) % 2 == 0:
+        fig.add_vrect(x0=starts[j], x1=starts[min(j + P, week.height - 1)], fillcolor="rgba(31,119,180,0.10)", line_width=0)
+fig.add_vrect(x0=test_day["ds"][0], x1=test_day["ds"][-1], fillcolor="rgba(120,120,120,0.25)", line_width=0)
+fig.add_scatter(x=week["ds"], y=week["y"], name="context", line=dict(color="black", width=1.2))
+fig.add_scatter(x=test_day["ds"], y=test_day["y"], name="day to forecast", line=dict(color="grey", width=1.2, dash="dot"))
+fig.update_layout(yaxis_title="energy (kWh per half hour)", height=330, margin=dict(l=40, r=10, t=20, b=40))
+fig
+```
+
+## The model in depth
+
+### What a time series foundation model is
+
+Let $x_{1:T} = (x_1, \dots, x_T)$ be the **context**, the last $T$ observations of one series before the forecast origin, and $H$ the horizon ($H = 48$ half hours here). A foundation model is a function $f_\theta$ with weights $\theta$ that maps any context to quantile forecasts,
+
+$$\hat q_{\tau, T+h} = f_\theta(x_{1:T})_{\tau, h}, \qquad h = 1, \dots, H, \quad \tau \in \mathcal{T},$$
+
+where $\hat q_{\tau, T+h}$ is the forecast of the $\tau$-quantile of $x_{T+h}$ and $\mathcal{T}$ is the model's set of quantile levels (for example $\{0.1, 0.2, \dots, 0.9\}$). The weights are estimated once by the vendor on a corpus of series $\mathcal{D}$ that does not have to include ours:
+
+$$\theta^\star = \arg\min_\theta \sum_{s \in \mathcal{D}}\ \sum_{t} \sum_{h=1}^{H}\sum_{\tau \in \mathcal{T}} \rho_\tau\!\left(x^{(s)}_{t+h} - f_\theta\big(x^{(s)}_{t-T+1:t}\big)_{\tau, h}\right),$$
+
+with $\rho_\tau$ the pinball loss defined below, $s$ indexing series and $t$ forecast origins inside each series. At forecast time $\theta^\star$ is frozen: **zero-shot** means no gradient step on the target series. Three things separate this from the global models of chapters 16 and 23, which were also trained on many series at once: the corpus is huge and covers many domains and frequencies, the model must cope with any scale and any seasonal period it is given, and it never sees our training data unless the vendor happened to include it.
+
+### From numbers to tokens: value binning and patching
+
+A transformer works on a sequence of vectors (tokens). There are two ways to turn a real-valued series into tokens.
+
+**Value binning (original Chronos, 2024).** Scale the context by its mean absolute value, then map each scaled value to one of $B$ bins:
+
+$$s = \frac{1}{T}\sum_{t=1}^{T} |x_t|, \qquad \tilde x_t = \frac{x_t}{s}, \qquad z_t = \operatorname{bin}(\tilde x_t) \in \{1, \dots, B\}.$$
+
+Here $s$ is the scale, $\tilde x_t$ the scaled value and $z_t$ the token: the index of the interval of a fixed uniform grid (Chronos used $B = 4094$ bins on $[-15, 15]$) that contains $\tilde x_t$. The series becomes a "sentence" over a vocabulary of $B$ words, and an off-the-shelf language model (T5) is trained with cross-entropy to predict the next token. Forecasts are **sampled** token by token, mapped back to bin centres and multiplied by $s$; quantiles come from many sampled paths. The idea is simple and reuses language model code, but one token per time step makes long contexts expensive (attention cost grows with the square of the sequence length), and the bins discard the ordering of values (bin 100 is no "closer" to bin 101 than to bin 3000 for the cross-entropy loss).
+
+**Patching (PatchTST, 2023; used by every model in this chapter).** Normalise the context (next section), then cut it into $J = T/P$ non-overlapping patches of length $P$ and embed each patch as one token:
+
+$$\mathbf{p}_j = \left(\tilde x_{(j-1)P+1}, \dots, \tilde x_{jP}\right), \qquad \mathbf{e}_j = g_\phi\left(\left[\mathbf{p}_j;\ \mathbf{m}_j\right]\right) \in \mathbb{R}^{d}, \qquad j = 1, \dots, J,$$
+
+where $\mathbf{m}_j \in \{0, 1\}^P$ flags missing values in the patch, $g_\phi$ is a small network (a linear map or residual MLP with weights $\phi$), and $d$ is the model width. With $P = 32$, a context of $T = 2048$ half hours becomes $J = 64$ tokens instead of 2,048, so attention is $32^2 = 1024$ times cheaper, and each token carries a local shape (a rise, a peak) rather than one value. The output side is symmetric: the network emits one vector per future patch, and a linear head turns it into $P$ steps times $|\mathcal{T}|$ quantiles. The patch lengths here are $P = 16$ (Chronos-3) and $P = 32$ (all the others).
+
+### Instance normalisation
+
+Our household's readings are around 0.3 kWh, a national grid's around 30 GW. The network can only share patterns across such series if they are put on a common scale first. **Instance normalisation** (RevIN, 2022) standardises each context with its own statistics and undoes it on the output:
+
+$$\tilde x_t = \frac{x_t - \mu}{\sigma}, \qquad \hat q_{\tau, T+h} = \mu + \sigma\, \tilde q_{\tau, T+h},$$
+
+where $\mu$ and $\sigma$ are the mean and standard deviation of the context (some models use causal running statistics, or patch-wise ones) and $\tilde q$ is the quantile predicted on the normalised scale. Several models (t0, TiRex-2, Timestral) also apply $\operatorname{asinh}(\tilde x_t) = \log\left(\tilde x_t + \sqrt{\tilde x_t^2 + 1}\right)$, which is close to the identity near zero and grows like a logarithm for large values, so one spike does not dominate the scaled context. The consequence: **the model forecasts shapes**, and the level and spread of its forecast are tied to the level and spread of the context it was given. A context that ends on an unusual week gives an unusual scale.
+
+### Architectures: decoder-only, encoder-decoder, encoder-only, recurrent
+
+All models relate tokens with **self-attention**: each token $\mathbf{e}_j$ is projected to a query $\mathbf{q}_j$, a key $\mathbf{k}_j$ and a value $\mathbf{v}_j$ (rows of $Q$, $K$, $V$), and the output is
+
+$$\operatorname{Attention}(Q, K, V) = \operatorname{softmax}\!\left(\frac{Q K^\top}{\sqrt{d_k}} + M\right) V,$$
+
+with $d_k$ the key dimension and $M$ a mask ($0$ where attention is allowed, $-\infty$ where it is not).
+
+- **Decoder-only** (TimesFM, t0, Timestral): a **causal** mask, so patch $j$ only attends to patches $1, \dots, j$. Training predicts the next patches from every prefix of every training series at once, which uses the data efficiently. TimesFM and t0 decode long horizons by feeding their own forecasts back as context.
+- **Encoder-decoder** (original Chronos, Chronos-Bolt): an encoder reads the whole context bidirectionally, and a decoder generates the forecast while attending to it.
+- **Encoder-only** (Chronos-2 and Chronos-3): the context patches and a set of placeholder tokens for the future patches go through one bidirectional encoder, and the outputs at the future positions are the forecast. All 48 steps come out in one pass.
+- **Recurrent** (TiRex-2): xLSTM blocks (sLSTM and mLSTM, gated recurrent cells with an exponential gate and a matrix memory) instead of attention along time. A recurrent model's state does not grow with the context, which suits streaming; its training context is 2,048 steps.
+- Several models add **variate attention** (attention across series or covariates at the same time step) for multivariate forecasting. In this chapter every series is forecast **on its own**; chapter 26 uses the covariate channels.
+
+### Quantile heads
+
+The models are trained with the **pinball loss** of chapter 24, averaged over the quantile levels:
+
+$$\rho_\tau(u) = \max\left(\tau u,\ (\tau - 1) u\right), \qquad u = x_{T+h} - \hat q_{\tau, T+h}.$$
+
+The minimiser of $\mathbb{E}\,\rho_\tau(X - q)$ is the $\tau$-quantile of $X$, so a model trained this way outputs quantiles directly, without assuming a distribution. Two practical details matter here:
+
+- **Which levels exist.** Each model only outputs its own trained levels $\mathcal{T}$. The book's intervals need $\tau \in \{0.025, 0.1, 0.5, 0.9, 0.975\}$. Chronos-3 (103 levels from 0.001 to 0.999), Timestral and t0-gamma (21 levels from 0.01 to 0.99) cover 0.025 and 0.975 by interpolating between neighbouring levels. TimesFM 3.0 and TiRex-2 output only the nine deciles $0.1, \dots, 0.9$, so their 95% bounds have to be **extrapolated** (Implementation).
+- **Crossing.** Separate outputs per level can cross ($\hat q_{0.1} > \hat q_{0.5}$). Chronos-3 rules this out by construction, writing each quantile as the median plus or minus a cumulative sum of non-negative increments, $\hat q_{\tau_{k+1}} = \hat q_{\tau_k} + \operatorname{softplus}(\delta_k)$, with $\delta_k$ a raw network output; Timestral states non-crossing outputs; TimesFM sorts its quantiles afterwards.
+
+### In-context learning: why zero-shot can work
+
+- The model does not adapt its weights to our series, yet the forecast depends on the series. All the adaptation happens through the **conditioning**: $f_\theta(x_{1:T})$ is a different function of the future for every context. This is **in-context learning**, the same mechanism that lets a language model continue a pattern in its prompt.
+- **A plausible mechanism (a hypothesis, not something this chapter tests):** attention can compare the last patches with earlier ones and weight the patches that followed similar situations. On a series with a daily cycle, that behaves like a learned, data-weighted version of the seasonal naive forecast of chapter 03, with the weights chosen per context. Instance normalisation handles scale, and the quantile head learned from the corpus how wide the uncertainty usually is around such patterns.
+- **Why it can fail:** the model only knows the patterns its corpus contained and only sees what fits in the context. A household with a pattern unlike anything in the corpus, or a shift that the context does not show, has no reason to be forecast well.
+
+### Pretraining corpora: real and synthetic data
+
+- **Real data.** Public collections such as the Monash archive, LOTSA (`Salesforce/lotsa_data`, from which `GiftEvalPretrain` was derived) and `autogluon/chronos_datasets` hold tens of thousands of series from energy, traffic, retail, web and climate, at frequencies from seconds to years. Vendors add their own sources (Chronos-3 lists over 70; TimesFM adds Wikipedia pageviews and Google Trends).
+- **Synthetic data.** Real collections are small by deep learning standards and over-represent some domains. Two generators from the Chronos paper are widely used:
+  - **KernelSynth**: draw a Gaussian process kernel by combining (adding or multiplying) a few kernels from a bank (linear, periodic with various periods, radial basis, white noise, and so on), then sample a series from the Gaussian process with that kernel. This yields endless series with trends and seasonality of controlled kinds.
+  - **TSMixup**: take $k$ real series (scaled), draw weights $\lambda$ from a Dirichlet distribution, and form the convex combination $\sum_i \lambda_i \tilde x^{(i)}$. It creates new patterns that mix those of real series.
+- **The consequence for us.** The London smart meter data is in the Monash archive, in LOTSA and `GiftEvalPretrain` (as `lcl`, `london_smart_meters_with_missing` and `smart`) and in `autogluon/chronos_datasets` (`monash_london_smart_meters`). The Monash version runs to February 2014, so it contains our test days. A model trained on these sources may have seen the exact readings it is asked to forecast here.
+
+### How benchmarks rank models, and why we check on our own data
+
+- **GIFT-Eval** (Salesforce) scores models on 97 dataset configurations (datasets times frequencies times short, medium and long horizons). For each configuration $c$ it divides a model's error by that of the seasonal naive forecast, $r_{m,c} = \text{err}_{m,c} / \text{err}_{\text{SN},c}$, and ranks models by the geometric mean $\bar r_m = \exp\left(\frac{1}{C}\sum_{c=1}^{C} \log r_{m,c}\right)$ over the $C$ configurations, for MASE and for the CRPS. The **CRPS** (continuous ranked probability score) of a forecast distribution $F$ against an outcome $y$ is $\int (F(z) - \mathbb{1}\{y \le z\})^2\,dz$, which equals twice the pinball loss averaged over all levels, $2\int_0^1 \rho_\tau\big(y - F^{-1}(\tau)\big)\,d\tau$; leaderboards approximate it with the available quantiles. GIFT-Eval also asks submitters to declare **test leakage** (training on its test portions).
+- **fev-bench** (AutoGluon) uses 100 tasks, many with covariates, and reports a **skill score** $100\,(1 - \bar r_m)$ against the seasonal naive (higher is better) and win rates.
+- **Why vendor claims need checking on your own data:**
+  - The score is an average over very different datasets; our half-hourly household is one point in that space, and the averages say little about one domain.
+  - Among single open models on GIFT-Eval, the top 15 lie within 0.430 to 0.456 relative CRPS (December 2026), so a leaderboard rank is mostly noise at the level of one dataset.
+  - Decontamination is declared per benchmark: a model can be "zero-shot on fev-bench" and still have trained on our data, which is in neither benchmark's test set.
+  - The numbers on model cards are run by the vendors. We quote them below as **claims**.
+
+## The model zoo
+
+Five model families, chosen from the GIFT-Eval leaderboard of 2026-12-11 among single open models with replication code and no declared test leakage, that install in this book's environment (Python 3.14, torch 2.15). The ranks below are among those single open models. Parameter counts, context lengths and benchmark ranks are as stated by the vendors; the measured parameter counts are in the cost table of the Results.
+
+```{python}
+#| label: zoo
+# Training-data status for OUR data, from each model card and repository (checked December 2026). See the text.
+CONTAM = {
+    "Chronos-3": ("listed", "TRAINING_DATA.md lists London Smart Meters (Monash, via autogluon/chronos_datasets); "
+                  "decontamination removed only fev-bench and TIME series"),
+    "TiRex-2": ("listed", "model card lists autogluon/chronos_datasets and Salesforce/lotsa_data, which both hold "
+                "London smart meter series"),
+    "TimesFM-3.0": ("likely", "model card: GiftEvalPretrain minus the datasets overlapping fev-bench; GiftEvalPretrain "
+                    "holds lcl, london_smart_meters_with_missing and smart"),
+    "Timestral": ("unknown", "no training-data statement on the model card or in the code repository"),
+    "t0-gamma": ("unknown", "no training-data statement on the model card or in the package"),
+}
+PHRASE = {"listed": "London data listed in its training sources", "likely": "London data likely in its training sources",
+          "unknown": "training sources unknown"}
+
+
+def contam(col):
+    """Contamination phrase for a variant column, to carry next to every comparison."""
+    return PHRASE[CONTAM[SPEC[col].model][0]]
+
+
+LICENCE = {"Chronos-3": "Apache-2.0", "TiRex-2": "Apache-2.0", "TimesFM-3.0": "non-commercial only",
+           "Timestral": "modified MIT (no rights above USD 20M monthly revenue)", "t0-gamma": "Apache-2.0"}
+zoo = pd.DataFrame([
+    dict(model="Chronos-3", vendor="Amazon", architecture="encoder-only patch transformer, P = 16",
+         sizes="25M, 46M, 156M, 473M, 1.5B", max_context="32,768", quantiles="103 (0.001 to 0.999)"),
+    dict(model="Timestral", vendor="Mistral AI", architecture="decoder-only (causal) patch transformer, P = 32",
+         sizes="5M, 28M, 123M, 209M", max_context="32,768", quantiles="21 (0.01 to 0.99)"),
+    dict(model="t0-gamma", vendor="The Forecasting Company", architecture="decoder-style patch transformer, P = 32",
+         sizes="about 256M", max_context="not stated", quantiles="21 (0.01 to 0.99)"),
+    dict(model="TimesFM-3.0", vendor="Google", architecture="decoder-only patch transformer, P = 32 in, 64 out",
+         sizes="about 330M", max_context="15,360", quantiles="9 (0.1 to 0.9)"),
+    dict(model="TiRex-2", vendor="NX-AI", architecture="xLSTM (recurrent), P = 32",
+         sizes="38M active (univariate)", max_context="2,048 (training)", quantiles="9 (0.1 to 0.9)"),
+])
+zoo["licence"] = zoo["model"].map(LICENCE)
+zoo["London data in training"] = zoo["model"].map(lambda m: CONTAM[m][0])
+```
+
+```{python}
+#| label: tbl-zoo
+#| tbl-cap: "The five model families, as stated by their vendors (sizes, context, quantile levels and licence), and whether their documented training sources contain the London smart meter data: listed (named in the sources), likely (contained in a named collection, not excluded), unknown (no statement found)."
+#| output: asis
+print(md(zoo, index=False))
+```
+
+- **Chronos-3** (Amazon, December 2026). An encoder-only transformer over patches of 16 steps, with attention along time and "group attention" across related series and covariates, and an extra head that forecasts sums, maxima and minima over the horizon. It outputs 103 non-crossing quantiles. Five sizes from 25M to 1.5B parameters; ranks 1 (large), 3 (base), 5 (small), 12 (mini) and 16 (tiny) on GIFT-Eval. Apache-2.0. **Contamination: listed.** Its `TRAINING_DATA.md` names "London Smart Meters" from the Monash archive, and the decontamination removed only fev-bench and TIME series. The training cutoff is stated as 2025-01-15, so all our data (2012 to 2014) falls before it.
+- **Timestral** (Mistral AI, October 2026). A causal patch transformer trained with "decoupled horizon forecasting": separate prediction tokens read the causally encoded context. 21 non-crossing quantiles, context up to 32,768 steps, sizes 5M, 28M, 123M and 209M; ranks 8 (209M), 10 (123M) and 19 (28M). Weights under a modified MIT licence (no rights for companies above USD 20 million monthly revenue), installed from GitHub. **Contamination: unknown.** Neither the model card nor the code repository states the training sources (checked in the installed package and the card, December 2026); the technical report was announced as "coming soon".
+- **t0-gamma** (The Forecasting Company, October 2026). A decoder-style patch transformer with 24 layers that alternate time attention and group attention, a causal mean and standard deviation scaler with `asinh`, and 21 quantile levels (others are interpolated, and levels beyond 0.01 and 0.99 follow exponential tails). About 256M parameters; rank 13. Apache-2.0. **Contamination: unknown.** The card and the `tfc-t0` package describe architecture and benchmarks but not the training data; the paper (arXiv 2609.24559) was not available in this environment.
+- **TimesFM 3.0** (Google, August 2026). A decoder-only "stacked mixing transformer" with input patches of 32 and output patches of 64 steps, iterative reversible normalisation and variate attention. About 330M parameters, context up to 15,360 steps, nine decile outputs. Rank 14. Weights are **non-commercial only**. **Contamination: likely.** The card lists `GiftEvalPretrain` "excluding the datasets that overlap with fev-bench", plus Wikipedia pageviews, Google Trends and synthetic data; `GiftEvalPretrain` holds the London data, and nothing indicates it was removed.
+- **TiRex-2** (NX-AI, June 2026). A recurrent xLSTM model (alternating mLSTM and sLSTM blocks with attention across variates), 38.4M active parameters in univariate mode, trained with a context of 2,048 steps and nine decile outputs. Ranks 23 (pretrained) and 31 (zero-shot variant). Apache-2.0. **Contamination: listed.** The card lists `autogluon/chronos_datasets` and `Salesforce/lotsa_data`, which both hold London smart meter series. NX-AI also publishes decontaminated variants for GIFT-Eval and fev-bench, which shows that decontamination is done per benchmark.
+
+## Assumptions and failure modes
+
+- **The context must show what matters.** The model forecasts from the last $T$ half hours only. With $T = 2048$ (about six weeks) it sees six weekly cycles but no annual cycle and no holiday from a year ago.
+- **No adaptation.** The forecast cannot learn from this household's errors; the same context always gives the same forecast. The fitted models of earlier chapters are re-estimated at every forecast origin.
+- **Scale comes from the context.** After instance normalisation, the level and width of the forecast follow the context's statistics; a context containing an unusual spike or an empty week shifts them.
+- **Only the trained quantile levels are native.** Levels outside $\mathcal{T}$ are interpolated or extrapolated, by the library or by us; their calibration is an assumption.
+- **Memorisation is possible.** If the test days were in the corpus, a low error measures recall as well as skill. This cannot be separated with zero-shot scores alone (chapter 26).
+- **Library defaults are part of the model.** Each library applies its own pre- and post-processing (averaging with the forecast of the negated series, clipping at zero, upsampling short contexts). Two runs of "the same model" with different settings are different forecasters; we use the vendors' recommended settings and list them.
+
+## Implementation
+
+- **Libraries** (versions installed for this book): [`chronos-forecasting`](https://github.com/amazon-science/chronos-forecasting) 3.0.0 (`Chronos3Pipeline.predict_quantiles`), [`timestral`](https://github.com/mistralai/timestral) 1.0.0 (`TimestralForecaster.forecast`), [`tfc-t0`](https://github.com/theforecastingcompany/tfc-t0) 0.6.1 (`T0Forecaster.predict`), [`timesfm`](https://github.com/google-research/timesfm) 3.0.2 (`timesfm3.TimesFM3Forecaster.predict_batch`), [`tirex-2`](https://github.com/NX-AI/tirex-2) 0.5.0 (`load_model(...).forecast`). Weights download from Hugging Face on first use.
+- **Cross-validation.** `tsf.foundation.zero_shot_cv` cuts the series at the same forecast origins as every other chapter (one origin for `single-h48` and `block7-h48`, ten daily origins for `single-h48-cv10`), passes the last $T$ half hours before each origin to the model, and arranges the output in the book's layout. The point forecast is the **median** ($\tau = 0.5$), which minimises the expected absolute error. Every library here returns the median as its point forecast (TimesFM's `forecast` is its 0.5 quantile, Chronos-3's second output is the 0.5 quantile); none returns a mean.
+- **Univariate, one series at a time.** Each household is forecast from its own context only. Chronos-3 runs with `cross_learning=False` (its default `True` would let the 34 households of a batch inform each other's forecasts); the other libraries treat the rows of a batch as independent series.
+- **Common context length $T = 2048$ half hours (about 43 days).** Reasons: it is TiRex-2's training context (the shortest of the five), so no model is asked to go beyond what it was trained on; it holds six full weekly cycles, enough for the weekly pattern that the seasonal naive of chapter 03 exploits; and it keeps the cost of the largest models within the render budget. A sweep over 512, 2,048 and 8,192 for Chronos-3 large and Timestral-209M shows how much the choice matters.
+- **Sizes.** The main comparison uses the largest public size of each family (Chronos-3 large, Timestral-209M; the other three have one size). A size sweep adds Chronos-3 tiny, small and base and Timestral-28M at the same context.
+- **Settings, each the vendor's recommendation or default:**
+  - Chronos-3: `symmetric_averaging=True` (average with the negated forecast of the negated series; the library skips it when the context minimum is exactly 0, which happens in windows containing one of the `{python} N['n_zeros']` zero readings), `clip_nonnegative=True`, `context_upsampling=True` (contexts of at most 1,024 steps are upsampled four times, so the 512 context of the sweep is affected).
+  - Timestral: `symmetric_averaging=True`, `clip_nonnegative=True`.
+  - t0-gamma: the four settings its README recommends, `trim_leading_missing`, `symmetric_averaging`, `clip_nonnegative` and `snap_integers` (the last only acts on integer-valued series).
+  - TimesFM 3.0: the benchmark settings of its `TimesFM3Evaluator`: `use_symmetric_averaging=True`, `make_positive=True`, `sort_quantiles=True`.
+  - TiRex-2: the checkpoint defaults (`tta_diff=True` from its config).
+- **Missing quantile levels.** For levels inside a model's range we interpolate linearly between the two nearest trained levels (t0 does this itself). TimesFM 3.0 and TiRex-2 stop at 0.1 and 0.9, so we extrapolate their 0.025 and 0.975 quantiles from the median $m$ and the outer decile with a normal shape: $\hat q_{0.975} = m + (\hat q_{0.9} - m)\,\frac{z_{0.975}}{z_{0.9}}$ and $\hat q_{0.025} = \min\left(\hat q_{0.1},\ \max\left(0,\ m - (m - \hat q_{0.1})\,\frac{z_{0.975}}{z_{0.9}}\right)\right)$, where $z_p$ is the standard normal $p$-quantile ($z_{0.975}/z_{0.9} \approx 1.53$). Each side keeps its own width, so skewness is preserved; the lower bound is clipped at zero because no reading can be negative, but never above $\hat q_{0.1}$ (TiRex-2 does not clip its own deciles, so $\hat q_{0.1}$ can be negative, and clipping alone would make the 95% interval narrower than the 80% one). **These 95% bounds are ours, not the models'**: the tables flag them, and they should not be read as a test of the two models' tails.
+- **Device and cost.** Every model runs on CPU with `config.TORCH_THREADS` threads in float32. In a timing test before writing this chapter even the largest, Chronos-3 large at 1.5B parameters, fitted the render budget on CPU, so no GPU or Apple MPS was needed; CPU keeps the numbers repeatable. The measured times are in the cost table of the Results. The time logged as `fit_seconds` is the wall time of the zero-shot cross-validation (model calls plus slicing the context); loading the weights and one warm-up call are excluded and reported separately.
+
+```{python}
+#| label: predictors
+H = config.H
+QS = quantile_levels(config.LEVELS)  # 0.025, 0.1, 0.5, 0.9, 0.975
+_z = NormalDist().inv_cdf
+
+
+def series_arrays(context):
+    """One float32 array per series, in the order of ``context`` (sorted by unique_id, ds)."""
+    return [g["y"].to_numpy().astype(np.float32) for g in context.partition_by("unique_id", maintain_order=True)]
+
+
+def left_pad(arrays):
+    """Stack series of unequal length into (n_series, T), left-padded with NaN (read as missing)."""
+    out = np.full((len(arrays), max(len(a) for a in arrays)), np.nan, dtype=np.float32)
+    for i, a in enumerate(arrays):
+        out[i, out.shape[1] - len(a):] = a
+    return out
+
+
+def to_levels(levels, values, qs=QS):
+    """Map quantiles at the model's ``levels`` (last axis of ``values``) to ``qs``: (..., len(qs), H).
+
+    Inside the trained range: linear interpolation. Outside it: normal-shape extrapolation from the median
+    and the outermost level (see Implementation), lower tail clipped at zero without crossing.
+    """
+    levels = np.round(np.asarray(levels, dtype=float), 6)
+    med = values[..., int(np.argmin(np.abs(levels - 0.5)))]
+    out = []
+    for q in qs:
+        if q in levels:
+            out.append(values[..., int(np.where(levels == q)[0][0])])
+        elif levels[0] < q < levels[-1]:
+            j = int(np.searchsorted(levels, q))
+            w = (q - levels[j - 1]) / (levels[j] - levels[j - 1])
+            out.append((1 - w) * values[..., j - 1] + w * values[..., j])
+        else:
+            edge = 0 if q < levels[0] else len(levels) - 1
+            ext = med + (values[..., edge] - med) * _z(q) / _z(levels[edge])
+            # lower tail: clipped at zero, but never above the outermost trained level (keeps the quantiles ordered)
+            out.append(np.minimum(np.maximum(ext, 0.0), values[..., edge]) if q < 0.5 else ext)
+    return np.stack(out, axis=-2)
+
+
+def chronos_predictor(pipe, ctx):
+    def predict(context, future, qs):
+        arrs = [torch.tensor(a) for a in series_arrays(context)]
+        q, _ = pipe.predict_quantiles(arrs, prediction_length=H, quantile_levels=qs, context_length=ctx,
+                                      cross_learning=False)
+        return np.stack([x[0].T.float().cpu().numpy() for x in q])  # each x: (1 variate, H, n_q)
+    return predict
+
+
+def timestral_predictor(fc):
+    def predict(context, future, qs):
+        out = fc.forecast(left_pad(series_arrays(context)), prediction_length=H)  # quantiles (B, 1, H, 21)
+        return to_levels(out.quantile_levels, out.quantiles[:, 0].float().cpu().numpy(), qs)
+    return predict
+
+
+def t0_predictor(model):
+    def predict(context, future, qs):
+        out = model.predict(left_pad(series_arrays(context)), horizon=H, quantile_levels=qs, trim_leading_missing=True,
+                            symmetric_averaging=True, clip_nonnegative=True, snap_integers=True)
+        return np.transpose(out.quantiles.float().cpu().numpy(), (0, 2, 1))  # (B, H, n_q) -> (B, n_q, H)
+    return predict
+
+
+def timesfm_predictor(fc):
+    def predict(context, future, qs):
+        outs = list(fc.predict_batch(series_arrays(context), horizon=H, return_quantiles=True,
+                                     use_symmetric_averaging=True, make_positive=True, sort_quantiles=True))
+        for o in outs:  # the point forecast is the median decile, not a mean
+            assert np.allclose(o.forecast, o.quantiles[:, fc.config.quantiles.index(0.5)])
+        return to_levels(fc.config.quantiles, np.stack([o.quantiles for o in outs]), qs)
+    return predict
+
+
+def tirex_predictor(model):
+    from tirex2 import TimeseriesType
+
+    def predict(context, future, qs):
+        ts = [TimeseriesType(target=torch.tensor(a)[None], past_covariates=None, future_covariates=None)
+              for a in series_arrays(context)]
+        outs = model.forecast(ts, prediction_length=H, output_type="numpy")  # each (1, 9, H)
+        vals = np.stack([np.transpose(o[0], (1, 0)) for o in outs])  # (B, H, 9)
+        return to_levels(model._quantile_levels(), vals, qs)
+    return predict
+
+
+def n_params(module):
+    return int(sum(p.numel() for p in module.parameters()))
+
+
+def load(key):
+    """Load one checkpoint on DEVICE. Returns (make_predictor(context_length), n_parameters, native quantile levels)."""
+    if key.startswith("chronos-3"):
+        from chronos import Chronos3Pipeline
+        pipe = Chronos3Pipeline.from_pretrained(f"amazon/{key}", device_map=DEVICE)
+        return (lambda ctx: chronos_predictor(pipe, ctx)), n_params(pipe.model), list(pipe.quantiles)
+    if key.startswith("Timestral"):
+        from timestral import TimestralForecaster
+        fc = TimestralForecaster.from_pretrained(f"mistralai/{key}", device=DEVICE)
+        return (lambda ctx: timestral_predictor(fc)), n_params(fc.model), list(fc.quantile_levels)
+    if key == "t0-gamma":
+        from t0 import T0Forecaster
+        model = T0Forecaster.from_pretrained("theforecastingcompany/t0-gamma").to(DEVICE).eval()
+        return (lambda ctx: t0_predictor(model)), n_params(model), list(model.config.quantile_levels)
+    if key == "timesfm-3.0":
+        from timesfm3 import TimesFM3Forecaster
+        fc = TimesFM3Forecaster.from_pretrained("google/timesfm-3.0-pytorch", device=DEVICE)
+        return (lambda ctx: timesfm_predictor(fc)), n_params(fc.model), list(fc.config.quantiles)
+    if key == "tirex-2":
+        from tirex2 import load_model
+        model = load_model("NX-AI/TiRex-2", device=DEVICE)
+        return (lambda ctx: tirex_predictor(model)), n_params(model.model), list(model._quantile_levels())
+    raise KeyError(key)
+```
+
+## Fit on London data
+
+Thirteen variants, each logged under `single-h48`, `single-h48-cv10` and `block7-h48` with family `foundation`. The iteration slug names the size and the context length.
+
+```{python}
+#| label: variants
+@dataclass
+class Spec:
+    col: str  # column in the cross-validation frame
+    model: str  # MLflow model tag (one per family)
+    iteration: str
+    key: str  # checkpoint
+    size: str  # empty for families with one public size
+    ctx: int
+
+
+SPECS = [
+    Spec("Chronos3_large", "Chronos-3", "v1-chronos3-large-c2048", "chronos-3-large", "large", 2048),
+    Spec("Timestral_209M", "Timestral", "v2-timestral-209m-c2048", "Timestral-209M", "209M", 2048),
+    Spec("t0_gamma", "t0-gamma", "v3-t0-gamma-c2048", "t0-gamma", "", 2048),
+    Spec("TimesFM3", "TimesFM-3.0", "v4-timesfm3-c2048", "timesfm-3.0", "", 2048),
+    Spec("TiRex2", "TiRex-2", "v5-tirex2-c2048", "tirex-2", "", 2048),
+    Spec("Chronos3_tiny", "Chronos-3", "v6-chronos3-tiny-c2048", "chronos-3-tiny", "tiny", 2048),
+    Spec("Chronos3_small", "Chronos-3", "v7-chronos3-small-c2048", "chronos-3-small", "small", 2048),
+    Spec("Chronos3_base", "Chronos-3", "v8-chronos3-base-c2048", "chronos-3-base", "base", 2048),
+    Spec("Timestral_28M", "Timestral", "v9-timestral-28m-c2048", "Timestral-28M", "28M", 2048),
+    Spec("Chronos3_large_c512", "Chronos-3", "v10-chronos3-large-c512", "chronos-3-large", "large", 512),
+    Spec("Chronos3_large_c8192", "Chronos-3", "v11-chronos3-large-c8192", "chronos-3-large", "large", 8192),
+    Spec("Timestral_209M_c512", "Timestral", "v12-timestral-209m-c512", "Timestral-209M", "209M", 512),
+    Spec("Timestral_209M_c8192", "Timestral", "v13-timestral-209m-c8192", "Timestral-209M", "209M", 8192),
+]
+MAIN = [s.col for s in SPECS[:5]]
+SPEC = {s.col: s for s in SPECS}
+LABEL = {s.col: f"{s.model} {s.size}".strip() + ("" if s.ctx == 2048 else f" (T = {s.ctx})") for s in SPECS}
+Q95 = {"Chronos-3": "interpolated", "Timestral": "interpolated", "t0-gamma": "interpolated",
+       "TimesFM-3.0": "extrapolated", "TiRex-2": "extrapolated"}
+PRED_S, LOAD_S, NPARAMS, NATIVE_Q = {}, {}, {}, {}
+
+
+def zero_shot(data, predictor, spec, protocol):
+    """cross_validate(cfg) for run_variants; stores the seconds spent inside the model calls."""
+    def run(cfg):
+        cv, seconds = zero_shot_cv(data, predictor, protocol=protocol, model=spec.col, context_length=spec.ctx)
+        PRED_S[(spec.col, protocol)] = seconds
+        return cv
+    return run
+
+
+def params_of(spec):
+    return {"checkpoint": spec.key, "size": spec.size or "only size", "context_length": spec.ctx, "zero_shot": True,
+            "point": "median", "levels": config.LEVELS, "q95": Q95[spec.model], "device": DEVICE,
+            "threads": config.TORCH_THREADS, "univariate": True, "n_params": NPARAMS.get(spec.key),
+            "training_data_contains_london": CONTAM[spec.model][0]}
+```
+
+```{python}
+#| label: fit
+DATA = {SINGLE: series, CV10: series, PANEL: panel}
+RUNS = {p: [] for p in DATA}
+start_all = time.perf_counter()
+for key in dict.fromkeys(s.key for s in SPECS):  # load each checkpoint once, in the order of SPECS
+    specs = [s for s in SPECS if s.key == key]
+    t0_ = time.perf_counter()
+    make, NPARAMS[key], NATIVE_Q[key] = load(key)
+    make(specs[0].ctx)(series.head(specs[0].ctx), None, QS)  # warm-up on the oldest data, not scored
+    LOAD_S[key] = time.perf_counter() - t0_
+    for protocol, data in DATA.items():
+        variants = [CVVariant(column=s.col, model=s.model, iteration=s.iteration, intervals=True,
+                              cross_validate=zero_shot(data, make(s.ctx), s, protocol), params=params_of(s))
+                    for s in specs]
+        RUNS[protocol].append(run_variants(data, variants, protocol=protocol, chapter=CHAPTER, family="foundation"))
+    del make
+    gc.collect()
+N["fit_total"] = time.perf_counter() - start_all
+failures = {k: v for p in RUNS for r in RUNS[p] for k, v in r.failures.items()}
+assert not failures, failures
+
+KEYS = ["unique_id", "ds", "cutoff"]
+
+
+def joined(protocol):
+    cv = None
+    for r in RUNS[protocol]:
+        part = r.cv.drop("y") if cv is not None else r.cv
+        cv = part if cv is None else cv.join(part, on=KEYS)
+    return cv
+
+
+CV = {p: joined(p) for p in DATA}
+assert all(np.isfinite(CV[p].select(pl.exclude(KEYS)).to_numpy()).all() for p in CV)
+N["load_total"] = sum(LOAD_S.values())
+N["pred_total"] = sum(PRED_S.values())
+```
+
+- Loading, warming up and forecasting all 13 variants under the three protocols took `{python} f"{N['fit_total']:.0f}"` seconds, of which `{python} f"{N['load_total']:.0f}"` s went to loading the checkpoints (from the local cache) and `{python} f"{N['pred_total']:.0f}"` s to the model calls themselves. No model was trained.
+
+## Diagnostics
+
+### Forecast against actual
+
+```{python}
+#| label: refs-forecasts
+def logged(chapter, iteration, protocol=CV10):
+    run = tracking.latest_runs(protocol, chapter=chapter).filter(pl.col("iteration") == iteration)
+    return tracking.load_forecasts(run["run_id"][0]) if run.height else None
+
+
+ARIMA_REF = ("05-arima", "v4-sarima-200-011-s48")
+ETS_REF = ("04-exponential-smoothing", "v4-ana-s48")
+f_arima = logged(*ARIMA_REF)
+cv10 = CV[CV10]
+mae_cv10 = {c: float((cv10["y"] - cv10[c]).abs().mean()) for c in MAIN}
+N["best_main"] = min(MAIN, key=mae_cv10.get)
+N["best_main_label"] = LABEL[N["best_main"]]
+```
+
+```{python}
+#| label: fig-fan
+#| fig-cap: "Last three of the ten test days (single-h48-cv10): actual readings (black), the median and 80% interval of the foundation model with the lowest 10-window MAE (blue band), and the ARIMA point forecast of chapter 05 (red dashed). Look at the morning peaks: whether the band covers them, and how far each point forecast smooths them."
+best = N["best_main"]
+last3 = cv10.filter(pl.col("cutoff").is_in(cv10["cutoff"].unique().sort()[-3:])).sort("ds")
+fig = go.Figure()
+fig.add_scatter(x=last3["ds"], y=last3[f"{best}-hi-80"], line=dict(width=0), showlegend=False, name="upper 80%")
+fig.add_scatter(x=last3["ds"], y=last3[f"{best}-lo-80"], fill="tonexty", fillcolor="rgba(31,119,180,0.25)",
+                line=dict(width=0), name=f"{LABEL[best]} 80%")
+fig.add_scatter(x=last3["ds"], y=last3[best], line=dict(color="rgb(31,119,180)", width=1.5), name=f"{LABEL[best]} median")
+if f_arima is not None:
+    a3 = f_arima.filter(pl.col("ds").is_in(last3["ds"].implode())).sort("ds")
+    fig.add_scatter(x=a3["ds"], y=a3["y_hat"], line=dict(color="rgb(214,39,40)", width=1.2, dash="dash"), name="ARIMA (ch. 05)")
+fig.add_scatter(x=last3["ds"], y=last3["y"], line=dict(color="black", width=1.3), name="actual")
+fig.update_layout(yaxis_title="energy (kWh per half hour)", height=420, margin=dict(l=40, r=10, t=20, b=40))
+fig
+```
+
+### Calibration and bias with their noise
+
+Coverage over 480 half hours looks precise, but errors within a day are correlated, so the 10 windows are the unit for the standard errors. Bias is the mean of actual minus median (positive: the model forecasts too low).
+
+```{python}
+#| label: tbl-calibration
+#| tbl-cap: "Main models over the 10 windows: coverage of the 80% and 95% intervals with the standard error over windows, gap to nominal in percentage points, mean bias (kWh per half hour, actual minus median) with its standard error, share of 80% and 95% lower bounds below zero, and crossed quantile rows. q95 says how the 95% bounds were obtained."
+#| output: asis
+def per_window(frame, expr):
+    return frame.group_by("cutoff").agg(expr.alias("v")).sort("cutoff")["v"].to_numpy()
+
+
+rows = []
+for c in MAIN:
+    row = {"model": LABEL[c], "q95": Q95[SPEC[c].model]}
+    for lv in config.LEVELS:
+        w = per_window(cv10, ((pl.col("y") >= pl.col(f"{c}-lo-{lv}")) & (pl.col("y") <= pl.col(f"{c}-hi-{lv}"))).mean())
+        row[f"cov_{lv}"], row[f"se_{lv}"] = w.mean(), w.std(ddof=1) / np.sqrt(len(w))
+        row[f"gap_{lv}"] = 100 * (w.mean() - lv / 100)
+        row[f"t_{lv}"] = (w.mean() - lv / 100) / row[f"se_{lv}"] if row[f"se_{lv}"] > 0 else np.nan
+    b = per_window(cv10, (pl.col("y") - pl.col(c)).mean())
+    row["bias"], row["bias_se"] = b.mean(), b.std(ddof=1) / np.sqrt(len(b))
+    row["neg_lo80_pct"] = 100 * float((cv10[f"{c}-lo-80"] < 0).mean())
+    row["neg_lo95_pct"] = 100 * float((cv10[f"{c}-lo-95"] < 0).mean())
+    order = cv10.select(f"{c}-lo-95", f"{c}-lo-80", c, f"{c}-hi-80", f"{c}-hi-95").to_numpy()
+    row["crossings"] = int((np.diff(order, axis=1) < -1e-9).any(axis=1).sum())
+    rows.append(row)
+calib = pd.DataFrame(rows)
+print(md(calib[["model", "q95", "cov_80", "se_80", "gap_80", "cov_95", "se_95", "gap_95", "bias", "bias_se",
+                "neg_lo80_pct", "neg_lo95_pct", "crossings"]], index=False, floatfmt=".3f"))
+CAL = calib.set_index("model")
+```
+
+```{python}
+#| label: calibration-numbers
+def cov_verdict(t):
+    if not np.isfinite(t):
+        return "not testable (no spread over windows)"
+    return "within two standard errors of nominal" if abs(t) < 2 else ("above nominal" if t > 0 else "below nominal")
+
+
+N["cov_list"] = "; ".join(
+    f"{LABEL[c]} {100 * CAL.loc[LABEL[c], 'cov_80']:.0f}% / {100 * CAL.loc[LABEL[c], 'cov_95']:.0f}%" for c in MAIN)
+N["calibrated"] = [LABEL[c] for c in MAIN if all(np.isfinite(CAL.loc[LABEL[c], f"t_{lv}"])
+                                                and abs(CAL.loc[LABEL[c], f"t_{lv}"]) < 2 for lv in config.LEVELS)]
+N["calibrated_txt"] = ", ".join(N["calibrated"]) or "none of the five"
+N["miscal_80"] = "; ".join(f"{LABEL[c]} ({cov_verdict(CAL.loc[LABEL[c], 't_80'])})" for c in MAIN
+                           if cov_verdict(CAL.loc[LABEL[c], "t_80"]) != "within two standard errors of nominal") or "none"
+N["biased"] = [LABEL[c] for c in MAIN if abs(CAL.loc[LABEL[c], "bias"]) >= 2 * CAL.loc[LABEL[c], "bias_se"]]
+N["biased_txt"] = ", ".join(
+    f"{m} ({'too low' if CAL.loc[m, 'bias'] > 0 else 'too high'}, {CAL.loc[m, 'bias']:+.3f} kWh)" for m in N["biased"]
+) or "none of the five"
+N["neg_list"] = "; ".join(f"{LABEL[c]} {CAL.loc[LABEL[c], 'neg_lo80_pct']:.1f}% / {CAL.loc[LABEL[c], 'neg_lo95_pct']:.1f}%" for c in MAIN)
+N["n_cross"] = int(calib["crossings"].sum())
+```
+
+- **Coverage (80% / 95%) over the 10 windows:** `{python} N['cov_list']`.
+- **At both levels within two standard errors of nominal** ("not shown to be miscalibrated", which with 10 windows is a weak statement): `{python} N['calibrated_txt']`. Models whose 80% coverage is off by more than two standard errors: `{python} N['miscal_80']`.
+- **Systematic bias** larger than two standard errors over the windows: `{python} N['biased_txt']`.
+- **Impossible values and crossing.** Share of lower bounds below zero (80% / 95%): `{python} N['neg_list']`. Chronos-3, Timestral, t0-gamma and TimesFM 3.0 clip at zero with the settings used; TiRex-2 has no such option, so its deciles can go below zero; its 95% lower bound is our extrapolation, clipped at zero unless the 0.1 quantile is already negative. The five models have `{python} N['n_cross']` crossed rows in total.
+- The 95% coverage of TimesFM 3.0 and TiRex-2 comes from our extrapolation of their deciles (q95 column), so it describes that rule, not the models.
+
+### Does a bigger model or a longer context help?
+
+```{python}
+#| label: sweep-numbers
+def wmae(frame, col):
+    return frame.group_by("cutoff").agg((pl.col("y") - pl.col(col)).abs().mean().alias("m")).sort("cutoff")
+
+
+def paired_cols(frame, a, b):
+    """paired_compare on two columns of the same cross-validation frame, by window."""
+    return paired_compare(frame, frame, a, b, by="cutoff")
+
+
+SIZE_COLS = {"Chronos-3": ["Chronos3_tiny", "Chronos3_small", "Chronos3_base", "Chronos3_large"],
+             "Timestral": ["Timestral_28M", "Timestral_209M"]}
+CTX_COLS = {"Chronos-3 large": ["Chronos3_large_c512", "Chronos3_large", "Chronos3_large_c8192"],
+            "Timestral-209M": ["Timestral_209M_c512", "Timestral_209M", "Timestral_209M_c8192"]}
+mae_all = {s.col: float((cv10["y"] - cv10[s.col]).abs().mean()) for s in SPECS}
+P_SWEEP = {
+    "chronos_size": paired_cols(cv10, "Chronos3_large", "Chronos3_tiny"),
+    "timestral_size": paired_cols(cv10, "Timestral_209M", "Timestral_28M"),
+    "chronos_ctx_long": paired_cols(cv10, "Chronos3_large_c8192", "Chronos3_large"),
+    "chronos_ctx_short": paired_cols(cv10, "Chronos3_large_c512", "Chronos3_large"),
+    "timestral_ctx_long": paired_cols(cv10, "Timestral_209M_c8192", "Timestral_209M"),
+    "timestral_ctx_short": paired_cols(cv10, "Timestral_209M_c512", "Timestral_209M"),
+}
+
+
+def say(p, better="lower", worse="higher"):
+    if p["verdict"] == "not distinguishable":
+        return f"not distinguishable ({abs(p['t']):.1f} standard errors, better in {p['a_wins']} of {p['n']})"
+    word = better if p["verdict"] == "a better" else worse
+    return f"{word}, larger than its noise ({abs(p['t']):.1f} standard errors, better in {p['a_wins']} of {p['n']})"
+
+
+for k, p in P_SWEEP.items():
+    N[f"say_{k}"] = say(p)
+N["size_list_chronos"] = ", ".join(f"{SPEC[c].size} {mae_all[c]:.3f}" for c in SIZE_COLS["Chronos-3"])
+N["size_list_timestral"] = ", ".join(f"{SPEC[c].size} {mae_all[c]:.3f}" for c in SIZE_COLS["Timestral"])
+N["ctx_list_chronos"] = ", ".join(f"T = {SPEC[c].ctx}: {mae_all[c]:.3f}" for c in CTX_COLS["Chronos-3 large"])
+N["ctx_list_timestral"] = ", ".join(f"T = {SPEC[c].ctx}: {mae_all[c]:.3f}" for c in CTX_COLS["Timestral-209M"])
+```
+
+```{python}
+#| label: fig-sweeps
+#| fig-cap: "Left: MAE over the 10 windows against the number of parameters (log axis, measured from the loaded weights) for the Chronos-3 and Timestral sizes at T = 2048. Right: MAE against the context length (log axis) for Chronos-3 large and Timestral-209M. The dotted lines are ARIMA (chapter 05) and ETS (chapter 04) on the same windows. Look at whether the curves fall, and by how much compared with the gap to the dotted lines."
+from plotly.subplots import make_subplots
+
+runs_cv10_all = tracking.latest_runs(CV10)
+
+
+def ref_metric(runs, ref, metric):
+    r = runs.filter((pl.col("chapter") == ref[0]) & (pl.col("iteration") == ref[1]))
+    return float(r[metric][0]) if r.height and metric in r.columns and r[metric][0] is not None else np.nan
+
+
+fig = make_subplots(rows=1, cols=2, subplot_titles=("model size", "context length"), horizontal_spacing=0.12)
+for fam, cols in SIZE_COLS.items():
+    fig.add_scatter(x=[NPARAMS[SPEC[c].key] for c in cols], y=[mae_all[c] for c in cols], mode="lines+markers",
+                    text=[SPEC[c].size for c in cols], name=fam, row=1, col=1)
+for fam, cols in CTX_COLS.items():
+    fig.add_scatter(x=[SPEC[c].ctx for c in cols], y=[mae_all[c] for c in cols], mode="lines+markers", name=fam,
+                    row=1, col=2)
+for ref, name in ((ARIMA_REF, "ARIMA"), (ETS_REF, "ETS")):
+    v = ref_metric(runs_cv10_all, ref, "mae")
+    if np.isfinite(v):
+        for col in (1, 2):
+            fig.add_hline(y=v, line=dict(dash="dot", color="grey"), annotation_text=name if col == 1 else None, row=1, col=col)
+fig.update_xaxes(type="log", title_text="parameters", row=1, col=1)
+fig.update_xaxes(type="log", title_text="context length T (half hours)", row=1, col=2)
+fig.update_yaxes(title_text="MAE (kWh per half hour)", row=1, col=1)
+fig.update_layout(height=380, margin=dict(l=40, r=10, t=40, b=40))
+fig
+```
+
+- **Size.** Chronos-3 MAE by size: `{python} N['size_list_chronos']`. Large against tiny, per window: `{python} N['say_chronos_size']` (lower means large is better). Timestral: `{python} N['size_list_timestral']`; 209M against 28M: `{python} N['say_timestral_size']`.
+- **Context.** Chronos-3 large: `{python} N['ctx_list_chronos']`. T = 8192 against 2048: `{python} N['say_chronos_ctx_long']`; T = 512 against 2048: `{python} N['say_chronos_ctx_short']`. Timestral-209M: `{python} N['ctx_list_timestral']`; 8192 against 2048: `{python} N['say_timestral_ctx_long']`; 512 against 2048: `{python} N['say_timestral_ctx_short']`.
+- These are point-accuracy comparisons on one household and 10 days; a "not distinguishable" verdict means the sweep cannot rank the settings on this evidence, not that the setting is irrelevant in general.
+
+## Results
+
+All tables below are read back from MLflow. References: the weekly and daily seasonal naive (chapter 03), the best ETS (chapter 04, `v4-ana-s48`) and the best ARIMA (chapter 05, `v4-sarima-200-011-s48`), and the run with the lowest 80% Winkler score in each of chapters 17, 18 and 24 (chosen on these same windows, which flatters them). On the panel, the local ETS(A,N,A) and weekly seasonal naive of chapter 15 and the best global network of chapter 23 (by MAE, also chosen on the same day). The `london_in_training` column repeats the contamination status of each foundation model: **every comparison with the book's models carries it.**
+
+```{python}
+#| label: results
+REF_FIXED = [("03-baselines", "v2-weekly-s336"), ("03-baselines", "v1-daily-s48"), ETS_REF, ARIMA_REF]
+COLS_RES = ["chapter", "model", "iteration", "mae", "rmse", "mase", "coverage_80", "coverage_95", "winkler_80",
+            "winkler_95", "fit_seconds"]
+
+
+def best_of(runs, prefix, metric):
+    """(chapter, iteration) of the best run, by ``metric``, among chapters starting with ``prefix``."""
+    if metric not in runs.columns:
+        return None
+    sub = runs.filter(pl.col("chapter").str.starts_with(prefix) & pl.col(metric).fill_nan(None).is_not_null())
+    if sub.is_empty():
+        return None
+    row = sub.sort(metric).row(0, named=True)
+    return row["chapter"], row["iteration"]
+
+
+REF_INT = {k: best_of(runs_cv10_all, p, "winkler_80") for k, p in (("ch17", "17-"), ("ch18", "18-"), ("ch24", "24-"))}
+runs_panel_all = tracking.latest_runs(PANEL)
+REF_PANEL = [("15-local-forecasting", "v1-ana-s48"), ("15-local-forecasting", "v2-weekly-s336")]
+REF_CH23 = best_of(runs_panel_all, "23-", "mae")
+IT_COL = {s.iteration: s.col for s in SPECS}
+
+
+def results(protocol, refs):
+    runs = tracking.latest_runs(protocol)
+    for c in COLS_RES:
+        if c not in runs.columns:
+            runs = runs.with_columns(pl.lit(None, dtype=pl.Float64).alias(c))
+    ref = pl.any_horizontal([(pl.col("chapter") == ch) & (pl.col("iteration") == it) for ch, it in refs])
+    out = runs.filter((pl.col("chapter") == CHAPTER) | ref).select(COLS_RES).to_pandas()
+    out["london_in_training"] = [CONTAM[m][0] if ch == CHAPTER else "not pretrained"
+                                 for ch, m in zip(out["chapter"], out["model"])]
+    out["q95"] = [Q95[m] if ch == CHAPTER else "native" for ch, m in zip(out["chapter"], out["model"])]
+    return out.sort_values("mae").reset_index(drop=True)
+
+
+REFS_SINGLE = REF_FIXED + [r for r in REF_INT.values() if r is not None]
+REFS_PANEL = REF_PANEL + ([REF_CH23] if REF_CH23 is not None else [])
+res_cv10, res_single, res_panel = results(CV10, REFS_SINGLE), results(SINGLE, REFS_SINGLE), results(PANEL, REFS_PANEL)
+SHOW = ["chapter", "model", "iteration", "london_in_training", "mae", "rmse", "mase", "coverage_80", "winkler_80",
+        "coverage_95", "winkler_95", "q95", "fit_seconds"]
+N["missing_refs"] = ", ".join(k for k, v in REF_INT.items() if v is None) or "none"
+N["ch23_txt"] = (f"the best chapter 23 run ({REF_CH23[0]} {REF_CH23[1]})" if REF_CH23 is not None
+                 else "no chapter 23 run (none logged when this chapter was rendered)")
+```
+
+```{python}
+#| label: tbl-results-cv10
+#| tbl-cap: "Foundation models (zero-shot) and reference models over 10 daily windows (single-h48-cv10), sorted by MAE. london_in_training: whether the model's documented training sources contain the London smart meter data. q95: how the 95% bounds were obtained (extrapolated bounds are not the model's own). fit_seconds: zero-shot cross-validation time for the foundation models (no training), fitting plus forecasting for the others."
+#| output: asis
+print(md(res_cv10[SHOW], index=False, floatfmt=".3f"))
+```
+
+```{python}
+#| label: tbl-results-single
+#| tbl-cap: "The same models on the single test day (single-h48), sorted by MAE. One day is 48 correlated points: use the 10-window table for conclusions."
+#| output: asis
+print(md(res_single[SHOW], index=False, floatfmt=".3f"))
+```
+
+```{python}
+#| label: tbl-results-panel
+#| tbl-cap: "Foundation models and the panel references on the 34 households of block 7 (block7-h48, one test day per household), sorted by MAE. Metrics are means over households. Chapter 23's networks have no intervals."
+#| output: asis
+print(md(res_panel[SHOW], index=False, floatfmt=".3f"))
+```
+
+- Reference runs missing from the tables because their chapter had no logged run (keys of chapters 17, 18, 24): `{python} N['missing_refs']`. On the panel the table includes `{python} N['ch23_txt']`.
+
+### Is the gap larger than its noise?
+
+For the household, every main foundation model is compared window by window (10 windows) with ARIMA and ETS on MAE, and with ARIMA's model-based intervals and the best interval run of chapters 17, 18 and 24 on the per-window 80% Winkler score. For the panel, the comparisons are household by household (34 households) on MAE against the local ETS of chapter 15 and the global network of chapter 23, and on the 80% Winkler score against the local ETS. The Winkler score per unit uses the formula of chapter 17; an assert checks that it reproduces the logged metric.
+
+```{python}
+#| label: noise
+def unit_winkler(frame, col, by, lv=80):
+    a = 1 - lv / 100
+    lo, hi, y = pl.col(f"{col}-lo-{lv}"), pl.col(f"{col}-hi-{lv}"), pl.col("y")
+    s = (hi - lo) + (2 / a) * (lo - y).clip(lower_bound=0) + (2 / a) * (y - hi).clip(lower_bound=0)
+    other = "unique_id" if by == "cutoff" else "cutoff"
+    return frame.group_by(by, other).agg(s.mean().alias("w")).group_by(by).agg(pl.col("w").mean())
+
+
+def paired_winkler(fa, ca, fb, cb, by):
+    j = unit_winkler(fa, ca, by).join(unit_winkler(fb, cb, by), on=by, suffix="_b")
+    d = (j["w"] - j["w_b"]).to_numpy()
+    se = d.std(ddof=1) / np.sqrt(len(d))
+    t = d.mean() / se if se > 0 else np.nan
+    verdict = "not distinguishable" if not abs(t) >= 2 else ("a better" if t < 0 else "b better")
+    return dict(mean_diff=float(d.mean()), se=float(se), t=float(t), a_wins=int((d < 0).sum()), n=len(d), verdict=verdict)
+
+
+def logged_ref(ref, protocol):
+    f = logged(*ref, protocol=protocol) if ref is not None else None
+    return f
+
+
+chk = res_cv10[res_cv10.iteration == SPEC[N["best_main"]].iteration]
+assert abs(unit_winkler(cv10, N["best_main"], "cutoff")["w"].mean() - float(chk["winkler_80"].iloc[0])) < 1e-6
+
+REF_FC = {"ARIMA": logged_ref(ARIMA_REF, CV10), "ETS": logged_ref(ETS_REF, CV10)}
+REF_FC.update({k: logged_ref(v, CV10) for k, v in REF_INT.items() if v is not None})
+INT_REFS = [k for k in ("ARIMA", "ch17", "ch18", "ch24") if REF_FC.get(k) is not None
+            and {"y_hat-lo-80", "y_hat-hi-80"} <= set(REF_FC[k].columns)]
+noise, P = [], {}
+for c in MAIN:
+    for k in ("ARIMA", "ETS"):
+        if REF_FC.get(k) is not None:
+            P[("mae", c, k)] = paired_compare(cv10, REF_FC[k], c, "y_hat", by="cutoff")
+    for k in INT_REFS:
+        P[("w80", c, k)] = paired_winkler(cv10, c, REF_FC[k], "y_hat", by="cutoff")
+REF_NAME = {"ARIMA": f"ARIMA {ARIMA_REF[1]}", "ETS": f"ETS {ETS_REF[1]}",
+            **{k: f"{v[0]} {v[1]}" for k, v in REF_INT.items() if v is not None}}
+noise = pd.DataFrame([{"foundation model": LABEL[c], "reference": REF_NAME[k], "metric": m, **v}
+                      for (m, c, k), v in P.items()])
+```
+
+```{python}
+#| label: tbl-noise-cv10
+#| tbl-cap: "Paired checks over the 10 windows (single-h48-cv10). mean_diff is the foundation model minus the reference, per window (MAE or 80% Winkler score; negative favours the foundation model), se its standard error, t = mean_diff / se, a_wins the windows where the foundation model is better. Verdict: |t| >= 2, else not distinguishable. Contamination: Chronos-3 and TiRex-2 list the London data, TimesFM 3.0 likely, Timestral and t0-gamma unknown."
+#| output: asis
+print(noise.to_markdown(index=False, floatfmt=".4f"))
+```
+
+```{python}
+#| label: noise-panel
+cvp = CV[PANEL]
+REF_FC_P = {"ETS15": logged_ref(REF_PANEL[0], PANEL), "SN15": logged_ref(REF_PANEL[1], PANEL),
+            "CH23": logged_ref(REF_CH23, PANEL)}
+REF_NAME_P = {"ETS15": f"ETS {REF_PANEL[0][1]} (ch. 15)", "SN15": f"SeasonalNaive {REF_PANEL[1][1]} (ch. 15)",
+              "CH23": f"{REF_CH23[0]} {REF_CH23[1]}" if REF_CH23 is not None else "-"}
+PP = {}
+for c in MAIN:
+    for k in ("ETS15", "CH23"):
+        if REF_FC_P.get(k) is not None:
+            PP[("mae", c, k)] = paired_compare(cvp, REF_FC_P[k], c, "y_hat", by="unique_id")
+    if REF_FC_P.get("ETS15") is not None and "y_hat-lo-80" in REF_FC_P["ETS15"].columns:
+        PP[("w80", c, "ETS15")] = paired_winkler(cvp, c, REF_FC_P["ETS15"], "y_hat", by="unique_id")
+assert all(v["n"] == N["n_hh"] for v in PP.values())
+noise_p = pd.DataFrame([{"foundation model": LABEL[c], "reference": REF_NAME_P[k], "metric": m, **v}
+                        for (m, c, k), v in PP.items()])
+```
+
+```{python}
+#| label: tbl-noise-panel
+#| tbl-cap: "Paired checks over the 34 households (block7-h48, one test day). mean_diff is the foundation model minus the reference, per household (MAE or 80% Winkler score; negative favours the foundation model), a_wins the households where the foundation model is better. Verdict: |t| >= 2. Contamination as in the previous table."
+#| output: asis
+print(noise_p.to_markdown(index=False, floatfmt=".4f"))
+```
+
+### Inference cost
+
+```{python}
+#| label: tbl-cost
+#| tbl-cap: "Cost of each variant on CPU (two threads, float32): parameters counted from the loaded weights, seconds to load the checkpoint and run one warm-up forecast, model seconds per forecast window for one household (mean over the 11 windows of single-h48 and single-h48-cv10), and for all 34 households at once (block7-h48)."
+#| output: asis
+cost = pd.DataFrame([
+    dict(variant=LABEL[s.col], parameters_M=NPARAMS[s.key] / 1e6, context=s.ctx, load_s=LOAD_S[s.key],
+         s_per_window=(PRED_S[(s.col, SINGLE)] + PRED_S[(s.col, CV10)]) / 11, s_panel_34=PRED_S[(s.col, PANEL)])
+    for s in SPECS
+])
+print(md(cost, index=False, floatfmt=".3f"))
+COST = cost.set_index("variant")
+```
+
+```{python}
+#| label: numbers
+def row_of(df, chapter, iteration):
+    r = df[(df.chapter == chapter) & (df.iteration == iteration)]
+    return r.iloc[0] if len(r) else None
+
+
+mine_cv10 = res_cv10[res_cv10.chapter == CHAPTER]
+main_cv10 = mine_cv10[mine_cv10.iteration.isin([SPEC[c].iteration for c in MAIN])]
+arima, ets = row_of(res_cv10, *ARIMA_REF), row_of(res_cv10, *ETS_REF)
+sn = row_of(res_cv10, "03-baselines", "v2-weekly-s336")
+N["arima_mae"], N["ets_mae"] = float(arima["mae"]), float(ets["mae"])
+N["sn_mae"] = float(sn["mae"]) if sn is not None else np.nan
+N["arima_w80"] = float(arima["winkler_80"])
+bm = main_cv10.loc[main_cv10["mae"].idxmin()]
+bw = main_cv10.loc[main_cv10["winkler_80"].idxmin()]
+N["bm_col"], N["bw_col"] = IT_COL[bm["iteration"]], IT_COL[bw["iteration"]]
+N["bm_label"], N["bw_label"] = LABEL[N["bm_col"]], LABEL[N["bw_col"]]
+N["bm_mae"], N["bw_w80"], N["bw_cov80"] = float(bm["mae"]), float(bw["winkler_80"]), float(bw["coverage_80"])
+N["bm_contam"], N["bw_contam"] = contam(N["bm_col"]), contam(N["bw_col"])
+N["bm_vs_arima_pct"] = 100 * (N["bm_mae"] / N["arima_mae"] - 1)
+N["bm_dir"] = "lower" if N["bm_mae"] < N["arima_mae"] else "higher"
+N["n_beat_arima_mae"] = int((main_cv10["mae"] < N["arima_mae"]).sum())
+N["n_beat_sn_mae"] = int((main_cv10["mae"] < N["sn_mae"]).sum())
+N["beat_arima_txt"] = ", ".join(LABEL[IT_COL[i]] for i in main_cv10.loc[main_cv10["mae"] < N["arima_mae"], "iteration"]) or "none"
+N["say_bm_arima"] = say(P[("mae", N["bm_col"], "ARIMA")])
+N["say_bm_ets"] = say(P[("mae", N["bm_col"], "ETS")])
+N["n_sig_better_arima"] = sum(P[("mae", c, "ARIMA")]["verdict"] == "a better" for c in MAIN)
+N["n_sig_worse_arima"] = sum(P[("mae", c, "ARIMA")]["verdict"] == "b better" for c in MAIN)
+best_int = min(INT_REFS, key=lambda k: float(row_of(res_cv10, *(ARIMA_REF if k == "ARIMA" else REF_INT[k]))["winkler_80"]))
+N["best_int_name"] = REF_NAME[best_int]
+N["best_int_w80"] = float(row_of(res_cv10, *(ARIMA_REF if best_int == "ARIMA" else REF_INT[best_int]))["winkler_80"])
+N["say_bw_bestint"] = say(P[("w80", N["bw_col"], best_int)])
+N["say_bw_arima"] = say(P[("w80", N["bw_col"], "ARIMA")])
+N["bw_vs_int_pct"] = 100 * (N["bw_w80"] / N["best_int_w80"] - 1)
+N["n_beat_bestint_w80"] = int((main_cv10["winkler_80"] < N["best_int_w80"]).sum())
+# single day
+mine_single = res_single[res_single.chapter == CHAPTER]
+ms_main = mine_single[mine_single.iteration.isin([SPEC[c].iteration for c in MAIN])]
+N["s_best_label"] = LABEL[IT_COL[ms_main.loc[ms_main["mae"].idxmin(), "iteration"]]]
+N["s_same"] = "the same model" if N["s_best_label"] == N["bm_label"] else f"a different model ({N['s_best_label']})"
+N["s_arima_mae"] = float(row_of(res_single, *ARIMA_REF)["mae"])
+N["s_n_beat_arima"] = int((ms_main["mae"] < N["s_arima_mae"]).sum())
+# panel
+mine_p = res_panel[(res_panel.chapter == CHAPTER) & res_panel.iteration.isin([SPEC[c].iteration for c in MAIN])]
+bp = mine_p.loc[mine_p["mae"].idxmin()]
+N["bp_col"] = IT_COL[bp["iteration"]]
+N["bp_label"], N["bp_mae"], N["bp_mase"] = LABEL[N["bp_col"]], float(bp["mae"]), float(bp["mase"])
+N["bp_contam"] = contam(N["bp_col"])
+ets15 = row_of(res_panel, *REF_PANEL[0])
+N["ets15_mae"], N["ets15_mase"] = float(ets15["mae"]), float(ets15["mase"])
+N["say_bp_ets15"] = say(PP[("mae", N["bp_col"], "ETS15")])
+N["n_p_sig_better_ets"] = sum(PP[("mae", c, "ETS15")]["verdict"] == "a better" for c in MAIN)
+if REF_CH23 is not None and ("mae", N["bp_col"], "CH23") in PP:
+    ch23 = row_of(res_panel, *REF_CH23)
+    N["ch23_line"] = (f"Against {REF_NAME_P['CH23']} (MAE {float(ch23['mae']):.3f}) it is "
+                      f"{say(PP[('mae', N['bp_col'], 'CH23')])}.")
+else:
+    N["ch23_line"] = "Chapter 23 had no logged panel run, so the comparison with the global network is skipped."
+bpw = mine_p.loc[mine_p["winkler_80"].idxmin()]
+N["bpw_col"] = IT_COL[bpw["iteration"]]
+N["bpw_label"], N["bpw_w80"] = LABEL[N["bpw_col"]], float(bpw["winkler_80"])
+N["ets15_w80"] = float(ets15["winkler_80"])
+N["say_bpw_ets15"] = (say(PP[("w80", N["bpw_col"], "ETS15")]) if ("w80", N["bpw_col"], "ETS15") in PP
+                      else "not checked (no logged interval forecasts)")
+# cost
+N["cost_bm"] = float(COST.loc[N["bm_label"], "s_per_window"])
+N["cost_fast"] = COST["s_per_window"].idxmin()
+N["cost_fast_s"] = float(COST["s_per_window"].min())
+N["cost_slow"] = COST["s_per_window"].idxmax()
+N["cost_slow_s"] = float(COST["s_per_window"].max())
+N["arima_fit_s"] = float(arima["fit_seconds"]) / 10
+N["ets_fit_s"] = float(ets["fit_seconds"]) / 10
+N["n_listed_main"] = sum(CONTAM[SPEC[c].model][0] in ("listed", "likely") for c in MAIN)
+N["contam_order"] = "; ".join(f"{LABEL[IT_COL[i]]} {m:.3f} ({contam(IT_COL[i])})"
+                              for i, m in zip(main_cv10.sort_values("mae")["iteration"], main_cv10.sort_values("mae")["mae"]))
+N["size_ratio"] = NPARAMS["chronos-3-large"] / NPARAMS["chronos-3-tiny"]
+```
+
+### Reading the results
+
+- **Point accuracy on the household.** The most accurate foundation model over the 10 windows is `{python} N['bm_label']` (`{python} N['bm_contam']`), with MAE `{python} f"{N['bm_mae']:.3f}"`, `{python} f"{abs(N['bm_vs_arima_pct']):.0f}"`% `{python} N['bm_dir']` than ARIMA (`{python} f"{N['arima_mae']:.3f}"`). Per window it is `{python} N['say_bm_arima']` against ARIMA (lower means the foundation model is better), and `{python} N['say_bm_ets']` against ETS (`{python} f"{N['ets_mae']:.3f}"`). It was picked as the best of five on the same windows, which flatters it.
+- **The five main models, by MAE, with their contamination status:** `{python} N['contam_order']`. `{python} N['n_beat_arima_mae']` of them have a lower MAE than ARIMA (`{python} N['beat_arima_txt']`); by the paired check, `{python} N['n_sig_better_arima']` are better than ARIMA beyond the noise and `{python} N['n_sig_worse_arima']` are worse beyond it. `{python} N['n_beat_sn_mae']` of 5 beat the weekly seasonal naive (`{python} f"{N['sn_mae']:.3f}"`).
+- **Intervals on the household.** The lowest 80% Winkler score among the five is `{python} f"{N['bw_w80']:.3f}"` (`{python} N['bw_label']`, coverage `{python} f"{100 * N['bw_cov80']:.0f}"`%, `{python} N['bw_contam']`), `{python} f"{N['bw_vs_int_pct']:+.0f}"`% against the best interval method of the book on these windows, `{python} N['best_int_name']` (`{python} f"{N['best_int_w80']:.3f}"`): per window `{python} N['say_bw_bestint']`. Against ARIMA's model-based intervals (`{python} f"{N['arima_w80']:.3f}"`): `{python} N['say_bw_arima']`. `{python} N['n_beat_bestint_w80']` of the 5 have a lower 80% Winkler score than that best reference.
+- **Single day.** On `single-h48` the most accurate foundation model is `{python} N['s_same']`, and `{python} N['s_n_beat_arima']` of 5 beat ARIMA's MAE on that day (`{python} f"{N['s_arima_mae']:.3f}"`). One day is 48 correlated points; use the 10-window results.
+- **The panel.** Over the `{python} N['n_hh']` households the most accurate foundation model is `{python} N['bp_label']` (`{python} N['bp_contam']`), mean MAE `{python} f"{N['bp_mae']:.3f}"` and MASE `{python} f"{N['bp_mase']:.3f}"`, against `{python} f"{N['ets15_mae']:.3f}"` and `{python} f"{N['ets15_mase']:.3f}"` for the local ETS of chapter 15; household by household it is `{python} N['say_bp_ets15']` (lower means the foundation model is better). `{python} N['ch23_line']` `{python} N['n_p_sig_better_ets']` of the 5 main models beat the local ETS beyond the noise.
+- **Panel intervals.** Lowest 80% Winkler score: `{python} N['bpw_label']`, `{python} f"{N['bpw_w80']:.3f}"`, against `{python} f"{N['ets15_w80']:.3f}"` for the local ETS: `{python} N['say_bpw_ets15']`.
+- **Cost.** One forecast window costs between `{python} f"{N['cost_fast_s']:.2f}"` s (`{python} N['cost_fast']`) and `{python} f"{N['cost_slow_s']:.2f}"` s (`{python} N['cost_slow']`) of CPU time; the most accurate model takes `{python} f"{N['cost_bm']:.2f}"` s. ARIMA took `{python} f"{N['arima_fit_s']:.1f}"` s and ETS `{python} f"{N['ets_fit_s']:.1f}"` s per window to fit and forecast in chapters 04 and 05. A foundation model has no training cost for us, but its weights (up to several GB) must be downloaded and held in memory.
+- **What this does not show.** `{python} N['n_listed_main']` of the 5 main models list (or likely contain) the London data in their training sources, and for the other two the sources are unknown. A low error here is consistent with skill and with memory of these exact days; the zero-shot scores cannot tell them apart. Chapter 26 tests it.
+
+## Takeaways
+
+```{python}
+#| label: takeaway-text
+bm_p = P[("mae", N["bm_col"], "ARIMA")]
+if bm_p["verdict"] == "a better":
+    N["tk_point"] = (f"**The best zero-shot model beat the book's best point forecaster on this household.** "
+                     f"{N['bm_label']} has MAE {N['bm_mae']:.3f} against {N['arima_mae']:.3f} for ARIMA, lower in "
+                     f"{bm_p['a_wins']} of {bm_p['n']} windows ({abs(bm_p['t']):.1f} standard errors), without any "
+                     f"training on our data.")
+elif bm_p["verdict"] == "b better":
+    N["tk_point"] = (f"**Even the best zero-shot model is worse than the book's best fitted model on this household.** "
+                     f"{N['bm_label']} has MAE {N['bm_mae']:.3f} against {N['arima_mae']:.3f} for ARIMA, worse beyond "
+                     f"the noise ({abs(bm_p['t']):.1f} standard errors).")
+else:
+    N["tk_point"] = (f"**Zero-shot matches the book's best fitted point forecast on this household, without beating it "
+                     f"beyond the noise.** {N['bm_label']} has MAE {N['bm_mae']:.3f} against {N['arima_mae']:.3f} for "
+                     f"ARIMA; the per-window difference is {abs(bm_p['t']):.1f} standard errors (better in "
+                     f"{bm_p['a_wins']} of {bm_p['n']} windows).")
+N["tk_point"] += f" Contamination caveat: {N['bm_contam']}."
+bw_p = P[("w80", N["bw_col"], best_int)]
+N["tk_int"] = (f"**Intervals without fitting:** the best zero-shot 80% Winkler score, {N['bw_w80']:.3f} "
+               f"({N['bw_label']}, coverage {100 * N['bw_cov80']:.0f}%), is "
+               + ("lower than" if bw_p["verdict"] == "a better" else "higher than" if bw_p["verdict"] == "b better"
+                  else "not distinguishable from")
+               + f" the best interval method of chapters 17, 18 and 24 ({N['best_int_name']}, {N['best_int_w80']:.3f}; "
+               f"{abs(bw_p['t']):.1f} standard errors). That reference was itself chosen on these windows. Contamination "
+               f"caveat for {N['bw_label']}: {N['bw_contam']}. Over the five models the coverage verdicts at both levels were "
+               f"within two standard errors for: {N['calibrated_txt']}.")
+pp = PP[("mae", N["bp_col"], "ETS15")]
+N["tk_panel"] = (f"**Across {N['n_hh']} households** the best zero-shot model, {N['bp_label']} ("
+                 f"{N['bp_contam']}), has mean MASE {N['bp_mase']:.3f} against {N['ets15_mase']:.3f} for a local ETS "
+                 f"fitted per household, "
+                 + ("better" if pp["verdict"] == "a better" else "worse" if pp["verdict"] == "b better"
+                    else "not distinguishable")
+                 + f" household by household ({pp['a_wins']} of {pp['n']} households favour it, "
+                 f"{abs(pp['t']):.1f} standard errors). One test day per household: treat it as weak evidence.")
+sz, cx = P_SWEEP["chronos_size"], P_SWEEP["chronos_ctx_long"]
+sz_t, cx_t = P_SWEEP["timestral_size"], P_SWEEP["timestral_ctx_long"]
+n_help = sum(p["verdict"] == "a better" for p in (sz, cx, sz_t, cx_t))
+N["tk_sweep"] = (f"**Model size and context length:** {n_help} of the 4 'bigger or longer' comparisons improved the "
+                 f"10-window MAE beyond the noise. Chronos-3 large against tiny ({N['size_ratio']:.0f} times the "
+                 f"parameters): {say(sz)}; Timestral 209M against 28M: {say(sz_t)}. Context 8,192 against 2,048: "
+                 f"{say(cx)} for Chronos-3 large, {say(cx_t)} for Timestral-209M. Vendor scaling curves average over "
+                 f"many datasets; check the size you can afford on your own data.")
+if bm_p["verdict"] == "b better":
+    _use = ("on this household even the best one was less accurate than a seasonal ARIMA fitted per window, so it is "
+            "not a substitute for a fitted seasonal model here")
+else:
+    _use = ("a foundation model is a reasonable starting point when you need forecasts with intervals for many series "
+            "quickly and without a training pipeline")
+N["tk_practice"] = (f"**In practice:** {_use}. It cost {N['cost_fast_s']:.2f} to {N['cost_slow_s']:.2f} s of CPU time "
+                    f"per series and day here, with no training. Before adopting one, check on your own backtest, with a "
+                    f"paired noise check against a seasonal ETS or ARIMA: accuracy, calibration, and the licence "
+                    f"(TimesFM 3.0 is non-commercial; Timestral restricts large companies).")
+N["tk_contam"] = (f"**Do not read these scores as pure skill.** Chronos-3 and TiRex-2 list training sources that contain "
+                  f"these households up to February 2014, TimesFM 3.0 likely does, and Timestral's and t0-gamma's "
+                  f"sources are unknown. Nothing here shows what the models learned rather than recalled; chapter 26 "
+                  f"probes it.")
+```
+
+- `{python} N['tk_point']`
+- `{python} N['tk_int']`
+- `{python} N['tk_panel']`
+- `{python} N['tk_sweep']`
+- `{python} N['tk_practice']`
+- `{python} N['tk_contam']`
+
+## Exercises
+
+1. Re-run the main comparison with Chronos-3 `cross_learning=True` on the panel, so the 34 households in a batch inform each other. Does the mean MASE change beyond the household-level noise?
+2. Replace our normal-shape extrapolation of the 95% bounds of TimesFM 3.0 and TiRex-2 by a split conformal correction (chapter 18) fitted on earlier windows. Which gives coverage closer to 95%?
+3. Switch off the post-processing of one model (for example `symmetric_averaging=False` for Timestral or Chronos-3). How much of the accuracy comes from the network and how much from the averaging?
+4. Feed the model a context that ends one week earlier than the forecast origin (a gap of 336 half hours). How fast does accuracy decay, and does it decay faster than for ETS?
+5. Score the 21-level quantile forecasts of t0-gamma with a CRPS approximation (twice the mean pinball loss over its levels) and rank the five models by it. Does the ranking agree with the Winkler score?
+
+## Further reading
+
+- Ansari et al. (2024), [Chronos: Learning the language of time series](https://openreview.net/forum?id=gerNCVqqtR), *TMLR*: value binning, TSMixup and KernelSynth. Ansari et al. (2025), [Chronos-2: From univariate to universal forecasting](https://arxiv.org/abs/2510.15821).
+- Das, Kong, Sen & Zhou (2024), [A decoder-only foundation model for time-series forecasting](https://arxiv.org/abs/2310.10688), *ICML* (TimesFM).
+- Nie, Nguyen, Sinthong & Kalagnanam (2023), [A time series is worth 64 words: long-term forecasting with transformers](https://arxiv.org/abs/2211.14730), *ICLR* (patching).
+- Kim et al. (2022), [Reversible instance normalization for accurate time-series forecasting against distribution shift](https://openreview.net/forum?id=cGDAkQo1C0p), *ICLR* (RevIN).
+- Podest et al. (2026), [TiRex-2: Generalizing TiRex to multivariate data and streaming](https://arxiv.org/abs/2607.01204); Meyer et al. (2026), [t0: A time-series foundation model for forecasting with context](https://arxiv.org/abs/2609.24559); [Timestral announcement](https://mistral.ai/news/timestral).
+- Aksu et al. (2024), [GIFT-Eval: A benchmark for general time series forecasting model evaluation](https://arxiv.org/abs/2410.10393), and the [GIFT-Eval leaderboard](https://huggingface.co/spaces/Salesforce/GIFT-Eval); [fev-bench](https://huggingface.co/spaces/autogluon/fev-bench).
+- Godahewa et al. (2021), [Monash time series forecasting archive](https://arxiv.org/abs/2105.06643): the archive that carries the London smart meter data into several pretraining corpora.

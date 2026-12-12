@@ -1,0 +1,960 @@
+---
+title: "Foundation models in practice"
+---
+
+## Why this chapter
+
+- Chapter 25 ran the shortlisted foundation models zero-shot on the book's protocols and compared them with every earlier model. This chapter does not repeat that comparison. It asks the questions that come **after** a first zero-shot score:
+  1. **Covariates.** Several models accept known-future inputs. Do temperature and a calendar flag help? Chapter 06 found that temperature did not help a linear regression on this household.
+  2. **Fine-tuning.** Can a few minutes of training on our own households make a small model better than its zero-shot self, or than a larger zero-shot model?
+  3. **Contamination.** Several of these models list the London smart meter data in their training corpus, including **our test days**. How much of a good zero-shot score could be memory rather than skill, and what evidence can we collect without new data?
+  4. **Practice.** What do these models cost on a laptop, what do their licences allow, and when is a seasonal ETS or ARIMA enough?
+- The contamination study is the centre of the chapter. Every results table carries, for each foundation model, what its published training data says about the London data.
+
+```{python}
+#| label: setup
+import math
+import os
+import tempfile
+import time
+import warnings
+
+import numpy as np
+import pandas as pd
+import plotly.graph_objects as go
+import polars as pl
+import torch
+import transformers
+from statsforecast import StatsForecast
+from statsforecast.models import AutoETS, SeasonalNaive
+from statsmodels.stats.diagnostic import acorr_ljungbox
+
+from tsf import config, tracking
+from tsf.data import load_panel, load_series
+from tsf.evaluation import metrics_dict, paired_compare, score, score_wide
+from tsf.foundation import cutoffs_for, quantile_levels, zero_shot_cv
+from tsf.plotting import setup_plotly
+
+warnings.filterwarnings("ignore")
+transformers.logging.set_verbosity_error()
+setup_plotly()
+torch.set_num_threads(config.TORCH_THREADS)
+CHAPTER = "26-foundation-models-in-practice"
+LOG = True  # log the runs that appear in the results tables
+CV10, SINGLE, PANEL = "single-h48-cv10", "single-h48", "block7-h48"
+H = config.H
+CTX = 2048  # context length (half hours, about six weeks) given to every model, see Implementation
+QS = quantile_levels(config.LEVELS)  # 0.025, 0.1, 0.5, 0.9, 0.975
+KEYS = ["unique_id", "ds", "cutoff"]
+DEVICE = "cpu"
+
+
+class Numbers(dict):
+    """Numbers quoted in the text. A missing key gives NaN, so a text line never crashes the render."""
+
+    def __missing__(self, key):
+        return float("nan")
+
+
+N = Numbers()
+
+
+def md(df, **kw):
+    """Markdown table with NaN shown as a dash (tabulate only treats None as missing)."""
+    df = df.to_pandas() if isinstance(df, pl.DataFrame) else df
+    return df.astype(object).where(df.notna(), None).to_markdown(missingval="-", **kw)
+
+
+def verdict(pc, a="the first", b="the second"):
+    """Plain-language verdict of tsf.evaluation.paired_compare."""
+    if pc["verdict"] == "a better":
+        return f"{a} is better by more than two standard errors"
+    if pc["verdict"] == "b better":
+        return f"{b} is better by more than two standard errors"
+    return "not distinguishable on this evidence"
+```
+
+## Intuition
+
+- **Covariates in a pretrained model.** A zero-shot model has never seen our household, so it cannot have learned "this house uses more when it is cold". It can still **read** the relation from the context: if the last six weeks show higher use on cold evenings, and the covariate row says tomorrow evening is cold, the model can carry the pattern forward. Whether it does is an empirical question, and with six weeks of context the relation it can see is short.
+- **Fine-tuning** is the opposite trade. Instead of reading our data at forecast time, the model's weights are nudged towards it with a few hundred gradient steps. It can learn household-specific habits, and it can also forget useful general knowledge or overfit.
+- **Contamination** is the forecasting version of seeing the exam questions. If the model was trained on the very readings we score it on, it can "forecast" a spike because it remembers it. A memorising model does best exactly where a forecaster cannot: on the part of tomorrow that the past does not explain.
+- The analogy for the probes: a student who scores well on an exam that leaked could be good or could have memorised. Two checks help without a new exam: do they also get the trick questions right (probe 1, the unpredictable part), and do they do as well on new questions built from the same material (probe 2, aggregates that no corpus contains)?
+
+## The model in depth
+
+### Known-future covariates
+
+All four models used here take covariates as **extra rows** next to the target, over the context and the horizon. Write the target context as $y_{1:T}$ and a covariate as $x_{1:T+h}$, where $T$ is the context length and $h$ the horizon. The model outputs quantiles
+
+$$\hat q_{\tau, T+k} = f_\theta\big(y_{1:T},\, x_{1:T+h}\big)_{\tau,k}, \qquad k = 1,\dots,h,$$
+
+- $f_\theta$ is the pretrained network with fixed weights $\theta$, $\tau$ a quantile level and $\hat q_{\tau,T+k}$ the forecast of that quantile $k$ steps ahead.
+- Nothing is estimated on our data. The model attends from the target to the covariate rows (Chronos-3 and t0 with "group" or "variate" attention layers, Timestral and TiRex-2 with covariate rows that the target reads but that never read the target).
+- A covariate helps only if the context shows how the target moves with it, and if that relation still holds over the horizon.
+
+We use two covariates:
+
+- $x^{\text{off}}_t \in \{0,1\}$: 1 on Saturdays, Sundays and bank holidays. It is known in advance.
+- $x^{\text{temp}}_t$: the hourly temperature in London (°C), the same value for both half hours of an hour. **We use the observed temperature over the horizon**, as chapter 06 did. In real use it would be a weather forecast, so any gain here is an **upper bound**.
+
+### Fine-tuning
+
+Fine-tuning continues training the pretrained weights on our series with the model's own loss. Chronos-2 is trained with the quantile (pinball) loss
+
+$$\mathcal{L}(\theta) = \frac{1}{|\mathcal{B}|}\sum_{(i,t)\in\mathcal{B}} \sum_{\tau \in \mathcal{T}} \sum_{k=1}^{h} \rho_\tau\big(y_{i,t+k} - \hat q_{\tau,i,t+k}(\theta)\big), \qquad \rho_\tau(u) = u\,\big(\tau - \mathbb{1}[u<0]\big),$$
+
+- $\mathcal{B}$ is a mini-batch of (household $i$, forecast origin $t$) pairs drawn at random from the training data, $\mathcal{T}$ the model's quantile levels, $\hat q_{\tau,i,t+k}(\theta)$ the forecast with weights $\theta$, and $\mathbb{1}[\cdot]$ the indicator function.
+- $\rho_\tau$ penalises under-forecasts with weight $\tau$ and over-forecasts with weight $1-\tau$; at $\tau = 0.5$ it is half the absolute error.
+- Gradient steps update all weights ("full" fine-tuning) with learning rate $\eta$. With a small $\eta$ and few steps the model stays close to the pretrained weights.
+
+### Contamination: skill on the unpredictable part
+
+Split each half hour on a test day into a **typical profile** and a **deviation**:
+
+$$y_t = p_t + d_t, \qquad \hat y_t = p_t + \hat d_t,$$
+
+- $p_t$ is the household's mean use at the same weekday and half hour over the 8 weeks **before the forecast origin** (training data only), $d_t = y_t - p_t$ the actual deviation, and $\hat d_t = \hat y_t - p_t$ the deviation the model forecasts.
+- The profile is what any model can learn from the past. The deviation is what makes a day different: a late dinner, a guest, a holiday at home. Much of it cannot be predicted from history.
+- Two measures:
+  - **Deviation correlation** $r = \operatorname{corr}(d_t, \hat d_t)$ over the test half hours: does the model move in the right direction when the day departs from its profile?
+  - **Skill over the profile** $S = 1 - \text{MAE}(\hat y)/\text{MAE}(p)$. Note that $|d_t - \hat d_t| = |y_t - \hat y_t|$, so the MAE of the deviation forecast **is** the ordinary MAE. $S$ expresses it relative to the forecast "tomorrow is a typical day".
+- A model that remembers the test days could score a high $r$ for the wrong reason: it would anticipate deviations that nothing in the past signals. Honest models also earn some $r$, because deviations persist (a cold week, a house guest who stays several days). So the probe compares models: **a foundation model trained on the data that beats every non-foundation model on $r$ by a wide, consistent margin is a warning sign.** It is evidence, not proof, because a better model also forecasts deviations better.
+
+### Contamination: series that no corpus contains
+
+Sums of households, $Y^{(G)}_t = \sum_{i \in G} y_{i,t}$ for a group $G$, are new series. No public corpus lists them. If a foundation model's advantage over ETS comes from memory, it should shrink from single households (seen) to aggregates (unseen). Write the per-series ratio
+
+$$R_{m,s} = \frac{\text{MAE}_{m,s}}{\text{MAE}_{\text{ETS},s}},$$
+
+the MAE of model $m$ on series $s$ over the 10 test days divided by the MAE of ETS on the same series and days. $R < 1$ means the model beats ETS. We compare the mean of $\log R$ over households with the mean over aggregates.
+
+- Assumption: memorising individual households does not help forecast their sum. A model would have to add remembered values across series it reads one at a time (we forecast every series on its own).
+- Caveat: aggregates are smoother, so ETS may also do relatively better or worse on them for honest reasons. The probe is again evidence, not proof.
+
+## Assumptions and failure modes
+
+- **Covariates must be known in the future and must have a visible relation in the context.** Six weeks of winter data show a narrow temperature range; the model cannot extrapolate a relation it does not see.
+- **The observed temperature flatters the covariate runs** (perfect weather forecast). A real system gets a noisier input.
+- **Fine-tuning can overfit or forget.** With 34 households and a few hundred steps there is no validation set here; we fix the steps and learning rate before looking at any test score and say so.
+- **Fine-tuning data must end before the first test day.** We fine-tune on data up to the first cutoff of `single-h48-cv10`. That is also before the `block7-h48` test day, so neither protocol leaks.
+- **Contamination cannot be ruled in or out from scores alone.** Both probes compare patterns that memory would create with patterns that skill also creates. Only data recorded after the training cutoff settles the question (see the end of the contamination section).
+- **Training-data statements are vendor claims.** We quote model cards, papers and dataset listings; we did not inspect the training sets.
+
+## Implementation
+
+- Packages (latest releases, read from their own docstrings): [`chronos-forecasting`](https://github.com/amazon-science/chronos-forecasting) 3.0.0 for Chronos-3 and Chronos-2, [`timestral`](https://github.com/mistralai/timestral) 1.0.0, [`tfc-t0`](https://github.com/theforecastingcompany/tfc-t0) 0.6.1 for t0-gamma, [`tirex-2`](https://github.com/NX-AI/tirex-2) 0.5.0. TimesFM 3.0 is covered in chapter 25; its covariate support needs JAX and CUDA, so it is not used here.
+- **One size per model, chosen for CPU:** Chronos-3-small (156M parameters, which the Chronos README recommends for CPUs with many cores), Timestral-209M, t0-gamma (about 256M, the only size), TiRex-2 (38M active in univariate mode). Chapter 25 compares sizes.
+- **Context length 2,048 half hours for every model** (about six weeks). It is TiRex-2's configured context length and keeps the comparison and the cost even. The models accept far longer contexts (Chronos-3 and Timestral up to 32,768); a longer context is an exercise.
+- `tsf.foundation.zero_shot_cv` runs each model over the protocol's cutoffs and returns the book's cross-validation frame: the median is the point forecast, the 80% and 95% intervals use the 0.1/0.9 and 0.025/0.975 quantiles.
+- What each library does automatically, and the settings we pass:
+  - **Chronos-3 / Chronos-2** (`predict_quantiles`): averages each forecast with the negated forecast of the negated series (`symmetric_averaging`, on by default in Chronos-3), clips at zero for non-negative series, interpolates quantile levels it was not trained on. `cross_learning` makes series in a batch share information; it defaults to `True` in Chronos-3 and `False` in Chronos-2. **We set it to `False` everywhere**, so each series is forecast on its own (essential for probe 2, where a household and an aggregate containing it could otherwise sit in the same batch). Covariates go in as `past_covariates` and `future_covariates` dictionaries.
+  - **Timestral** (`TimestralForecaster.forecast`): symmetric averaging and clipping on by default; known-future covariates as an array of shape (series, covariates, context + horizon); rows that are all 0 or 1 are treated as indicators. It returns 21 fixed quantile levels (0.01, 0.05, 0.1, ..., 0.99); we **interpolate linearly** between 0.01 and 0.05 for the 0.025 level and between 0.95 and 0.99 for 0.975.
+  - **t0-gamma** (`T0Forecaster.predict`): we pass the four settings its card recommends (`trim_leading_missing`, `symmetric_averaging`, `clip_nonnegative`, `snap_integers`; all off by default). Covariates as `future_covariates` of shape (series, covariates, context + horizon). It ignores a covariate that is constant over the context.
+  - **TiRex-2** (`forecast`): returns 9 quantiles (0.1 to 0.9) only, so it has an 80% interval but no 95% interval. We score it as a **point forecast** and log no intervals for it. Covariates as `future_covariates` of shape (covariates, context + horizon) per series.
+  - Fine-tuning: [`Chronos2Pipeline.fit`](https://github.com/amazon-science/chronos-forecasting) wraps the Hugging Face `Trainer`, samples random windows from the training series, and returns a new pipeline. Chronos-3 raises `NotImplementedError("Fine-tuning Chronos-3 is not supported")`, so we fine-tune **Chronos-2-small** (28M parameters).
+- All runs on CPU with `torch.set_num_threads(config.TORCH_THREADS)`; the device is stored in each run's parameters. The practical guidance section also times Apple MPS.
+
+```{python}
+#| label: models
+from chronos import BaseChronosPipeline
+from t0 import T0Forecaster
+from timestral import TimestralForecaster
+from tirex2 import TimeseriesType
+from tirex2 import load_model as load_tirex
+
+MODELS = {  # display name: (library, Hugging Face repo)
+    "Chronos-3-small": ("chronos", "amazon/chronos-3-small"),
+    "Timestral-209M": ("timestral", "mistralai/Timestral-209M"),
+    "t0-gamma": ("t0", "theforecastingcompany/t0-gamma"),
+    "TiRex-2": ("tirex", "NX-AI/TiRex-2"),
+    "Chronos-2-small": ("chronos", "autogluon/chronos-2-small"),
+}
+TIREX_LEVELS = [round(0.1 * k, 1) for k in range(1, 10)]  # the 9 quantiles TiRex-2 returns
+
+
+def load(name, device=DEVICE):
+    lib, repo = MODELS[name]
+    if lib == "chronos":
+        return BaseChronosPipeline.from_pretrained(repo, device_map=device)
+    if lib == "timestral":
+        return TimestralForecaster.from_pretrained(repo, device=device)
+    if lib == "t0":
+        return T0Forecaster.from_pretrained(repo).eval().to(device)
+    return load_tirex(repo, device=device)
+
+
+def n_params(name, model):
+    lib = MODELS[name][0]
+    module = {"chronos": lambda m: m.model, "timestral": lambda m: m.model, "t0": lambda m: m, "tirex": lambda m: m.model}[lib](model)
+    return sum(p.numel() for p in module.parameters())
+
+
+def to_np(x):
+    return x.detach().float().cpu().numpy() if torch.is_tensor(x) else np.asarray(x, dtype=float)
+
+
+def interp_levels(Q, levels, qs):
+    """Linear interpolation of quantiles Q[..., len(levels)] at the levels qs, along the last axis."""
+    levels = np.asarray(levels)
+    out = []
+    for q in qs:
+        k = int(np.clip(np.searchsorted(levels, q) - 1, 0, len(levels) - 2))
+        w = (q - levels[k]) / (levels[k + 1] - levels[k])
+        out.append(Q[..., k] + w * (Q[..., k + 1] - Q[..., k]))
+    return np.stack(out, axis=-1)
+
+
+def split(context, future, covs):
+    """Arrays for one batch: target (B, T), covariates over the context (B, C, T) and over the horizon (B, C, h)."""
+    ids = context["unique_id"].unique(maintain_order=True).to_list()
+    Y = np.stack([context.filter(pl.col("unique_id") == i)["y"].to_numpy() for i in ids]).astype(float)
+    P = np.stack([np.stack([context.filter(pl.col("unique_id") == i)[c].to_numpy() for c in covs]) for i in ids]) if covs else None
+    F = np.stack([np.stack([future.filter(pl.col("unique_id") == i)[c].to_numpy() for c in covs]) for i in ids]) if covs else None
+    return Y, (P.astype(float) if covs else None), (F.astype(float) if covs else None), future.height // len(ids)
+
+
+def make_predict(name, model, covs=()):
+    """predict(context, future, qs) -> (n_series, len(qs), h) for zero_shot_cv, with the covariate columns `covs`."""
+    lib, covs = MODELS[name][0], list(covs)
+
+    def predict(context, future, qs):
+        Y, P, F, h = split(context, future, covs)
+        if lib == "chronos":
+            if covs:
+                inputs = [{"target": Y[i], "past_covariates": {c: P[i, j] for j, c in enumerate(covs)},
+                           "future_covariates": {c: F[i, j] for j, c in enumerate(covs)}} for i in range(len(Y))]
+            else:
+                inputs = list(Y)
+            q, _ = model.predict_quantiles(inputs, prediction_length=h, quantile_levels=list(qs), context_length=CTX, cross_learning=False)
+            return np.stack([to_np(x)[0].T for x in q])
+        if lib == "timestral":
+            known = np.concatenate([P, F], axis=2) if covs else None
+            fc = model.forecast(Y[:, None, :], prediction_length=h, known_covariates=known)
+            return interp_levels(to_np(fc.quantiles)[:, 0], fc.quantile_levels, qs).transpose(0, 2, 1)
+        if lib == "t0":
+            fut = np.concatenate([P, F], axis=2) if covs else None
+            fc = model.predict(Y, horizon=h, quantile_levels=list(qs), future_covariates=fut, trim_leading_missing=True,
+                               symmetric_averaging=True, clip_nonnegative=True, snap_integers=True)
+            return to_np(fc.quantiles).transpose(0, 2, 1)
+        ts = [TimeseriesType(target=torch.tensor(Y[i:i + 1], dtype=torch.float32), past_covariates=None,
+                             future_covariates=torch.tensor(np.concatenate([P[i], F[i]], axis=1), dtype=torch.float32) if covs else None)
+              for i in range(len(Y))]
+        Q = np.stack([to_np(f)[0] for f in model.forecast(ts, prediction_length=h, output_type="numpy")])  # (B, 9, h)
+        assert Q.shape[1] == len(TIREX_LEVELS)
+        out = np.full((len(Y), len(qs), h), np.nan)
+        for j, q in enumerate(qs):
+            if q in TIREX_LEVELS:
+                out[:, j] = Q[:, TIREX_LEVELS.index(q)]
+        return out  # no 0.025 / 0.975 quantiles: TiRex-2 is scored as a point forecast
+
+    return predict
+
+
+def has_intervals(name):
+    return MODELS.get(name, ("",))[0] != "tirex"
+
+
+def run_zero_shot(data, name, model, covs, protocol, column):
+    """zero_shot_cv plus bookkeeping: drops interval columns for models without a 95% interval."""
+    cv, seconds = zero_shot_cv(data, make_predict(name, model, covs), protocol=protocol, model=column, context_length=CTX)
+    if not has_intervals(name):
+        cv = cv.select([c for c in cv.columns if not (c.startswith(f"{column}-lo") or c.startswith(f"{column}-hi"))])
+    return cv, seconds
+
+
+def log_run(cv, column, *, model, iteration, protocol, params, seconds, data, intervals):
+    scores = score(cv, [column], data.select("unique_id", "ds", "y"), levels=config.LEVELS if intervals else None)
+    if LOG:
+        tracking.log_forecast_run(protocol=protocol, chapter=CHAPTER, model=model, family="foundation", iteration=iteration,
+                                  metrics=metrics_dict(scores, column), params=params, fit_seconds=seconds,
+                                  forecasts=tracking.forecast_frame(cv, column))
+    return metrics_dict(scores, column)
+
+
+load_seconds, PIPE = {}, {}
+for name in MODELS:
+    start = time.perf_counter()
+    PIPE[name] = load(name)
+    load_seconds[name] = time.perf_counter() - start
+    warm = load_series().tail(CTX + H)  # one warm-up forecast, so one-off set-up costs are not charged to the first window
+    make_predict(name, PIPE[name])(warm.head(CTX), warm.tail(H).drop("y"), QS)
+N["n_models"] = len(MODELS)
+```
+
+## What the training data says
+
+The table collects what each model's own documentation says about the London smart meter data. The London data appears in public corpora under three names: `monash_london_smart_meters` in [`autogluon/chronos_datasets`](https://huggingface.co/datasets/autogluon/chronos_datasets), and `lcl` (Low Carbon London, our source), `london_smart_meters_with_missing` and `smart` in [`Salesforce/GiftEvalPretrain`](https://huggingface.co/datasets/Salesforce/GiftEvalPretrain). The Monash version covers every household to February 2014, which includes **all our test days**.
+
+| Model | What its documentation says | London data in training? |
+|---|---|---|
+| Chronos-3 (all sizes) | [`TRAINING_DATA.md`](https://huggingface.co/amazon/chronos-3-small/blob/main/TRAINING_DATA.md) lists "London Smart Meters" from `autogluon/chronos_datasets`. Training cutoff 2025-01-15. Decontaminated only against fev-bench and TIME series, which do not include this data. | **Yes** (listed) |
+| Chronos-2 / Chronos-2-small | The [model card](https://huggingface.co/amazon/chronos-2) lists subsets of `chronos_datasets` and `GiftEvalPretrain`; the [Chronos-2 report](https://arxiv.org/abs/2510.15821), Table 6, lists "London Smart Meters, 30min, 1D, 5560 series". The small checkpoint's card lists the same sources. | **Yes** (listed for Chronos-2; assumed for the small checkpoint) |
+| TiRex-2 | The [model card](https://huggingface.co/NX-AI/TiRex-2) lists `autogluon/chronos_datasets` and `Salesforce/lotsa_data`. The [TiRex-2 paper](https://arxiv.org/abs/2607.01204), Table 13, marks `chronos_datasets/monash_london_smart_meters` as included in both of its benchmark corpora. | **Yes** (listed) |
+| TiRex-2-g ([`TiRex-2-gifteval-zs`](https://huggingface.co/NX-AI/TiRex-2-gifteval-zs)) | Card and paper Appendix I: "excludes any overlap with the GIFT-Eval pretraining and evaluation datasets". The same paper's Tables 12 and 13 mark `london_smart_meters_with_missing` and `monash_london_smart_meters` as included in that corpus. | **Contradictory**; not used here |
+| t0-gamma | Neither the [model card](https://huggingface.co/theforecastingcompany/t0-gamma) nor the package README states the training data. The [t0 report](https://arxiv.org/abs/2609.24559) describes t0-alpha, whose real corpus is the GIFT-Eval pretraining split (which contains the London data). | **Unknown** (predecessor: yes) |
+| Timestral | Neither the [model card](https://huggingface.co/mistralai/Timestral-209M) nor the package README states the training data. | **Unknown** |
+| TimesFM 3.0 (chapter 25) | The [model card](https://huggingface.co/google/timesfm-3.0-pytorch) lists "GiftEvalPretrain excluding the datasets that overlap with fev-bench"; the London data is not in fev-bench. | **Yes, probably** |
+
+: Training-data audit, from the vendors' own documents (checked December 2026). "Listed" means a document names the London data or a dataset that contains it. {#tbl-audit}
+
+- Of the six models in the table other than TiRex-2-g, four list the London data or a corpus that contains it (TimesFM 3.0 by inference from its corpus) and two state nothing. **No model in the shortlist can be shown to be free of our test days.**
+- The TiRex-2-g contradiction matters: a "decontaminated" checkpoint would have been the ideal control for this chapter, but its own paper lists the London data in its corpus. We do not use it.
+
+```{python}
+#| label: corpus
+CORPUS = {  # model name prefix: London data in the published training data
+    "Chronos-3": "yes (listed)",
+    "Chronos-2": "yes (listed)",
+    "TiRex-2": "yes (listed)",
+    "t0": "unknown (predecessor: yes)",
+    "Timestral": "unknown",
+    "TimesFM": "yes, probably",
+}
+
+
+def corpus(model):
+    """Contamination caveat for a results table row; non-foundation models only ever saw the data they were fitted on."""
+    for prefix, text in CORPUS.items():
+        if str(model).startswith(prefix):
+            return text
+    return "n/a (fitted on our data only)"
+```
+
+## Fit on London data
+
+### Data and covariates
+
+```{python}
+#| label: data
+raw = load_series(with_exog=["temperature", "holidays"])
+N["temp_nulls"] = int(raw["temperature"].null_count())
+series = raw.with_columns(
+    pl.col("temperature").forward_fill().backward_fill(),
+    ((pl.col("ds").dt.weekday() >= 6) | pl.col("holidays").is_not_null()).cast(pl.Float64).alias("offday"),
+).select("unique_id", "ds", "y", "offday", "temperature")
+cut10 = cutoffs_for(series, CV10)
+test = series.filter(pl.col("ds") > cut10[0])
+ctx0 = series.filter(pl.col("ds") <= cut10[0]).tail(CTX)
+N["n_test_days"] = len(cut10)
+N["first_test"], N["last_test"] = str(test["ds"].min().date()), str(test["ds"].max().date())
+N["test_offdays"] = int(test.filter(pl.col("ds").dt.hour() == 12)["offday"].sum())
+N["ctx_tmin"], N["ctx_tmax"] = float(ctx0["temperature"].min()), float(ctx0["temperature"].max())
+N["test_tmin"], N["test_tmax"] = float(test["temperature"].min()), float(test["temperature"].max())
+daily = ctx0.group_by(pl.col("ds").dt.date().alias("day")).agg(pl.col("y").sum(), pl.col("temperature").mean())
+N["ctx_corr"] = float(np.corrcoef(daily["y"].to_numpy(), daily["temperature"].to_numpy())[0, 1])
+```
+
+- The test days run from `{python} N['first_test']` to `{python} N['last_test']` (`{python} f"{N['n_test_days']:.0f}"` days), of which `{python} f"{N['test_offdays']:.0f}"` are weekend days or bank holidays.
+- Temperature in the first context window (six weeks) ranges from `{python} f"{N['ctx_tmin']:.1f}"` to `{python} f"{N['ctx_tmax']:.1f}"` °C, and over the test days from `{python} f"{N['test_tmin']:.1f}"` to `{python} f"{N['test_tmax']:.1f}"` °C. The correlation between daily use and daily mean temperature in that context is `{python} f"{N['ctx_corr']:.2f}"`: this is the relation a model can read.
+- `{python} f"{N['temp_nulls']:.0f}"` temperature values are missing in the raw data and are filled forward (then backward), as in chapter 06.
+
+### Covariates: one iteration per input set
+
+Each of the four covariate-capable models runs three times on `single-h48-cv10`: `v1-no-covariates`, `v2-calendar` (the off-day flag), `v3-calendar-temperature` (off-day flag and temperature). Comparing v2 with v1 measures the calendar flag; v3 with v2 measures temperature. The `single-h48` day is the last of the ten windows, so its runs are read from the same forecasts (same context, deterministic models) and logged with a tenth of the time.
+
+```{python}
+#| label: covariate-runs
+COV_MODELS = ["Chronos-3-small", "Timestral-209M", "t0-gamma", "TiRex-2"]
+VARIANTS = {"v1-no-covariates": [], "v2-calendar": ["offday"], "v3-calendar-temperature": ["offday", "temperature"]}
+CV = {}  # (model, iteration) -> cross-validation frame on single-h48-cv10, prediction column "yhat"
+cov_rows = []
+for name in COV_MODELS:
+    for it, covs in VARIANTS.items():
+        cv, sec = run_zero_shot(series, name, PIPE[name], covs, CV10, "yhat")
+        CV[(name, it)] = cv
+        params = {"repo": MODELS[name][1], "context_length": CTX, "covariates": covs or "none", "device": DEVICE,
+                  "temperature": "observed (perfect forecast)" if "temperature" in covs else "not used"}
+        m10 = log_run(cv, "yhat", model=name, iteration=it, protocol=CV10, params=params, seconds=sec, data=series, intervals=has_intervals(name))
+        last = cv.filter(pl.col("cutoff") == cut10[-1])
+        m1 = log_run(last, "yhat", model=name, iteration=it, protocol=SINGLE, params=params | {"from": "last cv10 window"},
+                     seconds=sec / len(cut10), data=series, intervals=has_intervals(name))
+        cov_rows.append(dict(model=name, iteration=it, mae_cv10=m10["mae"], rmse_cv10=m10["rmse"], mae_single=m1["mae"], seconds=sec))
+cov_table = pd.DataFrame(cov_rows)
+```
+
+```{python}
+#| label: fig-covariates
+#| fig-cap: "MAE over the 10 test days (single-h48-cv10) for each model and input set. Look at whether the markers move down from left to right within a model: they would if the calendar flag or temperature helped."
+fig = go.Figure()
+for it in VARIANTS:
+    sub = cov_table[cov_table["iteration"] == it]
+    fig.add_trace(go.Scatter(x=sub["model"], y=sub["mae_cv10"], mode="markers", name=it, marker=dict(size=11)))
+fig.update_layout(xaxis_title="Model", yaxis_title="MAE (kWh per half hour)", legend_title="Iteration")
+fig.show()
+```
+
+```{python}
+#| label: tbl-covariate-noise
+#| tbl-cap: "Paired noise check over the 10 windows for each covariate step. mean_diff is the MAE of the richer input set minus the poorer one (negative: the covariate helps). t is mean_diff over its standard error; |t| >= 2 counts as a difference."
+#| output: asis
+noise_rows = []
+for name in COV_MODELS:
+    for a, b, label in [("v2-calendar", "v1-no-covariates", "calendar vs none"), ("v3-calendar-temperature", "v2-calendar", "temperature added")]:
+        pc = paired_compare(CV[(name, a)], CV[(name, b)], "yhat", "yhat")
+        noise_rows.append(dict(model=name, step=label, mean_diff=pc["mean_diff"], se=pc["se"], t=pc["t"],
+                               richer_wins=f"{pc['a_wins']}/{pc['n']}", verdict=pc["verdict"].replace("a better", "covariate helps").replace("b better", "covariate hurts")))
+cov_noise = pd.DataFrame(noise_rows)
+print(md(cov_noise, index=False, floatfmt=".4f"))
+```
+
+```{python}
+#| label: covariate-numbers
+temp = cov_noise[cov_noise["step"] == "temperature added"]
+cal = cov_noise[cov_noise["step"] == "calendar vs none"]
+N["n_temp_help"] = int((temp["verdict"] == "covariate helps").sum())
+N["n_temp_hurt"] = int((temp["verdict"] == "covariate hurts").sum())
+N["n_cal_help"] = int((cal["verdict"] == "covariate helps").sum())
+N["n_cal_hurt"] = int((cal["verdict"] == "covariate hurts").sum())
+N["n_cov"] = len(COV_MODELS)
+N["temp_range"] = f"{temp['mean_diff'].min():+.4f} to {temp['mean_diff'].max():+.4f}"
+N["cal_range"] = f"{cal['mean_diff'].min():+.4f} to {cal['mean_diff'].max():+.4f}"
+N["temp_rel"] = float((temp["mean_diff"].to_numpy() / cov_table[cov_table["iteration"] == "v2-calendar"]["mae_cv10"].to_numpy()).mean() * 100)
+N["temp_sentence"] = (
+    "Temperature does not change the error detectably for any model, even though we feed it the observed values"
+    if N["n_temp_help"] == 0 and N["n_temp_hurt"] == 0
+    else f"Temperature helps detectably for {N['n_temp_help']} of {N['n_cov']} models and hurts for {N['n_temp_hurt']}"
+)
+N["cal_sentence"] = (
+    "The calendar flag does not change the error detectably for any model"
+    if N["n_cal_help"] == 0 and N["n_cal_hurt"] == 0
+    else f"The calendar flag helps detectably for {N['n_cal_help']} of {N['n_cov']} models and hurts for {N['n_cal_hurt']}"
+)
+N["temp_ch06"] = "consistent with" if N["n_temp_help"] == 0 else "unlike (for some models)"
+best_cov = cov_table.sort_values("mae_cv10").iloc[0]
+N["best_cov_model"], N["best_cov_it"], N["best_cov_mae"] = best_cov["model"], best_cov["iteration"], float(best_cov["mae_cv10"])
+```
+
+- **`{python} N['temp_sentence']`.** Across the four models, adding temperature changes MAE by `{python} N['temp_range']` kWh per half hour (on average `{python} f"{N['temp_rel']:+.1f}"`% of the calendar-only MAE).
+- `{python} N['cal_sentence']`. The changes range from `{python} N['cal_range']`.
+- Chapter 06 reached the same kind of question with a linear regression and found no gain from temperature. The models here can read nonlinear and interacting effects, yet the six-week context offers a narrow temperature range and a weak daily relation (correlation `{python} f"{N['ctx_corr']:.2f}"`). That is a hypothesis for the result, not a test of it.
+- The lowest MAE of the twelve runs is `{python} N['best_cov_model']` `{python} N['best_cov_it']` (`{python} f"{N['best_cov_mae']:.3f}"`). With twelve runs on the same ten windows, the minimum is flattered by selection.
+
+### Fine-tuning Chronos-2
+
+```{python}
+#| label: fine-tune
+panel = load_panel(columns=["unique_id", "ds", "y"])
+FT_STEPS, FT_LR, FT_BATCH = 150, 1e-5, 32  # fixed before looking at any test score
+train_inputs = [g["y"].to_numpy() for _, g in panel.filter(pl.col("ds") <= cut10[0]).group_by("unique_id", maintain_order=True)]
+assert panel.filter(pl.col("ds") <= cut10[0])["ds"].max() == cut10[0]  # nothing after the first test cutoff
+transformers.set_seed(config.SEED)
+start = time.perf_counter()
+with tempfile.TemporaryDirectory() as out_dir:
+    PIPE["Chronos-2-small-ft"] = PIPE["Chronos-2-small"].fit(
+        train_inputs, prediction_length=H, context_length=CTX, num_steps=FT_STEPS, learning_rate=FT_LR, batch_size=FT_BATCH,
+        output_dir=out_dir, seed=config.SEED, data_seed=config.SEED, disable_tqdm=True, logging_steps=FT_STEPS,
+    )
+train_seconds = time.perf_counter() - start
+MODELS["Chronos-2-small-ft"] = MODELS["Chronos-2-small"]
+N["ft_seconds"], N["ft_steps"], N["ft_households"] = train_seconds, FT_STEPS, len(train_inputs)
+N["ft_obs"] = sum(len(x) for x in train_inputs)
+N["ft_end"] = str(cut10[0])
+```
+
+- We fine-tune Chronos-2-small on the `{python} f"{N['ft_households']:.0f}"` panel households (block 7, chapter 15), using only readings up to `{python} N['ft_end']`, the first `single-h48-cv10` cutoff (`{python} f"{N['ft_obs']:,.0f}"` half hours in total). The default household is one of them.
+- Settings, fixed before scoring: `{python} f"{N['ft_steps']:.0f}"` steps, batch of 32 windows, learning rate $10^{-5}$ (the docstring suggests $10^{-6}$ for full fine-tuning with its default 1,000 steps; with 150 steps we use a larger rate), context 2,048, full fine-tuning. Training took `{python} f"{N['ft_seconds']:.0f}"` seconds on CPU.
+- The fine-tuned model is then used exactly like a zero-shot one: same context, same cutoffs. Windows 2 to 10 give it context that it was not trained on; nothing after a cutoff is ever used.
+
+```{python}
+#| label: fine-tune-runs
+panel_ids = panel["unique_id"].unique().sort().to_list()
+ft_rows, CVP = [], {}
+for name, it in [("Chronos-2-small", "v1-zero-shot"), ("Chronos-2-small-ft", "v2-fine-tuned")]:
+    params = {"repo": MODELS[name][1], "context_length": CTX, "device": DEVICE}
+    seconds_extra = 0.0
+    if it == "v2-fine-tuned":
+        params |= {"fine_tune_steps": FT_STEPS, "learning_rate": FT_LR, "batch_size": FT_BATCH, "train_end": str(cut10[0]),
+                   "train_households": len(train_inputs), "train_seconds": round(train_seconds, 1)}
+        seconds_extra = train_seconds
+    cv, sec = run_zero_shot(series.select("unique_id", "ds", "y"), name, PIPE[name], [], CV10, "yhat")
+    CV[(name, it)] = cv
+    m10 = log_run(cv, "yhat", model="Chronos-2-small", iteration=it, protocol=CV10, params=params, seconds=sec + seconds_extra, data=series, intervals=True)
+    m1 = log_run(cv.filter(pl.col("cutoff") == cut10[-1]), "yhat", model="Chronos-2-small", iteration=it, protocol=SINGLE,
+                 params=params | {"from": "last cv10 window"}, seconds=sec / len(cut10) + seconds_extra, data=series, intervals=True)
+    cvp, secp = run_zero_shot(panel, name, PIPE[name], [], PANEL, "yhat")
+    CVP[(name, it)] = cvp
+    mp = log_run(cvp, "yhat", model="Chronos-2-small", iteration=it, protocol=PANEL, params=params, seconds=secp + seconds_extra, data=panel, intervals=True)
+    ft_rows.append(dict(model="Chronos-2-small", iteration=it, mae_cv10=m10["mae"], mae_single=m1["mae"], mae_block7=mp["mae"]))
+```
+
+### Zero-shot panel runs and the probe series
+
+The contamination probes need every foundation model on many series. We run the four models (and Chronos-2-small, zero-shot and fine-tuned) on the 34 panel households and on aggregates of them, over the same 10 cutoffs as `single-h48-cv10`, without covariates. The last of those cutoffs is the `block7-h48` test day, so the household forecasts of that day are logged under `block7-h48`.
+
+```{python}
+#| label: probe-series
+rng = np.random.default_rng(config.SEED)
+N_GROUPS, GROUP_SIZE = 8, 5
+groups = {"agg-total": panel_ids} | {f"agg-g{k + 1}": sorted(rng.choice(panel_ids, GROUP_SIZE, replace=False).tolist()) for k in range(N_GROUPS)}
+recent = panel.filter(pl.col("ds") > panel["ds"].max() - pl.duration(weeks=16))  # 16 weeks cover the context, ETS window and test days
+aggs = pl.concat([
+    recent.filter(pl.col("unique_id").is_in(members)).group_by("ds").agg(pl.col("y").sum(), pl.len().alias("n"))
+    .filter(pl.col("n") == len(members)).select(pl.lit(name).alias("unique_id"), "ds", "y")
+    for name, members in groups.items()
+])
+assert aggs.group_by("unique_id").len()["len"].n_unique() == 1  # every aggregate is complete over the 16 weeks
+probe = pl.concat([recent.select("unique_id", "ds", "y"), aggs]).sort("unique_id", "ds")
+assert cutoffs_for(probe, CV10) == cut10  # same 10 test days as single-h48-cv10
+N["n_groups"], N["group_size"], N["n_households"] = N_GROUPS, GROUP_SIZE, len(panel_ids)
+N["n_probe"] = probe["unique_id"].n_unique()
+```
+
+```{python}
+#| label: probe-runs
+PROBE, probe_seconds = {}, {}
+for name in COV_MODELS + ["Chronos-2-small", "Chronos-2-small-ft"]:
+    PROBE[name], probe_seconds[name] = run_zero_shot(probe, name, PIPE[name], [], CV10, name)
+
+sf = StatsForecast(models=[AutoETS(model="ANA", damped=False, season_length=config.SEASON_LENGTH, alias="ETS"),
+                           SeasonalNaive(season_length=config.WEEK_LENGTH, alias="SN")], freq=config.FREQ)
+start = time.perf_counter()
+ets_cv = sf.cross_validation(df=probe, h=H, n_windows=len(cut10), step_size=config.STEP_SIZE, input_size=8 * config.WEEK_LENGTH)
+N["ets_probe_seconds"] = time.perf_counter() - start
+wide = ets_cv.select(KEYS + ["y", "ETS", "SN"])
+for name, cv in PROBE.items():
+    wide = wide.join(cv.select(KEYS + [name]), on=KEYS, how="inner")
+assert wide.height == ets_cv.height  # every model forecast the same series, cutoffs and half hours
+
+# block7-h48: the household forecasts of the last cutoff
+for name in COV_MODELS:
+    last = PROBE[name].filter(pl.col("unique_id").is_in(panel_ids) & (pl.col("cutoff") == cut10[-1])).rename({name: "yhat"})
+    last = last.rename({c: c.replace(name, "yhat", 1) for c in last.columns if c.startswith(name)})
+    assert last.height == len(panel_ids) * H
+    CVP[(name, "v1-no-covariates")] = last
+    log_run(last, "yhat", model=name, iteration="v1-no-covariates", protocol=PANEL,
+            params={"repo": MODELS[name][1], "context_length": CTX, "covariates": "none", "device": DEVICE},
+            seconds=probe_seconds[name] / len(cut10), data=panel, intervals=has_intervals(name))
+```
+
+```{python}
+#| label: fine-tune-results
+#| tbl-cap: "Fine-tuning: Chronos-2-small zero-shot and fine-tuned, next to Chronos-3-small zero-shot, on the three protocols (MAE, kWh per half hour). All three models list the London data in their training corpus."
+#| output: asis
+c3 = cov_table[(cov_table["model"] == "Chronos-3-small") & (cov_table["iteration"] == "v1-no-covariates")].iloc[0]
+c3_block = score(CVP[("Chronos-3-small", "v1-no-covariates")], ["yhat"], panel)
+ft_table = pd.DataFrame(ft_rows + [dict(model="Chronos-3-small", iteration="v1-no-covariates", mae_cv10=c3["mae_cv10"], mae_single=c3["mae_single"],
+                                        mae_block7=metrics_dict(c3_block, "yhat")["mae"])])
+ft_table["london_in_corpus"] = ft_table["model"].map(corpus)
+print(md(ft_table, index=False, floatfmt=".4f"))
+```
+
+```{python}
+#| label: fine-tune-numbers
+pc_ft = paired_compare(CV[("Chronos-2-small-ft", "v2-fine-tuned")], CV[("Chronos-2-small", "v1-zero-shot")], "yhat", "yhat")
+pc_ft_c3 = paired_compare(CV[("Chronos-2-small-ft", "v2-fine-tuned")], CV[("Chronos-3-small", "v1-no-covariates")], "yhat", "yhat")
+pc_ft_p = paired_compare(CVP[("Chronos-2-small-ft", "v2-fine-tuned")], CVP[("Chronos-2-small", "v1-zero-shot")], "yhat", "yhat", by="unique_id")
+pc_ft_c3_p = paired_compare(CVP[("Chronos-2-small-ft", "v2-fine-tuned")], CVP[("Chronos-3-small", "v1-no-covariates")], "yhat", "yhat", by="unique_id")
+for key, pc, a, b in [("ft", pc_ft, "the fine-tuned model", "zero-shot Chronos-2-small"), ("ft_c3", pc_ft_c3, "the fine-tuned model", "Chronos-3-small"),
+                      ("ft_p", pc_ft_p, "the fine-tuned model", "zero-shot Chronos-2-small"), ("ft_c3_p", pc_ft_c3_p, "the fine-tuned model", "Chronos-3-small")]:
+    N[f"{key}_diff"], N[f"{key}_t"], N[f"{key}_wins"], N[f"{key}_n"] = pc["mean_diff"], pc["t"], pc["a_wins"], pc["n"]
+    N[f"{key}_verdict"] = verdict(pc, a, b)
+ft_v = {r["iteration"]: r for r in ft_rows}
+N["ft_mae"], N["zs_mae"] = ft_v["v2-fine-tuned"]["mae_cv10"], ft_v["v1-zero-shot"]["mae_cv10"]
+N["ft_mae_p"], N["zs_mae_p"] = ft_v["v2-fine-tuned"]["mae_block7"], ft_v["v1-zero-shot"]["mae_block7"]
+N["ft_dir"] = "lower" if N["ft_mae"] < N["zs_mae"] else "higher"
+N["ft_dir_p"] = "lower" if N["ft_mae_p"] < N["zs_mae_p"] else "higher"
+```
+
+- On the 10 test days of the default household, the fine-tuned model's MAE is `{python} f"{N['ft_mae']:.3f}"` against `{python} f"{N['zs_mae']:.3f}"` zero-shot (`{python} N['ft_dir']`). Paired over the windows: `{python} N['ft_verdict']` (t = `{python} f"{N['ft_t']:.1f}"`, fine-tuned wins `{python} f"{N['ft_wins']:.0f}"` of `{python} f"{N['ft_n']:.0f}"`).
+- Against zero-shot Chronos-3-small on the same windows: `{python} N['ft_c3_verdict']` (t = `{python} f"{N['ft_c3_t']:.1f}"`).
+- On the 34 panel households (`block7-h48`, one day, paired over households): MAE `{python} f"{N['ft_mae_p']:.3f}"` fine-tuned against `{python} f"{N['zs_mae_p']:.3f}"` zero-shot (`{python} N['ft_dir_p']`); `{python} N['ft_p_verdict']` (t = `{python} f"{N['ft_p_t']:.1f}"`, fine-tuned better for `{python} f"{N['ft_p_wins']:.0f}"` of `{python} f"{N['ft_p_n']:.0f}"` households). Against Chronos-3-small: `{python} N['ft_c3_p_verdict']` (t = `{python} f"{N['ft_c3_p_t']:.1f}"`).
+- Caveat for every line above: Chronos-2's corpus lists the London data, so fine-tuning may partly re-teach the model data it has already seen.
+
+## The contamination probes
+
+### Probe 1: skill on the unpredictable part
+
+```{python}
+#| label: profile
+def add_profile(frame, history, weeks=8):
+    """Join p_t: mean use by (weekday, half hour) over the `weeks` weeks before each cutoff, per series."""
+    parts = []
+    for c in frame["cutoff"].unique().to_list():
+        hist = history.filter((pl.col("ds") <= c) & (pl.col("ds") > c - pl.duration(weeks=weeks)))
+        parts.append(hist.group_by("unique_id", pl.col("ds").dt.weekday().alias("dow"), pl.col("ds").dt.time().alias("tod"))
+                     .agg(pl.col("y").mean().alias("profile")).with_columns(pl.lit(c).alias("cutoff")))
+    prof = pl.concat(parts)
+    out = frame.with_columns(pl.col("ds").dt.weekday().alias("dow"), pl.col("ds").dt.time().alias("tod")).join(
+        prof, on=["unique_id", "cutoff", "dow", "tod"], how="left")
+    assert out["profile"].null_count() == 0
+    return out.drop("dow", "tod")
+
+
+def deviation_skill(frame, cols):
+    """Pooled deviation correlation r, skill over the profile S, and per-(series, window) correlations."""
+    rows, units = [], {}
+    d = (frame["y"] - frame["profile"]).to_numpy()
+    mae_p = np.abs(d).mean()
+    for c in cols:
+        dh = (frame[c] - frame["profile"]).to_numpy()
+        rows.append(dict(model=c, r=float(np.corrcoef(d, dh)[0, 1]), skill=1 - np.abs(d - dh).mean() / mae_p, mae=np.abs(d - dh).mean()))
+        units[c] = (frame.with_columns((pl.col("y") - pl.col("profile")).alias("d"), (pl.col(c) - pl.col("profile")).alias("dh"))
+                    .group_by("unique_id", "cutoff").agg(pl.corr("d", "dh").alias("r")).sort("unique_id", "cutoff")["r"].to_numpy())
+    return pd.DataFrame(rows), units
+
+
+def unit_compare(units, a, b):
+    """Paired comparison of per-unit deviation correlations (a minus b)."""
+    diff = units[a] - units[b]
+    diff = diff[np.isfinite(diff)]
+    se = diff.std(ddof=1) / math.sqrt(len(diff))
+    return dict(mean_diff=float(diff.mean()), se=float(se), t=float(diff.mean() / se), n=len(diff))
+```
+
+```{python}
+#| label: probe1-household
+#| tbl-cap: "Probe 1 on the default household (10 test days, 480 half hours). r: correlation between forecast and actual deviation from the 8-week profile. skill: 1 - MAE / MAE of the profile forecast. Non-foundation forecasts are the logged runs of chapters 03, 04, 05 and 11."
+#| output: asis
+REFS = {  # label: (chapter, model, iteration)
+    "SeasonalNaive weekly": ("03-baselines", "SeasonalNaive", "v2-weekly-s336"),
+    "ETS": ("04-exponential-smoothing", "ETS", "v4-ana-s48"),
+    "ARIMA": ("05-arima", "ARIMA", "v4-sarima-200-011-s48"),
+    "LightGBM": ("11-machine-learning", "LightGBM", "v3-lags-rolling-calendar"),
+}
+runs10 = tracking.latest_runs(CV10)
+hh = None
+for label, (ch, mdl, it) in REFS.items():
+    row = runs10.filter((pl.col("chapter") == ch) & (pl.col("model") == mdl) & (pl.col("iteration") == it))
+    if row.is_empty():
+        continue
+    f = tracking.load_forecasts(row["run_id"][0]).select(KEYS + ["y", pl.col("y_hat").alias(label)])
+    hh = f if hh is None else hh.join(f.drop("y"), on=KEYS, how="inner")
+FOUND1 = {f"{n}": (n, "v1-no-covariates") for n in COV_MODELS} | {"Chronos-2-small": ("Chronos-2-small", "v1-zero-shot"),
+                                                                   "Chronos-2-small-ft": ("Chronos-2-small-ft", "v2-fine-tuned")}
+for label, key in FOUND1.items():
+    f = CV[key].select(KEYS + [pl.col("yhat").alias(label)])
+    hh = f.join(series.select("unique_id", "ds", "y"), on=["unique_id", "ds"]) if hh is None else hh.join(f, on=KEYS, how="inner")
+hh = add_profile(hh, series)
+REF_COLS = [c for c in REFS if c in hh.columns]
+FOUND_COLS = list(FOUND1)
+p1_hh, units_hh = deviation_skill(hh, REF_COLS + FOUND_COLS)
+p1_hh["foundation"] = p1_hh["model"].isin(FOUND_COLS)
+p1_hh["london_in_corpus"] = p1_hh["model"].map(corpus)
+print(md(p1_hh.sort_values("r", ascending=False), index=False, floatfmt=".3f"))
+```
+
+```{python}
+#| label: probe1-panel
+#| tbl-cap: "Probe 1 on the 34 panel households (10 test days each, 16,320 half hours). ETS (A,N,A) and the weekly seasonal naive are fitted here on the last 8 weeks before each cutoff, as in chapter 15. t compares each model's per-household-per-day deviation correlation with ETS (positive: higher than ETS)."
+#| output: asis
+hp = add_profile(wide.filter(pl.col("unique_id").is_in(panel_ids)), probe)
+PANEL_FOUND = COV_MODELS + ["Chronos-2-small"]
+p1_panel, units_panel = deviation_skill(hp, ["ETS", "SN"] + PANEL_FOUND)
+p1_panel["t_vs_ETS"] = [np.nan if m == "ETS" else unit_compare(units_panel, m, "ETS")["t"] for m in p1_panel["model"]]
+p1_panel["london_in_corpus"] = p1_panel["model"].map(corpus)
+print(md(p1_panel.sort_values("r", ascending=False), index=False, floatfmt=".3f"))
+```
+
+```{python}
+#| label: probe1-numbers
+ref_best = p1_hh[~p1_hh["foundation"]].sort_values("r", ascending=False).iloc[0]
+fnd_best = p1_hh[p1_hh["foundation"]].sort_values("r", ascending=False).iloc[0]
+N["p1_ref_best"], N["p1_ref_r"] = ref_best["model"], float(ref_best["r"])
+N["p1_fnd_best"], N["p1_fnd_r"] = fnd_best["model"], float(fnd_best["r"])
+uc = unit_compare(units_hh, fnd_best["model"], ref_best["model"])
+N["p1_hh_t"], N["p1_hh_n"] = uc["t"], uc["n"]
+N["p1_hh_verdict"] = ("higher by more than two standard errors" if uc["t"] >= 2 else
+                      "lower by more than two standard errors" if uc["t"] <= -2 else "not distinguishable")
+N["p1_fnd_range"] = f"{p1_hh[p1_hh['foundation']]['r'].min():.2f} to {p1_hh[p1_hh['foundation']]['r'].max():.2f}"
+N["p1_ref_range"] = f"{p1_hh[~p1_hh['foundation']]['r'].min():.2f} to {p1_hh[~p1_hh['foundation']]['r'].max():.2f}"
+pan = p1_panel.set_index("model")
+N["p1_ets_r"] = float(pan.loc["ETS", "r"])
+N["p1_pan_range"] = f"{pan.loc[PANEL_FOUND, 'r'].min():.2f} to {pan.loc[PANEL_FOUND, 'r'].max():.2f}"
+N["p1_pan_above"] = int((pan.loc[PANEL_FOUND, "t_vs_ETS"] >= 2).sum())
+N["p1_pan_below"] = int((pan.loc[PANEL_FOUND, "t_vs_ETS"] <= -2).sum())
+N["n_pan_found"] = len(PANEL_FOUND)
+N["p1_gap_max"] = float((pan.loc[PANEL_FOUND, "r"] - N["p1_ets_r"]).max())
+N["p1_fnd_skill_range"] = f"{pan.loc[PANEL_FOUND, 'skill'].min():.2f} to {pan.loc[PANEL_FOUND, 'skill'].max():.2f}"
+N["p1_ets_skill"] = float(pan.loc["ETS", "skill"])
+```
+
+- **What a suspicious result would look like:** foundation models listed as trained on the data reaching deviation correlations far above every non-foundation model, for example 0.6 against 0.2, consistently across households and days. That would mean they anticipate departures from the typical day that nothing in the context signals.
+- On the default household, the foundation models' deviation correlations range from `{python} N['p1_fnd_range']`, the non-foundation models' from `{python} N['p1_ref_range']`. The best foundation model (`{python} N['p1_fnd_best']`, r = `{python} f"{N['p1_fnd_r']:.2f}"`) against the best non-foundation model (`{python} N['p1_ref_best']`, r = `{python} f"{N['p1_ref_r']:.2f}"`), paired over `{python} f"{N['p1_hh_n']:.0f}"` days: `{python} N['p1_hh_verdict']` (t = `{python} f"{N['p1_hh_t']:.1f}"`). Ten days are few; the panel gives more evidence.
+- On the 34 households, ETS reaches r = `{python} f"{N['p1_ets_r']:.2f}"` and the foundation models `{python} N['p1_pan_range']`. `{python} f"{N['p1_pan_above']:.0f}"` of `{python} f"{N['n_pan_found']:.0f}"` foundation models are above ETS by more than two standard errors and `{python} f"{N['p1_pan_below']:.0f}"` below; the largest gap is `{python} f"{N['p1_gap_max']:+.2f}"`. Skill over the profile is `{python} N['p1_fnd_skill_range']` for the foundation models and `{python} f"{N['p1_ets_skill']:.2f}"` for ETS.
+- How to read it: a gap that is detectable but of the same size as the gaps between honest models (ETS against ARIMA or LightGBM above) is what better forecasting looks like. Only a gap far outside that range would point to memory. Either way this is evidence, not proof.
+
+### Probe 2: aggregates that no corpus contains
+
+```{python}
+#| label: probe2
+#| tbl-cap: "Probe 2: geometric mean of the MAE ratio to ETS (below 1: better than ETS) on single households and on aggregates, over the same 10 test days. diff_log is the mean log ratio on aggregates minus on households (positive: the model's advantage shrinks on aggregates); t is diff_log over its Welch standard error. The weekly seasonal naive (SN) is a control that cannot memorise."
+#| output: asis
+per_series = wide.with_columns([(pl.col(c) - pl.col("y")).abs().alias(c) for c in ["ETS", "SN"] + list(PROBE)]).group_by("unique_id").agg(
+    [pl.col(c).mean() for c in ["ETS", "SN"] + list(PROBE)])
+per_series = per_series.with_columns(pl.col("unique_id").str.starts_with("agg-").alias("aggregate"))
+rows2 = []
+for m in ["SN"] + list(PROBE):
+    lr = np.log(per_series[m].to_numpy() / per_series["ETS"].to_numpy())
+    agg = per_series["aggregate"].to_numpy()
+    a, h_ = lr[agg], lr[~agg]
+    se = math.sqrt(a.var(ddof=1) / len(a) + h_.var(ddof=1) / len(h_))
+    rows2.append(dict(model=m, ratio_households=float(np.exp(h_.mean())), ratio_aggregates=float(np.exp(a.mean())),
+                      diff_log=float(a.mean() - h_.mean()), t=float((a.mean() - h_.mean()) / se),
+                      london_in_corpus=corpus(m) if m != "SN" else "n/a (no training)"))
+p2 = pd.DataFrame(rows2)
+print(md(p2, index=False, floatfmt=".3f"))
+```
+
+```{python}
+#| label: fig-probe2
+#| fig-cap: "MAE ratio to ETS per series (log axis; below 1 is better than ETS), single households against aggregates. Look at whether the foundation models' clouds sit higher for aggregates than for households: that would be the pattern memory predicts."
+fig = go.Figure()
+for m in ["SN"] + list(PROBE):
+    for is_agg, symbol in [(False, "circle"), (True, "diamond")]:
+        sub = per_series.filter(pl.col("aggregate") == is_agg)
+        fig.add_trace(go.Box(x=[m] * sub.height, y=(sub[m] / sub["ETS"]).to_numpy(), name="aggregates" if is_agg else "households",
+                             marker_symbol=symbol, boxpoints="all", jitter=0.4, pointpos=0, offsetgroup=str(is_agg),
+                             legendgroup=str(is_agg), showlegend=m == "SN", text=sub["unique_id"].to_list()))
+fig.add_hline(y=1, line_dash="dot")
+fig.update_layout(boxmode="group", yaxis_type="log", yaxis_title="MAE ratio to ETS (log scale)", xaxis_title="Model")
+fig.show()
+```
+
+```{python}
+#| label: probe2-numbers
+p2i = p2.set_index("model")
+FND2 = COV_MODELS + ["Chronos-2-small"]
+N["p2_shrink"] = int((p2i.loc[FND2, "t"] >= 2).sum())
+N["p2_grow"] = int((p2i.loc[FND2, "t"] <= -2).sum())
+N["n_fnd2"] = len(FND2)
+N["p2_sn_t"], N["p2_sn_diff"] = float(p2i.loc["SN", "t"]), float(p2i.loc["SN", "diff_log"])
+N["p2_hh_range"] = f"{p2i.loc[FND2, 'ratio_households'].min():.2f} to {p2i.loc[FND2, 'ratio_households'].max():.2f}"
+N["p2_agg_range"] = f"{p2i.loc[FND2, 'ratio_aggregates'].min():.2f} to {p2i.loc[FND2, 'ratio_aggregates'].max():.2f}"
+N["p2_sentence"] = (
+    "No foundation model's advantage over ETS shrinks detectably from households to aggregates"
+    if N["p2_shrink"] == 0 else
+    f"For {N['p2_shrink']} of {N['n_fnd2']} foundation models the advantage over ETS shrinks detectably from households to aggregates"
+)
+N["p2_sn_sentence"] = ("shifts detectably as well" if abs(N["p2_sn_t"]) >= 2 else "does not shift detectably")
+N["n_hh_series"], N["n_agg_series"] = int((~per_series["aggregate"]).sum()), int(per_series["aggregate"].sum())
+```
+
+- The probe uses `{python} f"{N['n_hh_series']:.0f}"` households and `{python} f"{N['n_agg_series']:.0f}"` aggregates: the total of all 34 and `{python} f"{N['n_groups']:.0f}"` random groups of `{python} f"{N['group_size']:.0f}"` households (seed `config.SEED`). ETS here is fitted on the last 8 weeks before each cutoff and is **not logged**: there is no protocol for aggregates. ARIMA is left out of this probe: at about 10 seconds per fit (chapter 05) it would need over an hour for 430 fits.
+- Geometric mean MAE ratio to ETS: `{python} N['p2_hh_range']` on households and `{python} N['p2_agg_range']` on aggregates across the foundation models.
+- **`{python} N['p2_sentence']`** (`{python} f"{N['p2_grow']:.0f}"` grow detectably). The seasonal naive control, which cannot memorise, `{python} N['p2_sn_sentence']` (diff_log `{python} f"{N['p2_sn_diff']:+.2f}"`, t = `{python} f"{N['p2_sn_t']:.1f}"`), which shows how much the ratio moves for reasons that have nothing to do with memory.
+- Caveats: the aggregates share households with each other and with the household set, so the two groups are not independent; nine aggregates are few; and the Welch t treats series as independent.
+
+### What would settle it
+
+- Both probes look for the fingerprints of memory, and both fingerprints can also come from skill. A clean test needs **readings recorded after the models' training cutoffs**: Chronos-3 states 2025-01-15; the other vendors do not state a date. Smart meter data from 2025 or 2026 for comparable households would let us score every model on days no corpus could contain.
+- This repository has no such data (the Kaggle release ends in February 2014). We state it as a limitation and leave it as an exercise.
+- Until then, treat every foundation model score on this data set as **possibly optimistic**, by an unknown amount, and compare it with the statistical models with that caveat attached.
+
+## Diagnostics
+
+```{python}
+#| label: fig-forecast
+#| fig-cap: "The 10 test days of the default household (480 half hours, full resolution): actual use, the best no-covariate foundation run by MAE, its best covariate variant, and the chapter 05 ARIMA. Look at whether the foundation forecast follows the evening peaks more closely than ARIMA."
+best_v1 = cov_table[cov_table["iteration"] == "v1-no-covariates"].sort_values("mae_cv10").iloc[0]["model"]
+best_var = cov_table[cov_table["model"] == best_v1].sort_values("mae_cv10").iloc[0]["iteration"]
+fig = go.Figure()
+fig.add_trace(go.Scatter(x=hh["ds"], y=hh["y"], name="actual", line=dict(color="black", width=1)))
+fig.add_trace(go.Scatter(x=hh["ds"], y=hh[best_v1], name=f"{best_v1} v1-no-covariates"))
+if best_var != "v1-no-covariates":
+    f = CV[(best_v1, best_var)].sort("ds")
+    fig.add_trace(go.Scatter(x=f["ds"], y=f["yhat"], name=f"{best_v1} {best_var}"))
+if "ARIMA" in hh.columns:
+    fig.add_trace(go.Scatter(x=hh["ds"], y=hh["ARIMA"], name="ARIMA (ch. 05)", line=dict(dash="dot")))
+fig.update_layout(xaxis_title="Time", yaxis_title="Energy (kWh per half hour)")
+fig.show()
+N["best_v1"] = best_v1
+```
+
+```{python}
+#| label: tbl-ljungbox
+#| tbl-cap: "Ljung-Box test on the forecast errors over the 10 consecutive test days (480 half hours) at lags 1 and 48. Small p-values mean the errors are still autocorrelated."
+#| output: asis
+lb_rows = []
+for c in REF_COLS + FOUND_COLS:
+    e = (hh["y"] - hh[c]).to_numpy()
+    lb = acorr_ljungbox(e, lags=[1, config.SEASON_LENGTH])
+    lb_rows.append(dict(model=c, acf1=float(np.corrcoef(e[:-1], e[1:])[0, 1]), p_lag1=float(lb["lb_pvalue"].iloc[0]), p_lag48=float(lb["lb_pvalue"].iloc[1])))
+lb_table = pd.DataFrame(lb_rows)
+print(md(lb_table, index=False, floatfmt=".3f"))
+N["lb_n_auto"] = int((lb_table["p_lag1"] < 0.05).sum())
+N["lb_n"] = len(lb_table)
+```
+
+- `{python} f"{N['lb_n_auto']:.0f}"` of `{python} f"{N['lb_n']:.0f}"` forecasts have errors with detectable lag 1 autocorrelation (p below 0.05). Within one day-ahead forecast, an error that starts (a missed evening peak) tends to persist for several half hours, for every kind of model.
+
+## Practical guidance
+
+### Cost on a laptop
+
+```{python}
+#| label: tbl-latency
+#| tbl-cap: "Cost per model on this machine: parameters, weights in float32, load time, time for one 48-step forecast of one series and of 34 series (context 2,048), after one warm-up forecast. Weights in float32 are a lower bound on the memory a model needs. MPS columns repeat the 34-series forecast on Apple's GPU when available; max_diff is the largest absolute difference of the median from the CPU forecast."
+#| output: asis
+one = series.filter(pl.col("ds") <= cut10[0]).tail(CTX).select("unique_id", "ds", "y")
+many = panel.filter(pl.col("ds") <= cut10[0]).group_by("unique_id", maintain_order=True).tail(CTX).sort("unique_id", "ds")
+fut = lambda ctx: ctx.group_by("unique_id", maintain_order=True).tail(H).select("unique_id", "ds")  # dummy horizon rows (no covariates)
+lat_rows = []
+for name in COV_MODELS + ["Chronos-2-small"]:
+    model = load(name)
+    pred = make_predict(name, model)
+    pred(one, fut(one), QS)  # warm-up
+    t1 = time.perf_counter(); pred(one, fut(one), QS); t_one = time.perf_counter() - t1
+    t1 = time.perf_counter(); cpu_out = pred(many, fut(many), QS); t_many = time.perf_counter() - t1
+    row = dict(model=name, params_M=n_params(name, model) / 1e6, weights_MB=n_params(name, model) * 4 / 1e6, load_s=load_seconds[name],
+               s_1_series=t_one, s_34_series=t_many)
+    del model
+    if torch.backends.mps.is_available():
+        try:
+            m_mps = load(name, device="mps")
+            p_mps = make_predict(name, m_mps)
+            p_mps(many, fut(many), QS)
+            t1 = time.perf_counter(); mps_out = p_mps(many, fut(many), QS); t_mps = time.perf_counter() - t1
+            med = QS.index(0.5)
+            row |= dict(mps_s_34=t_mps, mps_finite=bool(np.isfinite(mps_out[:, med]).all()),
+                        max_diff=float(np.nanmax(np.abs(mps_out[:, med] - cpu_out[:, med]))))
+            del m_mps
+        except Exception as exc:  # report, do not fail the chapter
+            row |= dict(mps_s_34=np.nan, mps_finite="float64 not supported on MPS" if "float64" in str(exc) else f"failed: {type(exc).__name__}", max_diff=np.nan)
+    lat_rows.append(row)
+latency = pd.DataFrame(lat_rows)
+print(md(latency, index=False, floatfmt=".2f"))
+N["lat_fast"] = latency.sort_values("s_34_series").iloc[0]["model"]
+N["lat_slow"] = latency.sort_values("s_34_series").iloc[-1]["model"]
+N["lat_max_s"] = float(latency["s_34_series"].max())
+N["lat_min_s"] = float(latency["s_34_series"].min())
+N["ets_per_fit"] = N["ets_probe_seconds"] / (N["n_probe"] * len(cut10))
+if "mps_finite" in latency:
+    ok = latency[latency["mps_finite"].astype(str) == "True"]
+    N["mps_sentence"] = (f"On Apple MPS, {len(ok)} of {len(latency)} models run ({', '.join(ok['model'])}) with medians within "
+                         f"{ok['max_diff'].max():.3f} kWh of the CPU forecast; "
+                         + (", ".join(latency[latency['mps_finite'].astype(str) != 'True']['model']) or "none") + " fail"
+                         + " (their libraries compute in float64, which MPS does not support)")
+else:
+    N["mps_sentence"] = "Apple MPS is not available on this machine, so only CPU times are shown"
+```
+
+- On CPU with `{python} f"{config.TORCH_THREADS}"` threads, a day-ahead forecast of 34 households takes from `{python} f"{N['lat_min_s']:.2f}"` seconds (`{python} N['lat_fast']`) to `{python} f"{N['lat_max_s']:.2f}"` seconds (`{python} N['lat_slow']`). For comparison, the 8-week ETS of probe 2 cost about `{python} f"{N['ets_per_fit']:.2f}"` seconds per series and window, including the fit.
+- `{python} N['mps_sentence']`. At this scale the GPU saves little: CPU times are already a few seconds.
+- None of the models needs a GPU at this scale. Fine-tuning Chronos-2-small for `{python} f"{N['ft_steps']:.0f}"` steps took `{python} f"{N['ft_seconds']:.0f}"` seconds on CPU.
+
+### Licences
+
+| Model | Weights licence | Commercial use |
+|---|---|---|
+| Chronos-3, Chronos-2 | [Apache-2.0](https://huggingface.co/amazon/chronos-3-small) | Yes |
+| t0-gamma | [Apache-2.0](https://huggingface.co/theforecastingcompany/t0-gamma/blob/main/LICENSE) | Yes |
+| TiRex-2 | [Apache-2.0](https://huggingface.co/NX-AI/TiRex-2/blob/main/LICENSE) (card and `LICENSE` file; package also Apache-2.0) | Yes |
+| Timestral | [Modified MIT](https://huggingface.co/mistralai/Timestral-209M/blob/main/LICENSE) (the `timestral` code is Apache-2.0) | Not if the company's (or employer's) consolidated monthly revenue exceeded USD 20 million in the preceding month |
+| TimesFM 3.0 | [TimesFM Non-Commercial License v1.0](https://huggingface.co/google/timesfm-3.0-pytorch/blob/main/LICENSE) | No (commercial use via Google BigQuery) |
+
+: Licences of the model weights, from each model card and licence file (checked December 2026). Read the licence itself before use; this table is a summary, not legal advice. {#tbl-licences}
+
+### When to use what
+
+- **A foundation model is a sensible default** when there are many series, little time to tune per series, irregular or short histories, or known-future inputs that a statistical model would need hand-crafted features for. It costs no training and, at this scale, a second or two per forecast on a laptop.
+- **Seasonal ETS or ARIMA is enough** when the series is one strongly seasonal household like ours: chapter 05's ARIMA and chapter 04's ETS are transparent, cheap, and give intervals with a known model behind them. Compare the foundation model with them under the paired noise check before switching, and remember that on public data the foundation score may be optimistic.
+- **Check the licence and the training data before production.** A model trained on your exact series cannot be evaluated honestly on them.
+- Out of scope here: Chronos-3 can be **steered with text** (an LLM translates a description of upcoming events into inputs the model reads). It needs an external LLM service and cloud credentials, so this book does not run it.
+
+## Results
+
+```{python}
+#| label: tbl-results-cv10
+#| tbl-cap: "single-h48-cv10 (10 daily windows): this chapter's runs next to the references and, if logged, the best run per model of chapter 25. london_in_corpus is the contamination caveat for each row (see the audit table). ETS, ARIMA and LightGBM were each chosen as their chapter's best on these same windows, which flatters them."
+#| output: asis
+REF_RUNS = [("03-baselines", "SeasonalNaive", "v2-weekly-s336"), ("03-baselines", "SeasonalNaive", "v1-daily-s48"),
+            ("04-exponential-smoothing", "ETS", "v4-ana-s48"), ("05-arima", "ARIMA", "v4-sarima-200-011-s48"),
+            ("11-machine-learning", "LightGBM", "v3-lags-rolling-calendar")]
+COLS = ["chapter", "model", "iteration", "mae", "rmse", "mase", "coverage_80", "coverage_95", "fit_seconds"]
+
+
+def results(protocol, refs):
+    runs = tracking.latest_runs(protocol)
+    mine = runs.filter(pl.col("chapter") == CHAPTER)
+    ref = pl.concat([runs.filter((pl.col("chapter") == c) & (pl.col("model") == m) & (pl.col("iteration") == i)) for c, m, i in refs], how="diagonal")
+    ch25 = runs.filter(pl.col("chapter").str.starts_with("25-") & (pl.col("family") == "foundation"))
+    if ch25.height:
+        ch25 = ch25.sort("mae").group_by("model", maintain_order=True).first()
+    out = pl.concat([mine, ch25, ref], how="diagonal").select([c for c in COLS if c in runs.columns]).sort("mae")
+    return out.with_columns(pl.col("model").map_elements(corpus, return_dtype=pl.String).alias("london_in_corpus")), ch25.height
+
+
+res_cv10, n25 = results(CV10, REF_RUNS)
+N["n25"] = n25
+print(md(res_cv10, index=False, floatfmt=".3f"))
+```
+
+```{python}
+#| label: tbl-results-single
+#| tbl-cap: "single-h48 (one test day, the last of the ten): the same runs. One day is noisy; trust the 10-window table."
+#| output: asis
+res_single, _ = results(SINGLE, REF_RUNS)
+print(md(res_single, index=False, floatfmt=".3f"))
+```
+
+```{python}
+#| label: tbl-results-panel
+#| tbl-cap: "block7-h48 (34 households, one test day): this chapter's zero-shot and fine-tuned runs next to chapter 15's local ETS and seasonal naive and chapter 23's global N-HiTS."
+#| output: asis
+res_panel, _ = results(PANEL, [("15-local-forecasting", "ETS", "v1-ana-s48"), ("15-local-forecasting", "SeasonalNaive", "v2-weekly-s336"),
+                               ("23-global-deep-learning", "NHITS", "v1-nhits-standard")])
+print(md(res_panel, index=False, floatfmt=".3f"))
+```
+
+```{python}
+#| label: results-numbers
+def ref_frame(ch, mdl, it, protocol=CV10):
+    r = tracking.latest_runs(protocol).filter((pl.col("chapter") == ch) & (pl.col("model") == mdl) & (pl.col("iteration") == it))
+    return tracking.load_forecasts(r["run_id"][0]) if r.height else None
+
+
+arima_f, ets_f = ref_frame(*REF_RUNS[3]), ref_frame(*REF_RUNS[2])
+best_key = (N["best_cov_model"], N["best_cov_it"])
+v1_key = (N["best_v1"], "v1-no-covariates")
+for key, frame, label in [("arima", arima_f, "ARIMA"), ("ets", ets_f, "ETS")]:
+    if frame is None:
+        N[f"vs_{key}_verdict"] = f"not available ({label} run not found in MLflow)"
+        continue
+    pc = paired_compare(CV[v1_key], frame, "yhat", "y_hat")
+    N[f"vs_{key}_diff"], N[f"vs_{key}_t"], N[f"vs_{key}_wins"] = pc["mean_diff"], pc["t"], pc["a_wins"]
+    N[f"vs_{key}_verdict"] = verdict(pc, N["best_v1"], label)
+N["v1_mae"] = float(cov_table[(cov_table["model"] == N["best_v1"]) & (cov_table["iteration"] == "v1-no-covariates")]["mae_cv10"].iloc[0])
+sn = res_cv10.filter(pl.col("iteration") == "v2-weekly-s336")
+N["sn_mae"] = float(sn["mae"][0]) if sn.height else float("nan")
+mine10 = res_cv10.filter(pl.col("chapter") == CHAPTER)
+N["n_mine"], N["n_beat_sn"] = mine10.height, int((mine10["mae"] < N["sn_mae"]).sum())
+N["practice_sentence"] = (
+    "the ARIMA comparison is not available (chapter 05 run not found)" if N["vs_arima_verdict"].startswith("not available")
+    else f"ARIMA is not detectably worse than the best foundation run ({N['best_v1']})" if N["vs_arima_verdict"].startswith(("not distinguishable", "ARIMA"))
+    else f"the best foundation run ({N['best_v1']}) beats ARIMA detectably, on data its corpus may contain"
+)
+N["ch25_note"] = (f"The table includes the best run of each of the {n25} models logged by chapter 25"
+                  if n25 else "Chapter 25's runs were not found in this MLflow store; render chapter 25 first to see them here")
+```
+
+- `{python} N['ch25_note']`.
+- `{python} f"{N['n_beat_sn']:.0f}"` of this chapter's `{python} f"{N['n_mine']:.0f}"` runs on `single-h48-cv10` beat the weekly seasonal naive (MAE `{python} f"{N['sn_mae']:.3f}"`).
+- The best no-covariate foundation run here, `{python} N['best_v1']` (MAE `{python} f"{N['v1_mae']:.3f}"`), against chapter 05's ARIMA, paired over the 10 windows: `{python} N['vs_arima_verdict']` (t = `{python} f"{N['vs_arima_t']:.1f}"`). Against chapter 04's ETS: `{python} N['vs_ets_verdict']` (t = `{python} f"{N['vs_ets_t']:.1f}"`). London data in its corpus: `{python} corpus(N['best_v1'])`.
+
+## Takeaways
+
+- **Covariates: `{python} N['temp_sentence'][0].lower() + N['temp_sentence'][1:]`** (changes of `{python} N['temp_range']` kWh per half hour, with a perfect temperature forecast). This is `{python} N['temp_ch06']` chapter 06's finding that temperature did not help the regression. `{python} N['cal_sentence']`.
+- **Fine-tuning** Chronos-2-small for `{python} f"{N['ft_steps']:.0f}"` steps (`{python} f"{N['ft_seconds']:.0f}"` seconds on CPU) gives MAE `{python} f"{N['ft_mae']:.3f}"` against `{python} f"{N['zs_mae']:.3f}"` zero-shot on the 10 test days: `{python} N['ft_verdict']`. On the 34 households: `{python} N['ft_p_verdict']`. All of it on data that Chronos-2's corpus lists.
+- **Contamination is real on paper:** of the six models audited, four list the London data (which includes our test days) or a corpus containing it, and two do not say. A "decontaminated" checkpoint (TiRex-2-g) is contradicted by its own paper.
+- **The probes found** foundation deviation correlations of `{python} N['p1_pan_range']` against `{python} f"{N['p1_ets_r']:.2f}"` for ETS on the panel (`{python} f"{N['p1_pan_above']:.0f}"` of `{python} f"{N['n_pan_found']:.0f}"` detectably above), and: `{python} N['p2_sentence'][0].lower() + N['p2_sentence'][1:]`. This is evidence about the size of any memory effect, not proof either way; only post-cutoff data settles it.
+- **Against the book's best:** `{python} N['best_v1']` versus ARIMA, `{python} N['vs_arima_verdict']`, with the caveat that its corpus status is "`{python} corpus(N['best_v1'])`".
+- **In practice:** use a foundation model as a fast, training-free default for many series or when known-future inputs matter (check the licence: Timestral and TimesFM restrict commercial use); for one strongly seasonal series, seasonal ETS or ARIMA is cheaper to explain, and here `{python} N['practice_sentence']`.
+
+## Exercises
+
+1. Re-run the covariate iterations with a context of 8,192 half hours (Chronos-3, Timestral and t0 accept it). Does a longer context, with a wider temperature range, make temperature useful?
+2. Replace the observed temperature with a noisy version (add Gaussian noise with a standard deviation of 2 °C) to mimic a weather forecast. How much of any covariate gain survives?
+3. Fine-tune Chronos-2-small with LoRA (`finetune_mode="lora"`, learning rate $10^{-5}$) and with 50, 150 and 500 steps. Hold out the last two weeks before the first cutoff as `validation_inputs` and pick the steps there, not on the test days.
+4. Probe 2 with other aggregates: groups of 2 households, and groups chosen by Acorn category. Does the foundation models' ratio to ETS change with the size of the group?
+5. **The settling experiment.** Find half-hourly smart meter data recorded after 2025-01-15 (for example a newer public release, or your own meter) and score Chronos-3 and ETS on it with the same protocol. Is the foundation model's advantage on fresh data similar to its advantage here?
+6. Score TiRex-2-g against TiRex-2 on the panel. Given the contradiction in its documentation, what could the comparison tell you, and what could it not?
+
+## Further reading
+
+- Ansari et al., [Chronos-2: From Univariate to Universal Forecasting](https://arxiv.org/abs/2510.15821) (2025), including the training data table.
+- Podest et al., [TiRex-2: Generalizing TiRex to Multivariate Data and Streaming](https://arxiv.org/abs/2607.01204) (2026), Appendix F on per-benchmark training corpora.
+- Meyer et al., [t0: A Time-Series Foundation Model for Forecasting with Context](https://arxiv.org/abs/2609.24559) (2026), including its leakage discussion and a re-run on post-corpus data.
+- Aksu et al., [GIFT-Eval: A Benchmark for General Time Series Forecasting Model Evaluation](https://arxiv.org/abs/2410.10393) (2024), on the pretraining corpus and test leakage rules.
+- Godahewa et al., [Monash Time Series Forecasting Archive](https://forecastingdata.org/) (2021), the source of the `london_smart_meters` data set that the corpora reuse.
+- The [Chronos-3 training data statement](https://huggingface.co/amazon/chronos-3-small/blob/main/TRAINING_DATA.md), a model of what every vendor should publish.
