@@ -1,0 +1,63 @@
+<script>
+// Match the book's interactive Plotly charts to the light/dark theme toggle.
+// Figures are rendered with a white template; this restyles backgrounds, fonts, grid lines and black traces
+// on load and every time the reader switches theme (Quarto sets body.quarto-dark in dark mode).
+(function () {
+  const DARK = { bg: "rgba(0,0,0,0)", font: "#dee2e6", grid: "rgba(255,255,255,0.12)", line: "rgba(255,255,255,0.3)" };
+  const LIGHT = { bg: "#ffffff", font: "#2a3f5f", grid: "#ebf0f8", line: "#ebf0f8" };
+  const isDark = () => document.body.classList.contains("quarto-dark");
+
+  // True for colours too dark to read on a dark background (black, near-black hex or rgb).
+  function darkish(c) {
+    if (!c || typeof c !== "string") return false;
+    c = c.trim().toLowerCase();
+    if (c === "black") return true;
+    let r, g, b, m = c.match(/^#([0-9a-f]{3}|[0-9a-f]{6})$/);
+    if (m) {
+      let h = m[1];
+      if (h.length === 3) h = h.split("").map((x) => x + x).join("");
+      [r, g, b] = [0, 2, 4].map((i) => parseInt(h.slice(i, i + 2), 16));
+    } else if ((m = c.match(/^rgba?\(([^)]+)\)/))) {
+      [r, g, b] = m[1].split(",").map(parseFloat);
+    } else return false;
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b < 60;
+  }
+
+  function style(gd) {
+    if (!window.Plotly || !gd._fullLayout || !gd.data) return;
+    const mode = isDark() ? "dark" : "light";
+    if (gd.dataset.tsfTheme === mode) return;
+    const t = isDark() ? DARK : LIGHT;
+    const lay = {
+      paper_bgcolor: t.bg, plot_bgcolor: t.bg, "font.color": t.font,
+      "legend.bgcolor": "rgba(0,0,0,0)", "title.font.color": t.font,
+    };
+    Object.keys(gd._fullLayout).filter((k) => /^[xy]axis\d*$/.test(k)).forEach((k) => {
+      lay[k + ".gridcolor"] = t.grid;
+      lay[k + ".linecolor"] = t.line;
+      lay[k + ".zerolinecolor"] = t.line;
+    });
+    ((gd.layout && gd.layout.annotations) || []).forEach((a, i) => { lay["annotations[" + i + "].font.color"] = t.font; });
+    if (!gd._tsfOrig) {
+      gd._tsfOrig = gd.data.map((tr) => [(tr.line || {}).color, (tr.marker || {}).color]);
+    }
+    Plotly.relayout(gd, lay);
+    gd.data.forEach((tr, i) => {
+      const [lc, mc] = gd._tsfOrig[i];
+      const upd = {};
+      if (darkish(lc)) upd["line.color"] = isDark() ? t.font : lc;
+      if (darkish(mc)) upd["marker.color"] = isDark() ? t.font : mc;
+      if (Object.keys(upd).length) Plotly.restyle(gd, upd, [i]);
+    });
+    gd.dataset.tsfTheme = mode;
+  }
+
+  const all = () => document.querySelectorAll(".js-plotly-plot").forEach(style);
+  document.addEventListener("DOMContentLoaded", () => {
+    new MutationObserver(all).observe(document.body, { attributes: true, attributeFilter: ["class"] });
+    let n = 0;  // charts are drawn after load: keep checking for a few seconds
+    const timer = setInterval(() => { all(); if (++n > 40) clearInterval(timer); }, 250);
+  });
+  window.addEventListener("load", all);
+})();
+</script>

@@ -53,14 +53,19 @@ book:
 
 format:
   html:
-    theme: cosmo
+    theme:
+      dark: darkly   # listed first: dark is the default; readers can switch in the navbar
+      light: cosmo
     css: custom.css
+    include-after-body: plotly-theme.html   # restyles the Plotly charts to match the theme
     toc: true
     toc-depth: 3
     code-fold: true
     code-tools: true
     number-sections: true
-    highlight-style: github
+    highlight-style:
+      light: github
+      dark: github-dark
     code-overflow: scroll
     html-math-method: katex
 
